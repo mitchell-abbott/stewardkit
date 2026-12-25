@@ -2228,6 +2228,7 @@ min_free_disk_gb = 0
 
 [stewardkit.specialists]
 tailor_missing = "auto"
+architect_handoff = "auto"
 storage = "cache"
 repo_dir = ".stewardkit/specialists"
 min_match_score = 5.0
@@ -2306,6 +2307,7 @@ min_free_disk_gb = 0
 
 [stewardkit.specialists]
 tailor_missing = "auto"
+architect_handoff = "auto"
 storage = "cache"
 repo_dir = ".stewardkit/specialists"
 min_match_score = 5.0
@@ -2375,6 +2377,7 @@ release_audit_paths = []
 
 [stewardkit.specialists]
 tailor_missing = "auto"
+architect_handoff = "auto"
 model_routing = "recommended"
 coordinator_model_routing = "advisory"
 min_match_score = 5.0
@@ -2427,6 +2430,7 @@ delivery_mode = "direct-merge"
 
 [stewardkit.specialists]
 tailor_missing = "auto"
+architect_handoff = "auto"
 model_routing = "recommended"
 coordinator_model_routing = "advisory"
 min_match_score = 5.0
@@ -2478,12 +2482,13 @@ ignore_globs = []
 	//    for both project and user configs, and backfills profile-aware defaults
 	//    (light -> false; standard/strict -> true).
 	for _, tc := range []struct {
-		profile       string
-		wantAutoSweep bool
+		profile         string
+		wantAutoSweep   bool
+		wantArchHandoff string
 	}{
-		{profile: "light", wantAutoSweep: false},
-		{profile: "standard", wantAutoSweep: true},
-		{profile: "strict", wantAutoSweep: true},
+		{profile: "light", wantAutoSweep: false, wantArchHandoff: "off"},
+		{profile: "standard", wantAutoSweep: true, wantArchHandoff: "auto"},
+		{profile: "strict", wantAutoSweep: true, wantArchHandoff: "auto"},
 	} {
 		t.Run("missing_auto_sweep_"+tc.profile, func(t *testing.T) {
 			t.Parallel()
@@ -2513,6 +2518,7 @@ min_free_disk_gb = 0
 
 [stewardkit.specialists]
 tailor_missing = "auto"
+architect_handoff = %q
 storage = "cache"
 repo_dir = ".stewardkit/specialists"
 min_match_score = 5.0
@@ -2525,7 +2531,7 @@ min_lines = 8
 test_min_lines = 15
 min_tokens = 50
 ignore_globs = []
-`, tc.profile, tc.wantAutoSweep)
+`, tc.profile, tc.wantArchHandoff, tc.wantAutoSweep)
 			repoAuto := makeRepo(t, tmp, "missing_auto_sweep_"+tc.profile, projMissingAutoSweep)
 			mustWriteFile(t, ucPath, fmt.Sprintf(`[stewardkit]
 schema_version = 1
@@ -2546,6 +2552,7 @@ push_policy = "on-delivery"
 
 [stewardkit.specialists]
 tailor_missing = "auto"
+architect_handoff = %q
 model_routing = "recommended"
 coordinator_model_routing = "advisory"
 min_match_score = 5.0
@@ -2558,7 +2565,7 @@ min_lines = 8
 test_min_lines = 15
 min_tokens = 50
 ignore_globs = []
-`, tc.profile, tc.wantAutoSweep))
+`, tc.profile, tc.wantArchHandoff, tc.wantAutoSweep))
 
 			repAuto := runDoctor(t, tmp, kit, home, env, "missing auto_sweep "+tc.profile, repoAuto, "cache_auto_"+tc.profile)
 			bfAuto := findCheck(t, repAuto.Checks, "config_backfill")
@@ -4056,10 +4063,174 @@ flagship = "opus"
 			for _, want := range []string{
 				"model_routing=recommended",
 				"coordinator_model_routing=auto",
+				"architect_handoff=auto",
 				"tier_map=[claude]",
 			} {
 				if !strings.Contains(spec.Detail, want) {
 					t.Errorf("F6 (%s): specialists detail missing %q: %q", tc.name, want, spec.Detail)
+				}
+			}
+		})
+	}
+}
+
+func TestDoctorArchitectHandoffVisibilityAndBackfill(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		profile         string
+		wantAutoSweep   bool
+		wantArchHandoff string
+	}{
+		{profile: "light", wantAutoSweep: false, wantArchHandoff: "off"},
+		{profile: "standard", wantAutoSweep: true, wantArchHandoff: "auto"},
+		{profile: "strict", wantAutoSweep: true, wantArchHandoff: "auto"},
+	} {
+		t.Run("missing_architect_handoff_"+tc.profile, func(t *testing.T) {
+			t.Parallel()
+			tmp, kit, home, env := setupDoctorClaudeHomeWithXDG(t)
+			repo := filepath.Join(tmp, "repo")
+			if err := os.MkdirAll(repo, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			mustWriteFile(t, filepath.Join(repo, "AGENTS.md"), "# Rules\n")
+			mustWriteFile(t, filepath.Join(repo, ".stewardkit.toml"), fmt.Sprintf(`[stewardkit]
+schema_version = 1
+profile = %q
+harnesses = ["claude"]
+
+[stewardkit.bar]
+require_tests_doc_parity = false
+security_audit_mode = "auto"
+security_audit_paths = []
+performance_audit_mode = "auto"
+performance_audit_paths = []
+verifier_audit_mode = "auto"
+verifier_audit_paths = []
+release_audit_mode = "auto"
+release_audit_paths = []
+
+[stewardkit.hygiene]
+min_free_disk_gb = 0
+
+[stewardkit.specialists]
+tailor_missing = "auto"
+storage = "cache"
+repo_dir = ".stewardkit/specialists"
+min_match_score = 5.0
+ttl_days = 30
+installed_stale_days = 90
+
+[stewardkit.simplify]
+auto_sweep = %t
+dedup_prescreen = %t
+min_lines = 8
+test_min_lines = 15
+min_tokens = 50
+ignore_globs = []
+`, tc.profile, tc.wantAutoSweep, tc.wantAutoSweep))
+			if _, err := installer.SyncRepo(context.Background(), repo, installer.SyncOptions{}); err != nil {
+				t.Fatalf("SyncRepo: %v", err)
+			}
+			initGitRepo(t, repo, "feat/arch-handoff-doctor", "main")
+
+			ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home, Env: env})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mustWriteFile(t, ucPath, fmt.Sprintf(`[stewardkit]
+schema_version = 1
+profile = %q
+
+[stewardkit.bar]
+security_audit_mode = "auto"
+security_audit_paths = []
+performance_audit_mode = "auto"
+performance_audit_paths = []
+verifier_audit_mode = "auto"
+verifier_audit_paths = []
+release_audit_mode = "auto"
+release_audit_paths = []
+
+[stewardkit.git]
+push_policy = "on-delivery"
+
+[stewardkit.specialists]
+tailor_missing = "auto"
+model_routing = "recommended"
+coordinator_model_routing = "advisory"
+min_match_score = 5.0
+ttl_days = 30
+installed_stale_days = 90
+
+[stewardkit.simplify]
+auto_sweep = %t
+dedup_prescreen = %t
+min_lines = 8
+test_min_lines = 15
+min_tokens = 50
+ignore_globs = []
+`, tc.profile, tc.wantAutoSweep, tc.wantAutoSweep))
+
+			now := time.Now().UTC().Truncate(time.Second)
+			rep, err := RunDoctor(context.Background(), repo, DoctorOptions{
+				HomeDir:          home,
+				KitRoot:          kit,
+				DiskUsageFn:      ampleDisk,
+				CacheDirOverride: filepath.Join(tmp, "cache"),
+				Now:              &now,
+				Env:              env,
+			})
+			if err != nil {
+				t.Fatalf("RunDoctor: %v", err)
+			}
+
+			// Check #5 (specialists) surfaces architect_handoff=<profile default>.
+			spec := findCheck(t, rep.Checks, "specialists")
+			wantHandoffToken := "architect_handoff=" + tc.wantArchHandoff
+			if !strings.Contains(spec.Detail, wantHandoffToken) {
+				t.Errorf("specialists check detail missing %q: %q", wantHandoffToken, spec.Detail)
+			}
+
+			// config_backfill advisory WARN detects missing [stewardkit.specialists] in both project and user configs.
+			bf := findCheck(t, rep.Checks, "config_backfill")
+			if !rep.OK || bf.Status != checks.StatusWarn ||
+				!strings.Contains(bf.Detail, ".stewardkit.toml missing [stewardkit.specialists] defaults — run `stewardkit sync --backfill-config`") ||
+				!strings.Contains(bf.Detail, "user config missing [stewardkit.specialists] defaults — run `stewardkit user-config backfill`") {
+				t.Errorf("missing architect_handoff (%s): got OK=%v bf=%+v", tc.profile, rep.OK, bf)
+			}
+
+			// Backfill both project and user configs and verify config_backfill clears cleanly.
+			if _, err := installer.SyncRepo(context.Background(), repo, installer.SyncOptions{BackfillConfig: true}); err != nil {
+				t.Fatalf("SyncRepo(BackfillConfig): %v", err)
+			}
+			if _, err := config.BackfillUserConfig(config.ResolveOptions{HomeDir: home, Env: env}, false); err != nil {
+				t.Fatalf("BackfillUserConfig: %v", err)
+			}
+
+			loadedProj, err := config.Load(context.Background(), repo, config.LoadOptions{DisableLocal: true, DisableUser: true})
+			if err != nil || loadedProj.Specialists.ArchitectHandoff != tc.wantArchHandoff {
+				t.Errorf("backfilled project (%s): architect_handoff=%q err=%v, want %q", tc.profile, loadedProj.Specialists.ArchitectHandoff, err, tc.wantArchHandoff)
+			}
+			loadedGlobal, err := config.Load(context.Background(), t.TempDir(), config.LoadOptions{HomeDir: home, Env: env})
+			if err != nil || loadedGlobal.Specialists.ArchitectHandoff != tc.wantArchHandoff {
+				t.Errorf("backfilled user config (%s): architect_handoff=%q err=%v, want %q", tc.profile, loadedGlobal.Specialists.ArchitectHandoff, err, tc.wantArchHandoff)
+			}
+
+			repAfter, err := RunDoctor(context.Background(), repo, DoctorOptions{
+				HomeDir:          home,
+				KitRoot:          kit,
+				DiskUsageFn:      ampleDisk,
+				CacheDirOverride: filepath.Join(tmp, "cache"),
+				Now:              &now,
+				Env:              env,
+			})
+			if err != nil {
+				t.Fatalf("RunDoctor(after backfill): %v", err)
+			}
+			for _, c := range repAfter.Checks {
+				if c.Name == "config_backfill" {
+					t.Errorf("expected config_backfill cleared after backfill (%s), got %+v", tc.profile, c)
 				}
 			}
 		})

@@ -541,6 +541,7 @@ func parseSharedSpecialistsFields(raw map[string]any, dst *SpecialistsConfig) er
 		parseOptionalField(raw, "min_match_score", "specialists.min_match_score", parseFloatStrict, &dst.MinMatchScore),
 		parseOptionalFieldWithErr(raw, "ttl_days", "specialists.ttl_days", parseIntStrict, "specialists.ttl_days must be an integer >= 0", &dst.TTLDays),
 		parseOptionalFieldWithErr(raw, "installed_stale_days", "specialists.installed_stale_days", parseIntStrict, "specialists.installed_stale_days must be an integer >= 0", &dst.InstalledStaleDays),
+		parseOptionalStrictEnumField(raw, "architect_handoff", "specialists.architect_handoff", ValidArchitectHandoffModes, &dst.ArchitectHandoff),
 	)
 }
 
@@ -975,6 +976,7 @@ func parseUserSpecialistsAndSimplify(specialistsRaw, simplifyRaw map[string]any)
 		validatedField{"model_routing", &specChecked.ModelRouting},
 		validatedField{"coordinator_model_routing", &specChecked.CoordinatorModelRouting},
 		validatedField{"tier_map", &specChecked.TierMap},
+		validatedField{"architect_handoff", &specChecked.ArchitectHandoff},
 	)
 	if err != nil {
 		return nil, nil, err
@@ -1488,7 +1490,7 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 	}
 
 	// Global Mode ALWAYS forces storage = "cache" and repo_dir = DefaultSpecialistsRepoDir.
-	specCfg := DefaultSpecialistsConfig()
+	specCfg := DefaultSpecialistsConfigForProfile(profile)
 	if v, ok := uSpec["tailor_missing"].(string); ok {
 		specCfg.TailorMissing = v
 	}
@@ -1506,6 +1508,9 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 	}
 	if v, ok := uSpec["coordinator_model_routing"].(string); ok {
 		specCfg.CoordinatorModelRouting = v
+	}
+	if v, ok := uSpec["architect_handoff"].(string); ok {
+		specCfg.ArchitectHandoff = v
 	}
 	if v, ok := uSpec["tier_map"].(map[string]HarnessTierMap); ok && len(v) > 0 {
 		specCfg.TierMap = CloneTierMap(v)
@@ -1576,6 +1581,7 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 		"model_routing",
 		"coordinator_model_routing",
 		"tier_map",
+		"architect_handoff",
 	} {
 		if _, ok := uSpec[key]; ok {
 			userOverrides = append(userOverrides, "specialists."+key)
@@ -1692,6 +1698,7 @@ func resolveGlobalConfig(ctx context.Context, repoDir string, opts LoadOptions) 
 		"specialists.model_routing":             srcIf(uSpec, "model_routing", "user", "default"),
 		"specialists.coordinator_model_routing": srcIf(uSpec, "coordinator_model_routing", "user", "default"),
 		"specialists.tier_map":                  srcIf(uSpec, "tier_map", "user", "default"),
+		"specialists.architect_handoff":         srcIf(uSpec, "architect_handoff", "user", "profile"),
 		"simplify.auto_sweep":                   srcIf(uSimp, "auto_sweep", "user", "profile"),
 		"simplify.dedup_prescreen":              srcIf(uSimp, "dedup_prescreen", "user", "profile"),
 		"simplify.min_lines":                    srcIf(uSimp, "min_lines", "user", "default"),
@@ -2120,7 +2127,7 @@ func parseProjectTestsAndSpecialists(
 	testsCfg := DefaultTestsConfig()
 	// Project Mode owns core [stewardkit.specialists] and [stewardkit.simplify] policy;
 	// only model_routing, coordinator_model_routing, and tier_map flow from user/local layers.
-	specCfg := DefaultSpecialistsConfig()
+	specCfg := DefaultSpecialistsConfigForProfile(profile)
 	specCfg.ModelRouting = layered.modelRouting
 	specCfg.CoordinatorModelRouting = layered.coordinatorModelRouting
 	specCfg.TierMap = CloneTierMap(layered.tierMap)
@@ -2241,6 +2248,7 @@ func buildProjectConfigSources(
 		"specialists.model_routing":             layered.srcModelRouting,
 		"specialists.coordinator_model_routing": layered.srcCoordinatorRouting,
 		"specialists.tier_map":                  layered.srcTierMap,
+		"specialists.architect_handoff":         srcIf(tables.specialists, "architect_handoff", "shared", "profile"),
 		"simplify.auto_sweep":                   srcIf(tables.simplify, "auto_sweep", "shared", "profile"),
 		"simplify.dedup_prescreen":              srcIf(tables.simplify, "dedup_prescreen", "shared", "profile"),
 		"simplify.min_lines":                    srcIf(tables.simplify, "min_lines", "shared", "default"),

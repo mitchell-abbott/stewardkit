@@ -888,7 +888,7 @@ func (a *App) newHooksAllowOnceCommand() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
-	cmd.Flags().StringVar(&actionFlag, "action", sweepreceipt.AllowActionAll, "Single-use exception action (lead-edit, git-mutate, protected-file, model-inherit, all).")
+	cmd.Flags().StringVar(&actionFlag, "action", sweepreceipt.AllowActionAll, "Single-use exception action (lead-edit, git-mutate, protected-file, model-inherit, architect-spec, all).")
 	cmd.Flags().StringVar(&reasonFlag, "reason", "", "Required human-readable reason for the owner-approved exception.")
 	cmd.Flags().DurationVar(&ttlFlag, "ttl", sweepreceipt.DefaultAllowOnceTTL, "Token time-to-live (default: 10m, max: 60m).")
 	common.bind(cmd.Flags(), "Output hooks allow-once results as JSON.")

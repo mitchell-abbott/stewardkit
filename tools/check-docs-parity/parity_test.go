@@ -327,6 +327,22 @@ func TestCheckDocsParity_CLICommandsDrift(t *testing.T) {
 			wantFile:   fileConfigDoc,
 			wantSymbol: "user-config set-tier",
 		},
+		{
+			name: "missing_spec_save_in_configuration_md",
+			mutate: func(_ *testing.T, files map[string]string) {
+				files[fileConfigDoc] = strings.ReplaceAll(files[fileConfigDoc], "stewardkit spec save", "stewardkit spec omitted")
+			},
+			wantFile:   fileConfigDoc,
+			wantSymbol: "spec save",
+		},
+		{
+			name: "missing_spec_group_in_steward_init_skill",
+			mutate: func(_ *testing.T, files map[string]string) {
+				files[fileStewardInitSkill] = strings.ReplaceAll(files[fileStewardInitSkill], "`spec`", "`other`")
+			},
+			wantFile:   fileStewardInitSkill,
+			wantSymbol: "spec",
+		},
 	})
 }
 
@@ -400,6 +416,14 @@ func TestCheckDocsParity_ConfigSchemaAndAllowlistDrift(t *testing.T) {
 			wantFile:   fileConfigDoc,
 			wantSymbol: "bar.release_audit_paths",
 		},
+		{
+			name: "missing_specialists_architect_handoff_in_configuration_md",
+			mutate: func(_ *testing.T, files map[string]string) {
+				files[fileConfigDoc] = strings.Replace(files[fileConfigDoc], "| `architect_handoff` | `val` |\n", "", 1)
+			},
+			wantFile:   fileConfigDoc,
+			wantSymbol: "specialists.architect_handoff",
+		},
 	})
 }
 
@@ -456,10 +480,14 @@ func TestCheckDocsParity_Item5InventoryCounts(t *testing.T) {
 	}
 
 	schemaKeys := collectAllConfigSchemaKeys()
+	if len(schemaKeys) != 66 {
+		t.Errorf("collectAllConfigSchemaKeys() len = %d, want 66: %v", len(schemaKeys), schemaKeys)
+	}
 	for _, want := range []string{
 		"specialists.model_routing",
 		"specialists.coordinator_model_routing",
 		"specialists.tier_map",
+		"specialists.architect_handoff",
 		"bar.verifier_audit_mode",
 		"bar.verifier_audit_paths",
 		"bar.release_audit_mode",
@@ -474,8 +502,22 @@ func TestCheckDocsParity_Item5InventoryCounts(t *testing.T) {
 		t.Errorf("skills.CanonicalDomains len = %d, want 37", len(skills.CanonicalDomains))
 	}
 
-	_, allPaths := collectCLICommands()
-	for _, want := range []string{"skills blueprints", "user-config set-tier"} {
+	topGroups, allPaths := collectCLICommands()
+	if len(topGroups) != 18 {
+		t.Errorf("collectCLICommands() topGroups len = %d, want 18: %v", len(topGroups), topGroups)
+	}
+	if !slices.Contains(topGroups, "spec") {
+		t.Errorf("collectCLICommands() topGroups missing \"spec\": %v", topGroups)
+	}
+	for _, want := range []string{
+		"skills blueprints",
+		"user-config set-tier",
+		"spec",
+		"spec save",
+		"spec validate",
+		"spec show",
+		"spec clear",
+	} {
 		if !slices.Contains(allPaths, want) {
 			t.Errorf("collectCLICommands() missing %q", want)
 		}

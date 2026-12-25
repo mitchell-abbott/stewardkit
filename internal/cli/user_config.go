@@ -98,6 +98,7 @@ func (a *App) newUserConfigInitCommand() *cobra.Command {
 		tailorMissing           string
 		modelRouting            string
 		coordinatorModelRouting string
+		architectHandoff        string
 		stateMode               string
 		excludePaths            []string
 		force                   bool
@@ -147,6 +148,7 @@ func (a *App) newUserConfigInitCommand() *cobra.Command {
 			applyChangedFlag(flags, "tailor-missing", tailorMissing, &opts.SpecialistsTailorMissing)
 			applyChangedFlag(flags, "model-routing", modelRouting, &opts.SpecialistsModelRouting)
 			applyChangedFlag(flags, "coordinator-model-routing", coordinatorModelRouting, &opts.SpecialistsCoordinatorModelRouting)
+			applyChangedFlag(flags, "architect-handoff", architectHandoff, &opts.SpecialistsArchitectHandoff)
 
 			written, err := config.WriteUserConfig(target, opts)
 			if err != nil {
@@ -184,6 +186,7 @@ func (a *App) newUserConfigInitCommand() *cobra.Command {
 	cmd.Flags().StringVar(&tailorMissing, "tailor-missing", config.DefaultSpecialistsTailorMissing, "Default Global Mode behavior when a domain specialist is missing (auto, prompt, off; default: auto).")
 	cmd.Flags().StringVar(&modelRouting, "model-routing", config.DefaultSpecialistsModelRouting, "Preferred specialist model routing mode (recommended, inherit; default: recommended).")
 	cmd.Flags().StringVar(&coordinatorModelRouting, "coordinator-model-routing", config.DefaultSpecialistsCoordinatorModelRouting, "Preferred coordinator self-routing mode (advisory, auto, off; default: advisory).")
+	cmd.Flags().StringVar(&architectHandoff, "architect-handoff", "", "Default Global Mode Architect-First Spec Handoff mode (auto, always, off; default: profile default).")
 	cmd.Flags().StringVar(&stateMode, "state-mode", "chat", "Global Mode state storage mode (chat or external; default: chat).")
 	cmd.Flags().StringArrayVar(&excludePaths, "exclude-path", nil, "Directory path to exclude from Global Mode (repeatable).")
 	cmd.Flags().BoolVar(&force, "force", false, "Overwrite an existing user config file instead of failing closed.")

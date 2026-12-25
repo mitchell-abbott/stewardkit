@@ -1499,3 +1499,289 @@ func TestBuildCompactReminder_KeptSecurityFindingsEscalation(t *testing.T) {
 		}
 	})
 }
+
+const sampleValidCompactArchitectSpec = `# Feature Spec
+
+## Component & File Map
+- ` + "`internal/hooks/compact.go`" + `
+- New internal/ packages: None
+
+## Interface & Invariant Contracts
+- Keep existing CompactReminderResult JSON backward-compatible.
+
+## Statechart & Failure Modes
+- Stateless — N/A. Absent spec renders hint.
+
+## Sibling-Sink Inventory
+- Checked compact.go and types.go.
+
+## Hard-Blocker & Trust-Boundary Check
+- No hand-rolled grammar parsers.
+- Open Decisions / Unvetted Dependencies: Need owner sign-off on flag name
+
+## Work Slices & Test Matrix
+- Slice 2C: hooks compact and guard_subagent unit tests.
+`
+
+func TestBuildCompactReminder_ArchitectSpecReinjection(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("spec_present_reinjects_path_revision_updated_at_and_checkin", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		runTestGit(t, repo, "checkout", "-b", "feat/compact-arch-spec")
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		fixedT1 := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+		fixedT2 := time.Date(2026, 6, 1, 11, 30, 0, 0, time.UTC)
+		if _, err := sweepreceipt.SaveBranchSpec(ctx, repo, cfg, "feat/compact-arch-spec", sampleValidCompactArchitectSpec, sweepreceipt.SaveSpecOptions{
+			ResolveOpts: config.ResolveOptions{HomeDir: home, Env: env},
+			Now:         func() time.Time { return fixedT1 },
+		}); err != nil {
+			t.Fatalf("SaveBranchSpec(v1): %v", err)
+		}
+		saveV2, err := sweepreceipt.SaveBranchSpec(ctx, repo, cfg, "feat/compact-arch-spec", sampleValidCompactArchitectSpec, sweepreceipt.SaveSpecOptions{
+			Reason:      "refine slices",
+			ResolveOpts: config.ResolveOptions{HomeDir: home, Env: env},
+			Now:         func() time.Time { return fixedT2 },
+		})
+		if err != nil {
+			t.Fatalf("SaveBranchSpec(v2): %v", err)
+		}
+
+		rem, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+			Event:   GuardEventPreCompact,
+			BaseRef: "main",
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder: %v", err)
+		}
+		if rem.ArchitectHandoff != "auto" {
+			t.Errorf("ArchitectHandoff = %q, want %q", rem.ArchitectHandoff, "auto")
+		}
+		if rem.ArchitectSpec == nil || !rem.ArchitectSpec.Present {
+			t.Fatalf("expected ArchitectSpec.Present=true, got %+v", rem.ArchitectSpec)
+		}
+		if rem.ArchitectSpec.Revision != 2 || rem.ArchitectSpec.Path != saveV2.SpecPath || rem.ArchitectSpec.UpdatedAt != fixedT2.Format(time.RFC3339) || !rem.ArchitectSpec.OwnerCheckinRequired {
+			t.Errorf("unexpected ArchitectSpec: %+v", rem.ArchitectSpec)
+		}
+		for _, want := range []string{
+			"**Architect Handoff:** `auto`",
+			"**Architect Spec:**",
+			saveV2.SpecPath,
+			"`v2`",
+			fixedT2.Format(time.RFC3339),
+			"owner_checkin_required=true",
+		} {
+			if !strings.Contains(rem.ReminderMarkdown, want) {
+				t.Errorf("ReminderMarkdown missing %q:\n%s", want, rem.ReminderMarkdown)
+			}
+		}
+	})
+
+	t.Run("spec_absent_auto_shows_hint_and_off_suppresses_hint", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		runTestGit(t, repo, "checkout", "-b", "feat/compact-no-spec")
+
+		remAuto, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+			Event:   GuardEventSessionStart,
+			BaseRef: "main",
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder(auto): %v", err)
+		}
+		if remAuto.ArchitectHandoff != "auto" {
+			t.Errorf("ArchitectHandoff = %q, want auto", remAuto.ArchitectHandoff)
+		}
+		if remAuto.ArchitectSpec == nil || remAuto.ArchitectSpec.Present {
+			t.Fatalf("expected ArchitectSpec.Present=false, got %+v", remAuto.ArchitectSpec)
+		}
+		if !strings.Contains(remAuto.ReminderMarkdown, "stewardkit spec save --file <scratchpad>") {
+			t.Errorf("expected 1-line spec save hint when architect_handoff=auto:\n%s", remAuto.ReminderMarkdown)
+		}
+
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		offCfg := *cfg
+		offCfg.Specialists.ArchitectHandoff = "off"
+		remOff, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+			Event:   GuardEventSessionStart,
+			BaseRef: "main",
+			HomeDir: home,
+			Env:     env,
+			Config:  &offCfg,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder(off): %v", err)
+		}
+		if remOff.ArchitectHandoff != "off" {
+			t.Errorf("ArchitectHandoff = %q, want off", remOff.ArchitectHandoff)
+		}
+		if strings.Contains(remOff.ReminderMarkdown, "stewardkit spec save") {
+			t.Errorf("did not expect spec save hint when architect_handoff=off:\n%s", remOff.ReminderMarkdown)
+		}
+	})
+
+	t.Run("redaction_and_bidi_backtick_sanitization", func(t *testing.T) {
+		t.Parallel()
+		secret := "ghp_" + "1234567890abcdef" + "1234567890abcdef" + "1234"
+		raw := CompactReminderResult{
+			OK:               true,
+			Mode:             config.ModeProject,
+			Event:            GuardEventPreCompact,
+			Profile:          "strict",
+			ArchitectHandoff: "auto",
+			ArchitectSpec: &CompactArchitectSpec{
+				Present:              true,
+				Path:                 "/tmp/spec-\u202e`injected`-" + secret + ".md",
+				Revision:             3,
+				UpdatedAt:            "2026-06-01T12:00:00Z\n## Evil",
+				OwnerCheckinRequired: false,
+			},
+		}
+		red := raw.RedactedCopy()
+		if strings.Contains(red.ArchitectSpec.Path, secret) {
+			t.Errorf("RedactedCopy leaked secret in ArchitectSpec.Path: %q", red.ArchitectSpec.Path)
+		}
+		if strings.Contains(red.ArchitectSpec.UpdatedAt, "\n") {
+			t.Errorf("RedactedCopy left newline in ArchitectSpec.UpdatedAt: %q", red.ArchitectSpec.UpdatedAt)
+		}
+		md := formatCompactReminderMarkdown(&raw, nil)
+		if strings.Contains(md, secret) {
+			t.Errorf("formatCompactReminderMarkdown leaked secret:\n%s", md)
+		}
+		if strings.Contains(md, "\u202e") || strings.Contains(md, "\n## Evil") {
+			t.Errorf("formatCompactReminderMarkdown allowed BiDi or newline heading injection:\n%s", md)
+		}
+		wantFenced := mdutil.FormatInlineCode(sanitizeCompactSpecInline(raw.ArchitectSpec.Path))
+		if !strings.Contains(md, wantFenced) {
+			t.Errorf("formatCompactReminderMarkdown missing backtick-fenced path %q:\n%s", wantFenced, md)
+		}
+
+		// Two-pass redaction: BiDi-split and ANSI-split tokens that only reassemble after
+		// SanitizeTerminalText must be redacted across sanitizeCompactSpecInline,
+		// CompactArchitectSpec.RedactedCopy, and CompactReminderResult.RedactedCopy.
+		bodyFrag := "1234567890abcdef" + "1234567890abcdef" + "1234"
+		for _, tc := range []struct {
+			name  string
+			split string
+		}{
+			{"bidi_split", "ghp_" + "\u202e" + bodyFrag},
+			{"ansi_split", "ghp_" + "\x1b[31m" + bodyFrag},
+		} {
+			sanitized := sanitizeCompactSpecInline("/tmp/spec-" + tc.split + ".md")
+			if !strings.Contains(sanitized, "REDACTED") || strings.Contains(sanitized, bodyFrag) || strings.Contains(sanitized, "\u202e") || strings.Contains(sanitized, "\x1b") {
+				t.Errorf("%s: sanitizeCompactSpecInline failed two-pass redaction: %q", tc.name, sanitized)
+			}
+
+			specCopy := (&CompactArchitectSpec{
+				Present:   true,
+				Path:      "/tmp/spec-" + tc.split + ".md",
+				UpdatedAt: "2026-06-01T12:00:00Z-" + tc.split,
+			}).RedactedCopy()
+			for fieldName, val := range map[string]string{
+				"CompactArchitectSpec.Path":      specCopy.Path,
+				"CompactArchitectSpec.UpdatedAt": specCopy.UpdatedAt,
+			} {
+				if !strings.Contains(val, "REDACTED") || strings.Contains(val, bodyFrag) || strings.Contains(val, "\u202e") || strings.Contains(val, "\x1b") {
+					t.Errorf("%s: %s failed two-pass redaction: %q", tc.name, fieldName, val)
+				}
+			}
+
+			remCopy := (&CompactReminderResult{
+				ArchitectHandoff: "auto-" + tc.split,
+				ArchitectSpec: &CompactArchitectSpec{
+					Present: true,
+					Path:    "/tmp/spec-" + tc.split + ".md",
+				},
+			}).RedactedCopy()
+			if !strings.Contains(remCopy.ArchitectHandoff, "REDACTED") || strings.Contains(remCopy.ArchitectHandoff, bodyFrag) || strings.Contains(remCopy.ArchitectHandoff, "\u202e") || strings.Contains(remCopy.ArchitectHandoff, "\x1b") {
+				t.Errorf("%s: CompactReminderResult.ArchitectHandoff failed two-pass redaction: %q", tc.name, remCopy.ArchitectHandoff)
+			}
+			if remCopy.ArchitectSpec == nil || !strings.Contains(remCopy.ArchitectSpec.Path, "REDACTED") || strings.Contains(remCopy.ArchitectSpec.Path, bodyFrag) {
+				t.Errorf("%s: CompactReminderResult.ArchitectSpec.Path failed two-pass redaction: %+v", tc.name, remCopy.ArchitectSpec)
+			}
+		}
+	})
+
+	t.Run("corrupt_or_symlinked_spec_store_surfaces_non_blocking_warning", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		runTestGit(t, repo, "checkout", "-b", "feat/compact-corrupt-spec")
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		saved, err := sweepreceipt.SaveBranchSpec(ctx, repo, cfg, "feat/compact-corrupt-spec", sampleValidCompactArchitectSpec, sweepreceipt.SaveSpecOptions{
+			ResolveOpts: config.ResolveOptions{HomeDir: home, Env: env},
+		})
+		if err != nil {
+			t.Fatalf("SaveBranchSpec: %v", err)
+		}
+		// Corrupt the metadata JSON so LoadBranchSpec returns a real error.
+		writeTestFile(t, saved.MetaPath, "{not-valid-json", 0o600)
+
+		rem, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+			Event:   GuardEventPreCompact,
+			BaseRef: "main",
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder should not crash on corrupt spec store: %v", err)
+		}
+		if rem.ArchitectSpec == nil || rem.ArchitectSpec.Present {
+			t.Errorf("expected ArchitectSpec.Present=false on corrupt spec store, got %+v", rem.ArchitectSpec)
+		}
+		if !strings.Contains(rem.ReminderMarkdown, "**WARNING (Architect Spec):**") ||
+			!strings.Contains(rem.ReminderMarkdown, "unable to load external Architect Spec") {
+			t.Errorf("expected non-blocking Architect Spec warning in ReminderMarkdown:\n%s", rem.ReminderMarkdown)
+		}
+	})
+
+	t.Run("mode_excluded_and_non_git_passthrough", func(t *testing.T) {
+		t.Parallel()
+		nonGit := t.TempDir()
+		home := t.TempDir()
+		env := map[string]string{"HOME": home, "XDG_CONFIG_HOME": filepath.Join(home, ".config"), "XDG_STATE_HOME": filepath.Join(home, ".state")}
+
+		ngRem, err := BuildCompactReminder(ctx, nonGit, CompactReminderOptions{
+			Event:   GuardEventPreCompact,
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder(non-git): %v", err)
+		}
+		if ngRem.ArchitectSpec != nil || ngRem.ReminderMarkdown != "" {
+			t.Errorf("non-git Global Mode should pass through silently, got %+v", ngRem)
+		}
+
+		exclCfg := &config.Config{
+			Mode:    config.ModeExcluded,
+			Profile: "strict",
+		}
+		exclRem, err := BuildCompactReminder(ctx, nonGit, CompactReminderOptions{
+			Event:   GuardEventPreCompact,
+			HomeDir: home,
+			Env:     env,
+			Config:  exclCfg,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder(excluded): %v", err)
+		}
+		if exclRem.Mode != config.ModeExcluded || exclRem.ArchitectSpec != nil || exclRem.ReminderMarkdown != "" {
+			t.Errorf("ModeExcluded should return empty silently, got %+v", exclRem)
+		}
+	})
+}

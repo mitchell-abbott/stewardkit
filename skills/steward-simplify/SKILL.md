@@ -51,7 +51,7 @@ Scale ceremony to `[stewardkit].profile`:
 *(Skipped in `light` profile.)*
 1. When delegating, bind a **distinct** `triage` specialist (`Loaded skill: ...` / `[tailored]`); under `single-agent`/fallback, switch to a separate **Triage** hat.
 2. Enforce three mandatory gates on every proposed candidate:
-   - **Lossless Invariants:** 100% observable behavior preserved — public APIs, CLI flags/exit codes, JSON/TOML wire schemas, error contracts/messages/types, cross-OS path handling, `os.Root`/symlink containment, bounds, secret redactors, and `bar.protected_files` locks remain unchanged.
+   - **Lossless Invariants:** 100% observable behavior preserved — public APIs, CLI flags/exit codes, JSON/TOML wire schemas, error contracts/messages/types, cross-OS path handling, path/root containment, bounds, secret redactors, and `bar.protected_files` locks remain unchanged.
    - **Rule-of-Three:** extract shared helpers only when non-trivial logic genuinely repeats across 3+ sites or creates real maintenance drift — reject premature, 2-site incidental, or boolean-flag-laden abstractions.
    - **Zero-Caller Verification:** before approving deletion of any `verify_before_deleting: true` private helper candidate, verify no reflection, template, build tag, `//go:linkname`, cgo export, interface hook, or dynamic dispatch references it.
 3. Drop risky, speculative, or out-of-scope candidates; log non-blocking future cleanup ideas to `docs/nits/refactor.md` via `stewardkit nits add --category refactor` and non-blocking comment/style polish to `docs/nits/style.md` via `stewardkit nits add --category style` (non-`light`; never treating pure comment polish as an 8th Bar item).
@@ -77,7 +77,7 @@ Scale ceremony to `[stewardkit].profile`:
 ## Pitfalls
 
 - **Violating Rule-of-Three or over-abstracting:** extracting 2-site coincidental similarity or adding mode flags/callbacks to force unrelated callers through one helper increases complexity instead of reducing it.
-- **Behavior drift or silent guard weakening:** altering public signatures, CLI flags/exit codes, JSON/TOML schemas, error semantics, cross-OS paths, `os.Root`/symlink/bound/redaction guards, or `bar.protected_files` unapproved breaks lossless equivalence.
+- **Behavior drift or silent guard weakening:** altering public signatures, CLI flags/exit codes, JSON/TOML schemas, error semantics, cross-OS paths, path/root containment/bound/redaction guards, or `bar.protected_files` unapproved breaks lossless equivalence.
 - **Blindly deleting zero-caller candidates:** removing `verify_before_deleting: true` private helpers without checking reflection, templates, build tags, `//go:linkname`, cgo exports, or dynamic dispatch breaks hidden callers.
 - **Skipping Owner Plan Check-In or mixing scopes:** editing under `--scope` or `--baseline` without owner approval, or bundling feature work/bug fixes into a lossless simplification branch.
 - **Stripping executable/directive/invariant comments or expanding The Bar:** never delete compiler/linter/doctest/safety directives (`//go:embed`, `//go:build`, `//go:generate`, `//nolint`, `# type: ignore`, `# noqa`, `# pragma`, `// @ts-expect-error`, `// eslint-disable`, JSDoc, `///`, `// SAFETY:`, `#!/...`, managed markers, or `bar.real_cases_only` proof comments) during comment cleanup, and never promote non-blocking comment/style polish (`docs/nits/style.md`) into an 8th Bar item.

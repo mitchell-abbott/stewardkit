@@ -2195,13 +2195,15 @@ func TestConfigMatrixSpecialistsPrecedenceAndBackfillContract(t *testing.T) {
 		minScore := 6.5
 		ttl := 15
 		stale := 60
+		archAlways := "always"
 		ucOpts.SpecialistsTailorMissing = &tmPrompt
 		ucOpts.SpecialistsMinMatchScore = &minScore
 		ucOpts.SpecialistsTTLDays = &ttl
 		ucOpts.SpecialistsInstalledStaleDays = &stale
+		ucOpts.SpecialistsArchitectHandoff = &archAlways
 	})
 
-	// 2. Across all 3 profiles (light, standard, strict), newly initialized repos emit defaults
+	// 2. Across all 3 profiles (light, standard, strict), newly initialized repos emit profile defaults
 	//    and Project Mode ignores user config's [stewardkit.specialists] overrides.
 	for _, prof := range config.ValidProfiles {
 		pRepo := filepath.Join(tmpDir, "proj_"+prof)
@@ -2209,15 +2211,26 @@ func TestConfigMatrixSpecialistsPrecedenceAndBackfillContract(t *testing.T) {
 		if payload.Mode != config.ModeProject {
 			t.Errorf("[%s] Mode = %q, want project", prof, payload.Mode)
 		}
-		if !payload.Config.Specialists.Equal(config.DefaultSpecialistsConfig()) {
-			t.Errorf("[%s] Project Mode Specialists = %+v, want defaults", prof, payload.Config.Specialists)
+		wantSpec := config.DefaultSpecialistsConfigForProfile(prof)
+		if !payload.Config.Specialists.Equal(wantSpec) {
+			t.Errorf("[%s] Project Mode Specialists = %+v, want %+v", prof, payload.Config.Specialists, wantSpec)
+		}
+		wantArch := "auto"
+		if prof == "light" {
+			wantArch = "off"
+		}
+		if payload.Config.Specialists.ArchitectHandoff != wantArch {
+			t.Errorf("[%s] Project Mode Specialists.ArchitectHandoff = %q, want %q", prof, payload.Config.Specialists.ArchitectHandoff, wantArch)
 		}
 		if payload.Sources["specialists.tailor_missing"] != "shared" {
 			t.Errorf("[%s] specialists.tailor_missing source = %q, want shared", prof, payload.Sources["specialists.tailor_missing"])
 		}
+		if payload.Sources["specialists.architect_handoff"] != "shared" {
+			t.Errorf("[%s] specialists.architect_handoff source = %q, want shared", prof, payload.Sources["specialists.architect_handoff"])
+		}
 	}
 
-	// 3. Global Mode honors the 4 user keys while forcing storage="cache" and repo_dir=".stewardkit/specialists".
+	// 3. Global Mode honors user keys (including architect_handoff) while forcing storage="cache" and repo_dir=".stewardkit/specialists".
 	globalRepo := filepath.Join(tmpDir, "global_repo")
 	if err := os.MkdirAll(globalRepo, 0o755); err != nil {
 		t.Fatal(err)
@@ -2228,21 +2241,28 @@ func TestConfigMatrixSpecialistsPrecedenceAndBackfillContract(t *testing.T) {
 		gPayload.Config.Specialists.MinMatchScore != 6.5 ||
 		gPayload.Config.Specialists.TTLDays != 15 ||
 		gPayload.Config.Specialists.InstalledStaleDays != 60 ||
+		gPayload.Config.Specialists.ArchitectHandoff != "always" ||
 		gPayload.Config.Specialists.Storage != "cache" ||
 		gPayload.Config.Specialists.RepoDir != ".stewardkit/specialists" {
 		t.Errorf("Global Mode Specialists mismatch: %+v", gPayload)
 	}
 	if gPayload.Sources["specialists.tailor_missing"] != "user" ||
+		gPayload.Sources["specialists.architect_handoff"] != "user" ||
 		gPayload.Sources["specialists.storage"] != "default" ||
 		gPayload.Sources["specialists.repo_dir"] != "default" {
 		t.Errorf("Global Mode Specialists sources mismatch: %+v", gPayload.Sources)
 	}
 
-	// 4 & 5. Excluded Mode resolves cleanly; local [stewardkit.specialists] override fails closed.
+	// 4 & 5. Excluded Mode resolves cleanly; local [stewardkit.specialists] overrides (including architect_handoff) fail closed.
 	cmAssertExcludedAndLocalLockout(
 		t, exclRepo, filepath.Join(tmpDir, "proj_strict"), home,
 		"[stewardkit.specialists]\ntailor_missing = \"off\"\n",
 		"[stewardkit.specialists]",
+	)
+	cmAssertExcludedAndLocalLockout(
+		t, exclRepo, filepath.Join(tmpDir, "proj_standard"), home,
+		"[stewardkit.specialists]\narchitect_handoff = \"off\"\n",
+		"architect_handoff",
 	)
 }
 

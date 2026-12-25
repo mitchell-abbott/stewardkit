@@ -854,6 +854,77 @@ func renderPrescreensSection(chks []checks.CheckResult, findings []prescreens.Pr
 	return out
 }
 
+func renderArchitectSpecSection(spec *ArchitectSpecSummary) []string {
+	if spec == nil || !spec.Present {
+		return nil
+	}
+	safe := spec.RedactedCopy()
+	inlineContent, extraTrunc := truncateUTF8Bytes(safe.Content, maxArchitectSpecInlineBytes)
+	truncated := safe.Truncated || extraTrunc
+
+	sourceLabel := strings.TrimSpace(safe.Source)
+	if sourceLabel == "" {
+		sourceLabel = "branch-store"
+	}
+
+	out := []string{
+		"",
+		"## Architect Spec Contract",
+		"",
+		fmt.Sprintf("- **Source:** %s", renderInlineCode(sourceLabel)),
+	}
+	if safe.Revision > 0 {
+		out = append(out, fmt.Sprintf("- **Revision:** %s", renderInlineCode(fmt.Sprintf("v%d", safe.Revision))))
+	}
+	if strings.TrimSpace(safe.UpdatedAt) != "" {
+		out = append(out, fmt.Sprintf("- **Updated At:** %s", renderInlineCode(safe.UpdatedAt)))
+	}
+	if strings.TrimSpace(safe.SpecSHA256) != "" {
+		out = append(out, fmt.Sprintf("- **Spec SHA-256:** %s", renderInlineCode(safe.SpecSHA256)))
+	}
+	if strings.TrimSpace(safe.Path) != "" {
+		out = append(out, fmt.Sprintf("- **Spec Path:** %s", renderInlineCode(safe.Path)))
+	}
+	out = append(out, fmt.Sprintf("- **Owner Check-In Required:** %s", yesNoLabel(safe.OwnerCheckinRequired)))
+	if len(safe.OwnerCheckinReasons) > 0 {
+		out = append(out, fmt.Sprintf("- **Owner Check-In Reasons:** %s", renderInlineCodeList(safe.OwnerCheckinReasons)))
+	}
+	if len(safe.Revisions) > 0 {
+		out = append(out, "- **Revision History:**")
+		for _, rev := range safe.Revisions {
+			shaShort := rev.SpecSHA256
+			if len(shaShort) > 12 {
+				shaShort = shaShort[:12]
+			}
+			entry := fmt.Sprintf("  - %s (%s)", renderInlineCode(fmt.Sprintf("v%d", rev.Revision)), renderInlineCode(rev.UpdatedAt))
+			if strings.TrimSpace(rev.Reason) != "" {
+				entry += " — " + mdutil.SanitizeInlineControlChars(rev.Reason)
+			}
+			if shaShort != "" {
+				entry += " (" + renderInlineCode(shaShort) + ")"
+			}
+			out = append(out, entry)
+		}
+	}
+	out = append(out,
+		"- **Drift Verification Instruction:** Reviewers (`code-review`, `verifier`, and `triage`) MUST verify implementation against BOTH `docs.intent` and this `## Architect Spec Contract`. Flag any silent architectural, interface, schema, config, or trust-boundary drift as a Bar finding (or require an explicit `v2` spec revision via `stewardkit spec save --file <scratchpad> --reason \"<why>\"`).",
+		"",
+	)
+	if strings.TrimSpace(inlineContent) != "" {
+		out = append(out, mdutil.RenderFencedBlock(inlineContent, "markdown"))
+	} else {
+		out = append(out, "_No inline Architect Spec content._")
+	}
+	if truncated {
+		if strings.TrimSpace(safe.Path) != "" {
+			out = append(out, "", fmt.Sprintf("_Architect Spec inline content truncated to 16 KiB (%d bytes); read the complete specification at %s._", maxArchitectSpecInlineBytes, renderInlineCode(safe.Path)))
+		} else {
+			out = append(out, "", fmt.Sprintf("_Architect Spec inline content truncated to 16 KiB (%d bytes)._", maxArchitectSpecInlineBytes))
+		}
+	}
+	return out
+}
+
 func renderChangedFilesSection(reviewable, exempt []ChangedFile) []string {
 	out := []string{"", "## Changed Files", "", fmt.Sprintf("### Reviewable Files (%d)", len(reviewable)), ""}
 	if len(reviewable) > 0 {
@@ -1058,6 +1129,7 @@ type HandoffRenderInput struct {
 	SimplifyScope            string
 	OwnerCheckinRequired     bool
 	SimplifyReport           *simplify.SimplifyReport
+	ArchitectSpec            *ArchitectSpecSummary
 	ConfigWarnings           []string
 }
 
@@ -1308,6 +1380,7 @@ func renderHandoffBundle(in HandoffRenderInput, alreadyRedacted bool) string {
 		lines = append(lines, "", "## Verification & Test Run", "")
 		lines = append(lines, renderTestRunSection(in.TestResult)...)
 	}
+	lines = append(lines, renderArchitectSpecSection(in.ArchitectSpec)...)
 
 	lines = append(lines, renderChangedFilesSection(in.ReviewableFiles, in.ExemptFiles)...)
 	lines = append(lines, renderHandoffDiffBlocks(in, safeDiffStat, safeDiffText, safeIncStat, safeIncrementalDiffText)...)
@@ -1612,6 +1685,8 @@ type PreCommitRenderInput struct {
 	PriorFindings            *PreCommitPriorFindings
 	PriorFindingsError       string
 	SiblingSurface           []SiblingSurfaceDir
+	ContractDriftPaths       []string
+	ArchitectSpec            *ArchitectSpecSummary
 	ConfigWarnings           []string
 }
 
@@ -1794,8 +1869,11 @@ func renderPreCommitSiblingGateSection(in PreCommitRenderInput) []string {
 	return lines
 }
 
-func renderPreCommitSpecContractDriftSection(reviewable []ChangedFile) []string {
-	driftPaths := collectSpecContractDriftPaths(reviewable)
+func renderPreCommitSpecContractDriftSection(in PreCommitRenderInput) []string {
+	driftPaths := in.ContractDriftPaths
+	if driftPaths == nil {
+		driftPaths = collectSpecContractDriftPaths(in.ReviewableFiles, nil)
+	}
 	if len(driftPaths) == 0 {
 		return nil
 	}
@@ -1804,7 +1882,7 @@ func renderPreCommitSpecContractDriftSection(reviewable []ChangedFile) []string 
 		"## Spec & Skill-Contract Drift Alert",
 		"",
 		fmt.Sprintf("- **Contract-Sensitive Files Touched:** %s", renderInlineCodeList(driftPaths)),
-		"- **Fail-Closed Pre-Commit Rejection Rule:** Pre-Commit Fix-Verification Triage MUST return **`FAIL`** if any documented CLI command, hook guardrail contract, or skill workflow was restricted, blocked, or downgraded without explicit owner approval. Never resolve a sweep finding by disabling or downgrading a documented user flow without owner sign-off.",
+		"- **Fail-Closed Pre-Commit Rejection Rule:** Pre-Commit Fix-Verification Triage MUST return **`FAIL`** if any documented CLI/API contract, guardrail, or workflow rule was restricted, blocked, or downgraded without explicit owner approval. Never resolve a sweep finding by disabling or downgrading a documented user flow without owner sign-off.",
 	}
 }
 
@@ -1829,7 +1907,7 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 
 	if !in.ZeroChangeExit {
 		lines = append(lines, renderPreCommitSiblingGateSection(in)...)
-		lines = append(lines, renderPreCommitSpecContractDriftSection(in.ReviewableFiles)...)
+		lines = append(lines, renderPreCommitSpecContractDriftSection(in)...)
 	}
 
 	if in.LiveRepoContext != nil {
@@ -1853,6 +1931,7 @@ func renderPreCommitBundle(in PreCommitRenderInput, alreadyRedacted bool) string
 		lines = append(lines, "", "## Verification & Test Run", "")
 		lines = append(lines, renderTestRunSection(in.TestResult)...)
 	}
+	lines = append(lines, renderArchitectSpecSection(in.ArchitectSpec)...)
 
 	lines = append(lines, renderChangedFilesSection(in.ReviewableFiles, in.ExemptFiles)...)
 	if len(in.BlockedFiles) > 0 {

@@ -14,9 +14,11 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/cli"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/doctor"
+	"github.com/mitchell-abbott/stewardkit/internal/hooks"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepprep"
+	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
 
 func omcAmpleDisk(_ string) (float64, error) {
@@ -1259,6 +1261,142 @@ func TestOrchestrationModeMatrixSweepPrepSimplify(t *testing.T) {
 						}
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestOrchestrationModeMatrixArchitectSpecAndHooksGuard(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tmp := makeTempDirResolved(t)
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	validSpec := strings.Join([]string{
+		"## Component & File Map",
+		"- Edit `src/service.py`",
+		"- New internal/ packages: None",
+		"",
+		"## Interface & Invariant Contracts",
+		"- Keep `VALUE` exported.",
+		"",
+		"## Statechart & Failure Modes",
+		"- Stateless — N/A; invalid values return error.",
+		"",
+		"## Sibling-Sink Inventory",
+		"- `src/service.py` is the only service module.",
+		"",
+		"## Hard-Blocker & Trust-Boundary Check",
+		"- All Hard Blockers pass.",
+		"- Open Decisions / Unvetted Dependencies: None",
+		"",
+		"## Work Slices & Test Matrix",
+		"- Slice 1: update `src/service.py` and run unit tests.",
+		"",
+	}, "\n")
+	specFile := filepath.Join(tmp, "arch_spec.md")
+	if err := os.WriteFile(specFile, []byte(validSpec), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	skillPath := filepath.Join(home, ".claude", "skills", "backend-dev", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(skillPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(skillPath, []byte("---\nname: backend-dev\ndescription: Backend specialist\ndomain: backend\nrecommended_model_tier: standard\nrecommended_effort: medium\n---\n# Backend\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, mode := range []string{"subagents", "auto", "single-agent"} {
+		mode := mode
+		t.Run("mode_"+mode, func(t *testing.T) {
+			t.Parallel()
+			repo := filepath.Join(tmp, "repo_"+strings.ReplaceAll(mode, "-", "_"))
+			if _, err := installer.InitRepo(ctx, repo, installer.InitOptions{
+				Profile:                 omcStrPtr("strict"),
+				OrchestrationMode:       omcStrPtr(mode),
+				Harnesses:               []string{"claude"},
+				RequireSpecialistSkills: omcBoolPtr(false),
+				RequireTestsDocParity:   omcBoolPtr(false),
+				MinFreeDiskGB:           omcFloatPtr(0.0),
+			}); err != nil {
+				t.Fatalf("[%s] InitRepo failed: %v", mode, err)
+			}
+			omcInitGitWithFeatureCommit(t, repo, "feat/spec-"+mode)
+
+			// 1. Before saving spec: hooks guard on coding stack spawn emits non-blocking advisory
+			//    in subagents/auto and stays silent in single-agent.
+			guardIn := hooks.GuardInput{
+				HookEventName: hooks.GuardEventPreToolUse,
+				ToolName:      "Agent",
+				ToolInput: map[string]any{
+					"subagent_type": "backend",
+					"model":         "sonnet",
+					"prompt":        "Loaded skill: backend-dev (" + skillPath + ")",
+				},
+			}
+			guardPayload, err := json.Marshal(guardIn)
+			if err != nil {
+				t.Fatalf("[%s] marshal guardIn: %v", mode, err)
+			}
+			guardOpts := hooks.GuardOptions{HomeDir: home, Format: hooks.HookFormatClaude}
+			resBefore, err := hooks.EvaluateGuard(ctx, repo, guardPayload, guardOpts)
+			if err != nil {
+				t.Fatalf("[%s] EvaluateGuard before spec failed: %v", mode, err)
+			}
+			if resBefore.Decision != hooks.GuardDecisionAllow {
+				t.Errorf("[%s] EvaluateGuard before spec must never block: got %q (%s)", mode, resBefore.Decision, resBefore.Reason)
+			}
+			hasSpecAdvisory := strings.Contains(strings.ToLower(resBefore.AdditionalContext), "architect spec")
+			if mode == "single-agent" && hasSpecAdvisory {
+				t.Errorf("[%s] single-agent must not emit missing Architect Spec advisory: %q", mode, resBefore.AdditionalContext)
+			}
+			if mode != "single-agent" && !hasSpecAdvisory {
+				t.Errorf("[%s] expected non-blocking missing Architect Spec advisory, got %q", mode, resBefore.AdditionalContext)
+			}
+
+			// 2. Save spec via CLI and verify zero repo footprint + sweep-prep attachment.
+			if mode != "single-agent" {
+				if err := sweepreceipt.RecordObservedSpawn(repo, config.ModeProject, sweepreceipt.ObservedSpawnEntry{
+					Domain:         "architect",
+					LoadedSkill:    "architect",
+					Model:          "opus",
+					ResolvedTier:   "flagship",
+					ResolvedEffort: "high",
+				}, config.ResolveOptions{HomeDir: home}); err != nil {
+					t.Fatalf("[%s] RecordObservedSpawn(architect): %v", mode, err)
+				}
+			}
+			code, out, errOut := runCLI(t, nil, "spec", "save", repo, "--file", specFile, "--home", home, "--json")
+			if code != 0 {
+				t.Fatalf("[%s] spec save failed (%d): out=%s err=%s", mode, code, out, errOut)
+			}
+			if st := strings.TrimSpace(runGitOutput(t, repo, "status", "--porcelain")); st != "" {
+				t.Errorf("[%s] spec save must leave git status clean, got:\n%s", mode, st)
+			}
+
+			// 3. After saving spec: hooks guard no longer emits missing-spec advisory.
+			resAfter, err := hooks.EvaluateGuard(ctx, repo, guardPayload, guardOpts)
+			if err != nil {
+				t.Fatalf("[%s] EvaluateGuard after spec failed: %v", mode, err)
+			}
+			if strings.Contains(strings.ToLower(resAfter.AdditionalContext), "no architect spec") {
+				t.Errorf("[%s] expected no missing-spec advisory after save, got %q", mode, resAfter.AdditionalContext)
+			}
+
+			// 4. sweep-prep attaches architect_spec across all 3 orchestration modes.
+			spRep, err := sweepprep.PrepareSweep(ctx, repo, sweepprep.SweepOptions{
+				SkipChecks:  true,
+				HomeDir:     home,
+				DiskUsageFn: omcAmpleDisk,
+			})
+			if err != nil {
+				t.Fatalf("[%s] PrepareSweep failed: %v", mode, err)
+			}
+			if spRep.ArchitectSpec == nil || !spRep.ArchitectSpec.Present || spRep.ArchitectSpec.Revision != 1 {
+				t.Errorf("[%s] expected sweep-prep to attach v1 ArchitectSpec, got %+v", mode, spRep.ArchitectSpec)
 			}
 		})
 	}

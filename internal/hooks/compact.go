@@ -185,6 +185,10 @@ func syncCoordinatorAckLatch(
 }
 
 func formatCompactReminderMarkdown(res *CompactReminderResult, userConfigWarnings []string) string {
+	return formatCompactReminderMarkdownWithSpecWarning(res, userConfigWarnings, "")
+}
+
+func formatCompactReminderMarkdownWithSpecWarning(res *CompactReminderResult, userConfigWarnings []string, archSpecWarning string) string {
 	var b strings.Builder
 	safeEvent := skills.SanitizeTerminalText(res.Event)
 	safeMode := skills.SanitizeTerminalText(res.Mode)
@@ -223,7 +227,50 @@ func formatCompactReminderMarkdown(res *CompactReminderResult, userConfigWarning
 	if res.FreezeActive {
 		freezeLabel = "ACTIVE (repo edits & git mutations blocked — run `stewardkit sweep-prep --unfreeze` after sweep completes)"
 	}
-	fmt.Fprintf(&b, "- **Sweep State:** freeze=%s | receipt=%s | open_findings=%d\n\n", freezeLabel, mdutil.FormatInlineCode(safeReceipt), res.OpenFindingsCount)
+	fmt.Fprintf(&b, "- **Sweep State:** freeze=%s | receipt=%s | open_findings=%d\n", freezeLabel, mdutil.FormatInlineCode(safeReceipt), res.OpenFindingsCount)
+
+	safeArchHandoff := sanitizeCompactSpecInline(res.ArchitectHandoff)
+	if res.ArchitectSpec != nil && res.ArchitectSpec.Present {
+		safeSpecPath := sanitizeCompactSpecInline(res.ArchitectSpec.Path)
+		safeUpdatedAt := sanitizeCompactSpecInline(res.ArchitectSpec.UpdatedAt)
+		revLabel := fmt.Sprintf("v%d", res.ArchitectSpec.Revision)
+		var metaParts []string
+		metaParts = append(metaParts, mdutil.FormatInlineCode(revLabel))
+		if safeUpdatedAt != "" {
+			metaParts = append(metaParts, "updated "+mdutil.FormatInlineCode(safeUpdatedAt))
+		}
+		metaParts = append(metaParts, fmt.Sprintf("owner_checkin_required=%t", res.ArchitectSpec.OwnerCheckinRequired))
+		if safeArchHandoff != "" {
+			fmt.Fprintf(
+				&b,
+				"- **Architect Handoff:** %s | **Architect Spec:** %s (%s)\n",
+				mdutil.FormatInlineCode(safeArchHandoff),
+				mdutil.FormatInlineCode(safeSpecPath),
+				strings.Join(metaParts, ", "),
+			)
+		} else {
+			fmt.Fprintf(
+				&b,
+				"- **Architect Spec:** %s (%s)\n",
+				mdutil.FormatInlineCode(safeSpecPath),
+				strings.Join(metaParts, ", "),
+			)
+		}
+	} else if safeArchHandoff != "" {
+		if !strings.EqualFold(safeArchHandoff, "off") {
+			fmt.Fprintf(
+				&b,
+				"- **Architect Handoff:** %s | **Architect Spec:** none (run `stewardkit spec save --file <scratchpad>` for multi-file/feature work)\n",
+				mdutil.FormatInlineCode(safeArchHandoff),
+			)
+		} else {
+			fmt.Fprintf(&b, "- **Architect Handoff:** %s\n", mdutil.FormatInlineCode(safeArchHandoff))
+		}
+	}
+	if safeSpecWarn := sanitizeCompactSpecInline(archSpecWarning); safeSpecWarn != "" {
+		fmt.Fprintf(&b, "- **WARNING (Architect Spec):** %s\n", safeSpecWarn)
+	}
+	b.WriteString("\n")
 
 	b.WriteString("### Hard Bans (Always Active — Even After Context Compaction)\n")
 	b.WriteString("1. **Lead never edits or mutates git when subagents are active** (`subagents`, or `auto` with subagents): delegate repo edits and git/PR commands to matched specialists.\n")
@@ -384,6 +431,16 @@ func formatCompactReminderMarkdown(res *CompactReminderResult, userConfigWarning
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+func sanitizeCompactSpecInline(s string) string {
+	return mdutil.SanitizeInlineControlChars(
+		prescreens.RedactSecretsInText(
+			skills.SanitizeTerminalText(
+				prescreens.RedactSecretsInText(s),
+			),
+		),
+	)
 }
 
 func buildCompactPreResolvedGit(
@@ -630,6 +687,30 @@ func BuildCompactReminder(
 	syncCoordinatorAckLatch(ctx, storeRepo, gitTop != "", cfg, opts, event, coordRec)
 	userConfigWarnings := collectCompactUserConfigWarnings(cfg, opts)
 
+	archHandoff := strings.TrimSpace(cfg.Specialists.ArchitectHandoff)
+	if archHandoff == "" {
+		archHandoff = config.ProfileDefaultsFor(cfg.Profile).SpecialistsArchitectHandoff
+	}
+	var archSpec *CompactArchitectSpec
+	archSpecWarning := ""
+	if gitTop != "" && strings.TrimSpace(branch) != "" {
+		archSpec = &CompactArchitectSpec{Present: false}
+		specRes, serr := sweepreceipt.LoadBranchSpec(storeRepo, cfg.Mode, branch, resolveOpts)
+		if serr != nil {
+			safeBranch := sanitizeCompactSpecInline(branch)
+			safeErr := sanitizeCompactSpecInline(serr.Error())
+			archSpecWarning = fmt.Sprintf("unable to load external Architect Spec for branch %q (%s)", safeBranch, safeErr)
+		} else if specRes != nil && specRes.Exists {
+			archSpec.Present = true
+			archSpec.Path = specRes.SpecPath
+			if specRes.Metadata != nil {
+				archSpec.Revision = specRes.Metadata.Revision
+				archSpec.UpdatedAt = specRes.Metadata.UpdatedAt
+				archSpec.OwnerCheckinRequired = specRes.Metadata.OwnerCheckinRequired
+			}
+		}
+	}
+
 	res := &CompactReminderResult{
 		OK:                        true,
 		Mode:                      cfg.Mode,
@@ -643,6 +724,8 @@ func BuildCompactReminder(
 		CoordinatorSkillPath:      coordSkillPath,
 		CoordinatorRecommendation: &coordRec,
 		TierMap:                   filteredTierMap,
+		ArchitectHandoff:          archHandoff,
+		ArchitectSpec:             archSpec,
 		Branch:                    branch,
 		HeadSHA:                   headSHA,
 		FreezeActive:              freezeActive,
@@ -650,7 +733,7 @@ func BuildCompactReminder(
 		OpenFindingsCount:         openFindingsCount,
 		RequiredReads:             requiredReads,
 	}
-	md := formatCompactReminderMarkdown(res, userConfigWarnings)
+	md := formatCompactReminderMarkdownWithSpecWarning(res, userConfigWarnings, archSpecWarning)
 	res.ReminderMarkdown = md
 	res.AdditionalContext = md
 	if md != "" {

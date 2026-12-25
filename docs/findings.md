@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/sdlc-specialists-routing-playbooks` | Dec 23, 2026, 8:33 PM CST | Completed (Dec 24, 2026, 9:58 PM CST) | Closed all 14 v2 spec audit gaps (F1-F14, Option 1 for F12), Round 1 sweep findings (CR-1..CR-3, SEC-1, SEC-2, SIMP-1), and Round 2 PERF-1; final 7-pass frozen sweep clean (0/0/0/0) at 11a0198. |
+| `feat/architect-first-spec-handoff` | Dec 25, 2026 | Completed (Dec 25, 2026, 2:27 PM CST) | Item 6 Architect-First Spec Handoff + Gaps 1A-4 + Leak Classes 1-6 + R7/R8 fixes verified cleanly |
 
 ## Active Branch Steps & Kept Findings
 
@@ -35,11 +35,18 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `W2A-R1-D1` | Dropped | — | Dropped | Security SEC-2A-2 — Dropped: Duplicate of W2A-R1-2 (PERF-R1-1). (Dec 21, 2026, 11:57 PM CST) |
 | `W2A-R1-D2` | Dropped | — | Dropped | Code Review coverage.md note — Dropped: Out-of-bar — expected consequence of owner-approved Wave 2A D-A1/D-A3 purge unifying Python onto statement-level DocReaderModeLexer. (Dec 21, 2026, 11:57 PM CST) |
 | `R3-REF-D1` | Dropped | — | Dropped | Intentional PassStamp field parity across StampPass, VerifyReceipt, and VerifyPreCommitFixVerify prevents caller drift (Dec 24, 2026, 7:32 PM CST) |
+| `D-1` | Dropped | — | Dropped | SEC-2(c) — Dropped: Verified false positive: gitutil.CompileBlockedStagedGlobs already folds pattern and path segments via strings.ToLower on all platforms. (Dec 25, 2026, 1:16 AM CST) |
+| `D-2` | Dropped | — | Dropped | REF-4 — Dropped: Fails Rule-of-Three (<3 sites): sync_metadata.go has only 2 distinct validator/floor branches. (Dec 25, 2026, 1:16 AM CST) |
+| `D-3` | Dropped | — | Dropped | CR-2 — Dropped: Duplicate of SEC-3, consolidated into T-3. (Dec 25, 2026, 1:16 AM CST) |
+| `D-4` | Dropped | — | Dropped | CR-4 — Dropped: Duplicate of SEC-6, consolidated into T-7. (Dec 25, 2026, 1:16 AM CST) |
+| `D-5` | Dropped | — | Dropped | RM-1 — Dropped: Duplicate/subset of CR-6, consolidated into T-10 and T-11. (Dec 25, 2026, 1:16 AM CST) |
+| `R8-D1` | Dropped | — | Dropped | Candidate duplicate inline sanitizer consolidation — Dropped: Fails Rule-of-Three (<3 sites): only 2 inline sanitizers across distinct packages (internal/sweepprep vs internal/sweepreceipt). (Dec 25, 2026, 2:27 PM CST) |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/architect-first-spec-handoff` | Dec 25, 2026 | Dec 25, 2026, 2:27 PM CST | — | Item 6 Architect-First Spec Handoff + Gaps 1A-4 + Leak Classes 1-6 + R7/R8 fixes verified cleanly |
 | `docs/roadmap-and-local-ignore` | — | Dec 24, 2026, 11:14 PM CST | — | Added public ROADMAP.md and gitignored ROADMAP.local.md; frozen sweep clean (0 findings) at b498076. |
 | `feat/sdlc-specialists-routing-playbooks` | Dec 23, 2026, 8:33 PM CST | Dec 24, 2026, 9:58 PM CST | — | Closed all 14 v2 spec audit gaps (F1-F14, Option 1 for F12), Round 1 sweep findings (CR-1..CR-3, SEC-1, SEC-2, SIMP-1), and Round 2 PERF-1; final 7-pass frozen sweep clean (0/0/0/0) at 11a0198. |
 | `fix/pre-v200-release-hardening` | Dec 23, 2026, 3:09 PM CST | Dec 23, 2026, 5:41 PM CST | — | Pre-v2.0.0 security hardening, resolved-nits archive, and zero-PR-until-clean release audit rule closure — Step (3) branch-scoped sweep and Step (4) full-release-scope (main..HEAD) independent security audit cleared 0 Critical \| 0 High \| 0 Medium \| 0 Low. |

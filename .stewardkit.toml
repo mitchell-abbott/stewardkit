@@ -39,7 +39,7 @@ performance_audit_paths = []
 verifier_audit_mode = "auto"
 verifier_audit_paths = []
 release_audit_mode = "auto"
-release_audit_paths = []
+release_audit_paths = ["tools/bump-version/**", "tools/render-manifests/**"]
 
 [stewardkit.docs]
 intent = "docs/intent.md"
@@ -62,6 +62,7 @@ repo_dir = ".stewardkit/specialists"
 min_match_score = 5.0
 ttl_days = 30
 installed_stale_days = 90
+architect_handoff = "auto"
 
 [stewardkit.simplify]
 dedup_prescreen = true

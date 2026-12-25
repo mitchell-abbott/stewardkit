@@ -573,7 +573,7 @@ func TestSyncRepoSpecialistsMetadata(t *testing.T) {
 		// Nil receiver returns non-nil slices so JSON emits [] rather than null.
 		var nilRes *SyncMetadataResult
 		nilCopy := nilRes.RedactedCopy()
-		if nilCopy.UpdatedFiles == nil || nilCopy.UnchangedFiles == nil || nilCopy.Warnings == nil {
+		if nilCopy.UpdatedFiles == nil || nilCopy.UnchangedFiles == nil || nilCopy.FloorBumps == nil || nilCopy.Warnings == nil {
 			t.Fatalf("expected non-nil slices from nil RedactedCopy, got %+v", nilCopy)
 		}
 
@@ -589,6 +589,7 @@ func TestSyncRepoSpecialistsMetadata(t *testing.T) {
 			},
 			UpdatedFiles:   []string{".stewardkit/" + ghTok + "/backend/SKILL.md"},
 			UnchangedFiles: []string{".stewardkit/" + urlCred + "/frontend/SKILL.md"},
+			FloorBumps:     []string{".stewardkit/" + ghTok + "/architect/SKILL.md: recommended_effort auto-bumped"},
 			Warnings:       []string{"remote " + urlCred + " & <tag> token " + ghTok},
 		}
 		directBytes, err := rawRes.MarshalJSON()
@@ -824,6 +825,182 @@ func TestSyncRepoSpecialistsMetadata(t *testing.T) {
 		})
 		if unchangedErr == nil || !strings.Contains(unchangedErr.Error(), "missing_hard_blocker") {
 			t.Fatalf("expected unchanged specialist with body drift to fail closed with missing_hard_blocker, got %v", unchangedErr)
+		}
+	})
+
+	t.Run("floor_auto_bump_v2_1_architect_tier_only_preserves_customizations_and_fails_closed_on_invalid", func(t *testing.T) {
+		fixedGenAt := "2026-01-15T12:34:56Z"
+		fixedNow := func() time.Time { return time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC) }
+		repo, home := makeSyncTestRepo(t, "repo")
+
+		cfg, err := config.Load(context.Background(), repo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		pkt, err := InspectRepoContext(context.Background(), repo, cfg, TailorContextOptions{StewardKitVersion: "2.2.0"})
+		if err != nil {
+			t.Fatalf("InspectRepoContext: %v", err)
+		}
+
+		injectTierEffort := func(doc, tierLine, effortLine, eol string) string {
+			needle := "stewardkit_version: "
+			return strings.Replace(doc, needle, tierLine+eol+effortLine+eol+needle, 1)
+		}
+
+		// 1. v2.1.0 architect/SKILL.md with BOTH keys already present (flagship + medium)
+		// and already-matching fingerprint hashes (CRLF): effort MUST auto-bump to high
+		// while preserving flagship, generated_at, comment, CRLF, and Markdown body byte-for-byte.
+		archDoc := injectTierEffort(
+			makeSyncTestSkillDoc("architect", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, fixedGenAt, "\r\n", ""),
+			"recommended_model_tier: flagship",
+			"recommended_effort: medium",
+			"\r\n",
+		)
+		archPath := writeSyncTestSkill(t, repo, "architect", archDoc)
+
+		// 2. Tier-only below-floor bump: security-audit with standard + xhigh -> flagship + xhigh
+		// (only tier bumped; above-floor xhigh effort preserved!).
+		secDoc := injectTierEffort(
+			makeSyncTestSkillDoc("security-audit", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, fixedGenAt, "\n", ""),
+			"recommended_model_tier: standard",
+			"recommended_effort: xhigh",
+			"\n",
+		)
+		secPath := writeSyncTestSkill(t, repo, "security-audit", secDoc)
+
+		// 3. Valid above-floor customization: systems-cli intentionally customized to flagship/medium
+		// (above its standard/medium default and lightweight/low floor) MUST remain untouched.
+		sysDoc := injectTierEffort(
+			makeSyncTestSkillDoc("systems-cli", pkt.Fingerprint.StewardKitVersion, pkt.Fingerprint.StackManifestHash, pkt.Fingerprint.RulesHash, fixedGenAt, "\n", ""),
+			"recommended_model_tier: flagship",
+			"recommended_effort: medium",
+			"\n",
+		)
+		sysPath := writeSyncTestSkill(t, repo, "systems-cli", sysDoc)
+
+		res, err := SyncRepoSpecialistsMetadata(context.Background(), SyncMetadataOptions{
+			RepoRoot:          repo,
+			HomeDir:           home,
+			StewardKitVersion: "2.2.0",
+			Now:               fixedNow,
+		})
+		if err != nil {
+			t.Fatalf("SyncRepoSpecialistsMetadata failed: %v", err)
+		}
+		if !res.OK {
+			t.Fatalf("expected OK=true, got %+v", res)
+		}
+		if !slices.Equal(res.UpdatedFiles, []string{
+			".stewardkit/specialists/architect/SKILL.md",
+			".stewardkit/specialists/security-audit/SKILL.md",
+		}) {
+			t.Fatalf("UpdatedFiles = %v, want [architect, security-audit]", res.UpdatedFiles)
+		}
+		if !slices.Equal(res.UnchangedFiles, []string{".stewardkit/specialists/systems-cli/SKILL.md"}) {
+			t.Fatalf("UnchangedFiles = %v, want [systems-cli]", res.UnchangedFiles)
+		}
+		if len(res.FloorBumps) != 2 {
+			t.Fatalf("expected 2 floor bumps, got %v", res.FloorBumps)
+		}
+
+		// Verify architect byte-for-byte CRLF, comment, generated_at, body, and effort bump.
+		gotArchRaw, err := os.ReadFile(archPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotArch := string(gotArchRaw)
+		if strings.Contains(strings.ReplaceAll(gotArch, "\r\n", ""), "\n") {
+			t.Fatalf("CRLF was corrupted in architect SKILL.md")
+		}
+		if !strings.Contains(gotArch, "# Preserve this frontmatter comment verbatim\r\n") {
+			t.Errorf("comment lost in architect SKILL.md")
+		}
+		if !strings.Contains(gotArch, "recommended_model_tier: flagship\r\n") || !strings.Contains(gotArch, "recommended_effort: high\r\n") {
+			t.Errorf("architect tier/effort not bumped as expected:\n%s", gotArch)
+		}
+		if !strings.Contains(gotArch, "generated_at: \""+fixedGenAt+"\"\r\n") {
+			t.Errorf("generated_at changed in architect SKILL.md")
+		}
+		oldArchSplit, _ := splitRawFrontmatterStrict("architect", archDoc)
+		newArchSplit, _ := splitRawFrontmatterStrict("architect", gotArch)
+		if newArchSplit.body != oldArchSplit.body {
+			t.Fatalf("architect Markdown body changed during floor auto-bump")
+		}
+
+		// Verify security-audit tier bumped to flagship while xhigh effort preserved.
+		gotSecRaw, err := os.ReadFile(secPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotSec := string(gotSecRaw)
+		if !strings.Contains(gotSec, "recommended_model_tier: flagship\n") || !strings.Contains(gotSec, "recommended_effort: xhigh\n") {
+			t.Errorf("security-audit tier/effort not updated as expected:\n%s", gotSec)
+		}
+		if !strings.Contains(gotSec, "generated_at: \""+fixedGenAt+"\"\n") {
+			t.Errorf("generated_at changed in security-audit SKILL.md")
+		}
+
+		// Verify systems-cli flagship/medium customization preserved byte-for-byte.
+		gotSysRaw, err := os.ReadFile(sysPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotSysRaw) != sysDoc {
+			t.Fatalf("systems-cli above-floor customization was modified")
+		}
+
+		// Idempotent second run produces zero updates and zero floor bumps.
+		res2, err := SyncRepoSpecialistsMetadata(context.Background(), SyncMetadataOptions{
+			RepoRoot:          repo,
+			HomeDir:           home,
+			StewardKitVersion: "2.2.0",
+			Now:               fixedNow,
+		})
+		if err != nil {
+			t.Fatalf("second sync failed: %v", err)
+		}
+		if len(res2.UpdatedFiles) != 0 || len(res2.FloorBumps) != 0 || len(res2.UnchangedFiles) != 3 {
+			t.Fatalf("expected idempotent second run, got updated=%v bumps=%v unchanged=%v", res2.UpdatedFiles, res2.FloorBumps, res2.UnchangedFiles)
+		}
+
+		// Fail closed on invalid/vendor/quoted/empty/multiline tier/effort values (NEVER silently rewrite).
+		invalidCases := []struct {
+			name       string
+			tierLine   string
+			effortLine string
+			wantSub    string
+		}{
+			{"vendor_model_name", "recommended_model_tier: claude-3-opus", "recommended_effort: high", "canonical lowercase single-line enum"},
+			{"quoted_tier", `recommended_model_tier: "flagship"`, "recommended_effort: high", "canonical lowercase single-line enum"},
+			{"uppercase_effort", "recommended_model_tier: flagship", "recommended_effort: High", "canonical lowercase single-line enum"},
+			{"empty_tier", "recommended_model_tier:", "recommended_effort: high", "canonical lowercase single-line enum"},
+			{"multiline_effort", "recommended_model_tier: flagship", "recommended_effort: high\n  extra", "must not use multiline continuation"},
+		}
+		for _, tc := range invalidCases {
+			t.Run(tc.name, func(t *testing.T) {
+				badRepo, badHome := makeSyncTestRepo(t, "repo")
+				badDoc := injectTierEffort(
+					makeSyncTestSkillDoc("architect", "2.2.0", strings.Repeat("1", 64), strings.Repeat("2", 64), fixedGenAt, "\n", ""),
+					tc.tierLine,
+					tc.effortLine,
+					"\n",
+				)
+				badPath := writeSyncTestSkill(t, badRepo, "architect", badDoc)
+
+				_, badErr := SyncRepoSpecialistsMetadata(context.Background(), SyncMetadataOptions{
+					RepoRoot:          badRepo,
+					HomeDir:           badHome,
+					StewardKitVersion: "2.2.0",
+					Now:               fixedNow,
+				})
+				if badErr == nil || !strings.Contains(badErr.Error(), tc.wantSub) {
+					t.Fatalf("%s: expected error containing %q, got %v", tc.name, tc.wantSub, badErr)
+				}
+				afterBytes, readErr := os.ReadFile(badPath)
+				if readErr != nil || string(afterBytes) != badDoc {
+					t.Fatalf("%s: invalid skill file was unexpectedly mutated on disk", tc.name)
+				}
+			})
 		}
 	})
 }

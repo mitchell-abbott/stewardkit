@@ -35,6 +35,7 @@ type InitOptions struct {
 	PerformanceAudit             *bool // nil -> true
 	VerifierAudit                *bool // nil -> profile default ("off" in light, "auto" in standard/strict)
 	ReleaseAudit                 *bool // nil -> profile default ("off" in light, "auto" in standard/strict)
+	NoArchitectHandoff           bool  // true -> sets specialists.architect_handoff = "off"
 	DefaultBranch                *string
 	MergeStrategy                *string
 	PushPolicy                   *string
@@ -201,6 +202,10 @@ func buildInitConfig(opts InitOptions) (*config.Config, error) {
 	if opts.ReleaseAudit != nil && !*opts.ReleaseAudit {
 		relMode = "off"
 	}
+	specCfg := config.DefaultSpecialistsConfigForProfile(base.Profile)
+	if opts.NoArchitectHandoff {
+		specCfg.ArchitectHandoff = "off"
+	}
 
 	cfg := &config.Config{
 		SchemaVersion:                config.CurrentSchemaVersion,
@@ -245,7 +250,7 @@ func buildInitConfig(opts InitOptions) (*config.Config, error) {
 		},
 		Docs:           docsCfg,
 		Tests:          config.TestsConfig{Roots: testRoots, CheckDocReaders: true, IgnoreGlobs: []string{}, Command: []string{}},
-		Specialists:    config.DefaultSpecialistsConfig(),
+		Specialists:    specCfg,
 		Simplify:       config.DefaultSimplifyConfig(base.Profile),
 		LocalOverrides: []string{},
 		ConfigWarnings: []string{},

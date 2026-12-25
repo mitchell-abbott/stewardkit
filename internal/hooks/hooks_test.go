@@ -1470,7 +1470,7 @@ func TestHooksCompactReminderAndHarnessInstall(t *testing.T) {
 		if !strings.Contains(rawStr, `"permissions"`) || !strings.Contains(rawStr, "echo user-pre-hook") ||
 			!strings.Contains(rawStr, "stewardkit hooks guard --event PreToolUse --format claude") ||
 			!strings.Contains(rawStr, "stewardkit hooks guard --event PostToolUse --format claude") ||
-			!strings.Contains(rawStr, "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|invoke_subagent") ||
+			!strings.Contains(rawStr, "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task|invoke_subagent|SendMessage|send_message") ||
 			!strings.Contains(rawStr, "Write|Edit|MultiEdit|NotebookEdit|Agent|Task|invoke_subagent") {
 			t.Errorf("merged settings missing user or StewardKit entries:\n%s", rawStr)
 		}
@@ -1649,6 +1649,52 @@ func TestHooksCompactReminderAndHarnessInstall(t *testing.T) {
 				t.Errorf("CheckHarnessHooks(--user symlinked ~/.claude -> .git) err = %v, want .git refusal", err)
 			}
 			assertNoFile("settings.json")
+		}
+	})
+
+	t.Run("all_eight_tool_matcher_harnesses_pretooluse_send_message", func(t *testing.T) {
+		hasMatcherToken := func(matcher, want string) bool {
+			for _, tok := range strings.Split(matcher, "|") {
+				if tok == want {
+					return true
+				}
+			}
+			return false
+		}
+
+		// Antigravity PreToolUse must include send_message.
+		if !hasMatcherToken(antigravityPreToolUseMatcher, "send_message") {
+			t.Errorf("antigravity PreToolUse matcher missing send_message: %q", antigravityPreToolUseMatcher)
+		}
+		if hasMatcherToken(antigravityPreToolUseMatcher, "SendMessage") {
+			t.Errorf("antigravity PreToolUse matcher unexpectedly includes SendMessage: %q", antigravityPreToolUseMatcher)
+		}
+
+		// All 7 non-Antigravity tool-matcher harnesses must include both SendMessage
+		// and send_message in PreToolUse/BeforeTool and exclude both from PostToolUse/AfterTool.
+		sevenHarnesses := []string{"claude", "codex", "junie", "qwen", "gemini", "kiro", "factory"}
+		for _, h := range sevenHarnesses {
+			specs, ok := groupedJSONHarnessSpecs[h]
+			if !ok {
+				t.Fatalf("missing groupedJSONHarnessSpecs entry for %q", h)
+			}
+			foundPre := false
+			for _, spec := range specs {
+				switch spec.event {
+				case GuardEventPreToolUse, "BeforeTool":
+					foundPre = true
+					if !hasMatcherToken(spec.matcher, "SendMessage") || !hasMatcherToken(spec.matcher, "send_message") {
+						t.Errorf("%s %s matcher missing SendMessage/send_message: %q", h, spec.event, spec.matcher)
+					}
+				case GuardEventPostToolUse, "AfterTool":
+					if hasMatcherToken(spec.matcher, "SendMessage") || hasMatcherToken(spec.matcher, "send_message") {
+						t.Errorf("%s %s matcher must NOT include SendMessage/send_message: %q", h, spec.event, spec.matcher)
+					}
+				}
+			}
+			if !foundPre {
+				t.Errorf("%s missing PreToolUse/BeforeTool spec", h)
+			}
 		}
 	})
 }

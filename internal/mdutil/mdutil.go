@@ -4,6 +4,7 @@
 package mdutil
 
 import (
+	"bytes"
 	"sort"
 	"strings"
 
@@ -98,8 +99,23 @@ var (
 		),
 	)
 
-	codeSpanIndexKey  = parser.NewContextKey()
-	codeSpanBoundsKey = []byte("mdutil_codespan_bounds")
+	// inlineCodeAndHTMLParser parses inline CommonMark §6.1 code spans (higher
+	// priority) and CommonMark §6.6 HTML comments (via htmlCommentDelegate
+	// delegating to goldmark's NewRawHTMLParser) over non-code prose chunks so
+	// code spans protect embedded `<!--` text while staying strictly O(N).
+	inlineCodeAndHTMLParser = parser.NewParser(
+		parser.WithBlockParsers(
+			util.Prioritized(&rawLineBlockParser{}, 100),
+		),
+		parser.WithInlineParsers(
+			util.Prioritized(&linearCodeSpanParser{}, 100),
+			util.Prioritized(&htmlCommentDelegate{raw: parser.NewRawHTMLParser()}, 200),
+		),
+	)
+
+	codeSpanIndexKey        = parser.NewContextKey()
+	htmlCommentLastCloseKey = parser.NewContextKey()
+	codeSpanBoundsKey       = []byte("mdutil_codespan_bounds")
 )
 
 // StripYAMLFrontmatter strips a valid leading YAML frontmatter block (`---` on
@@ -522,6 +538,210 @@ func UnwrapSingleInlineCode(raw string) string {
 	return b.String()
 }
 
+// ExtractInlineCodeSpans extracts the unwrapped contents of all CommonMark §6.1
+// inline code spans (*ast.CodeSpan) in markdown in document order, skipping all
+// fenced (``` / ~~~) and 4-space indented code blocks via ParseGFM and
+// Document.AllCodeLineMask(). Runs in strictly O(len(markdown)) time using
+// goldmark's inlineCodeParser. Always returns a non-nil slice.
+func ExtractInlineCodeSpans(markdown string) []string {
+	out := []string{}
+	if strings.IndexByte(markdown, '`') < 0 {
+		return out
+	}
+
+	doc := ParseGFM(markdown, ParseOptions{})
+	codeMask := doc.AllCodeLineMask()
+
+	flushChunk := func(chunkLines []string) {
+		if len(chunkLines) == 0 {
+			return
+		}
+		chunk := strings.Join(chunkLines, "\n")
+		if strings.IndexByte(chunk, '`') < 0 {
+			return
+		}
+		src := []byte(chunk)
+		root := inlineCodeParser.Parse(text.NewReader(src))
+		_ = ast.Walk(root, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
+			if !entering {
+				return ast.WalkContinue, nil
+			}
+			cs, ok := node.(*ast.CodeSpan)
+			if !ok {
+				return ast.WalkContinue, nil
+			}
+			var b strings.Builder
+			for child := cs.FirstChild(); child != nil; child = child.NextSibling() {
+				if t, ok := child.(*ast.Text); ok {
+					b.Write(t.Segment.Value(src))
+				}
+			}
+			val := b.String()
+			if strings.IndexByte(val, '\n') >= 0 {
+				val = strings.ReplaceAll(val, "\n", " ")
+			}
+			out = append(out, val)
+			return ast.WalkSkipChildren, nil
+		})
+	}
+
+	var chunk []string
+	for i, line := range doc.Lines {
+		if (i < len(codeMask) && codeMask[i]) || strings.TrimSpace(line) == "" {
+			flushChunk(chunk)
+			chunk = chunk[:0]
+			continue
+		}
+		chunk = append(chunk, line)
+	}
+	flushChunk(chunk)
+	return out
+}
+
+// StripHTMLCommentsOutsideCode removes CommonMark HTML comments (`<!-- ... -->`)
+// outside fenced code blocks, 4-space indented code blocks, and inline code
+// spans using goldmark's GFM block AST (*ast.HTMLBlock, AllCodeLineMask) and
+// inline AST (*ast.CodeSpan + *ast.RawHTML). Fenced/indented code blocks and
+// inline code spans (such as “ `<!-- stewardkit:start` “) are preserved
+// verbatim.
+func StripHTMLCommentsOutsideCode(markdown string) string {
+	if markdown == "" || !strings.Contains(markdown, "<!--") {
+		return markdown
+	}
+
+	doc := ParseGFM(markdown, ParseOptions{})
+	if len(doc.Lines) == 0 {
+		return doc.Raw
+	}
+	codeMask := doc.AllCodeLineMask()
+	closedCommentBlockMask := make([]bool, len(doc.Lines))
+	unclosedCommentBlockMask := make([]bool, len(doc.Lines))
+
+	_ = ast.Walk(doc.Root, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		hb, ok := node.(*ast.HTMLBlock)
+		if !ok || hb.HTMLBlockType != ast.HTMLBlockType2 {
+			return ast.WalkContinue, nil
+		}
+		if hb.Lines().Len() == 0 {
+			return ast.WalkSkipChildren, nil
+		}
+		startLine := doc.LineAtBodyOffset(hb.Lines().At(0).Start)
+		endLine := doc.LineAtBodyOffset(hb.Lines().At(hb.Lines().Len() - 1).Start)
+		if hb.ClosureLine.Len() > 0 {
+			if cl := doc.LineAtBodyOffset(hb.ClosureLine.Start); cl > endLine {
+				endLine = cl
+			}
+		}
+		hasClose := false
+		for ln := startLine; ln <= endLine; ln++ {
+			if ln >= 1 && ln <= len(doc.Lines) && strings.Contains(doc.Lines[ln-1], "-->") {
+				hasClose = true
+				break
+			}
+		}
+		for ln := startLine; ln <= endLine; ln++ {
+			if ln >= 1 && ln <= len(doc.Lines) && !codeMask[ln-1] {
+				if hasClose {
+					closedCommentBlockMask[ln-1] = true
+				} else {
+					unclosedCommentBlockMask[ln-1] = true
+				}
+			}
+		}
+		return ast.WalkSkipChildren, nil
+	})
+
+	outLines := make([]string, 0, len(doc.Lines))
+	var chunk []string
+	flushChunk := func() {
+		if len(chunk) == 0 {
+			return
+		}
+		outLines = append(outLines, stripInlineHTMLCommentsInChunk(chunk)...)
+		chunk = chunk[:0]
+	}
+
+	for i, line := range doc.Lines {
+		if i < len(codeMask) && codeMask[i] {
+			flushChunk()
+			outLines = append(outLines, line)
+			continue
+		}
+		if unclosedCommentBlockMask[i] {
+			flushChunk()
+			outLines = append(outLines, "")
+			continue
+		}
+		if !closedCommentBlockMask[i] && strings.TrimSpace(line) == "" {
+			flushChunk()
+			outLines = append(outLines, line)
+			continue
+		}
+		chunk = append(chunk, line)
+	}
+	flushChunk()
+
+	res := strings.Join(outLines, "\n")
+	if strings.HasSuffix(doc.Raw, "\n") && !strings.HasSuffix(res, "\n") {
+		res += "\n"
+	}
+	return res
+}
+
+func stripInlineHTMLCommentsInChunk(chunkLines []string) []string {
+	chunk := strings.Join(chunkLines, "\n")
+	if !strings.Contains(chunk, "<!--") || !strings.Contains(chunk, "-->") {
+		return chunkLines
+	}
+
+	src := []byte(chunk)
+	root := inlineCodeAndHTMLParser.Parse(text.NewReader(src))
+	var removeSpans []byteSpan
+
+	_ = ast.Walk(root, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		switch n := node.(type) {
+		case *ast.CodeSpan:
+			return ast.WalkSkipChildren, nil
+		case *ast.RawHTML:
+			segLen := n.Segments.Len()
+			if segLen == 0 {
+				return ast.WalkSkipChildren, nil
+			}
+			start := n.Segments.At(0).Start
+			end := n.Segments.At(segLen - 1).Stop
+			if start >= 0 && end <= len(src) && start < end && bytes.HasPrefix(src[start:end], []byte("<!--")) {
+				removeSpans = append(removeSpans, byteSpan{start: start, end: end})
+			}
+			return ast.WalkSkipChildren, nil
+		}
+		return ast.WalkContinue, nil
+	})
+	if len(removeSpans) == 0 {
+		return chunkLines
+	}
+
+	var b strings.Builder
+	b.Grow(len(chunk))
+	pos := 0
+	for _, sp := range removeSpans {
+		if sp.start < pos || sp.end > len(chunk) {
+			continue
+		}
+		b.WriteString(chunk[pos:sp.start])
+		pos = sp.end
+	}
+	if pos < len(chunk) {
+		b.WriteString(chunk[pos:])
+	}
+	return strings.Split(b.String(), "\n")
+}
+
 // --- Internal AST, fence, and linear-time goldmark inline parser helpers ---
 
 func buildLineStarts(body string) []int {
@@ -800,4 +1020,29 @@ func allASCIIByte(b []byte, ch byte) bool {
 		}
 	}
 	return true
+}
+
+// htmlCommentDelegate wraps goldmark's parser.NewRawHTMLParser() so only
+// `<!--` openers preceding the chunk's final `-->` invoke goldmark's raw HTML
+// inline parsing, avoiding quadratic EOF rescans on unmatched `<` triggers.
+type htmlCommentDelegate struct {
+	raw parser.InlineParser
+}
+
+func (d *htmlCommentDelegate) Trigger() []byte {
+	return []byte{'<'}
+}
+
+func (d *htmlCommentDelegate) Parse(parent ast.Node, block text.Reader, pc parser.Context) ast.Node {
+	line, seg := block.PeekLine()
+	if !bytes.HasPrefix(line, []byte("<!--")) {
+		return nil
+	}
+	lastClose := pc.ComputeIfAbsent(htmlCommentLastCloseKey, func() any {
+		return bytes.LastIndex(block.Source(), []byte("-->"))
+	}).(int)
+	if lastClose < 0 || seg.Start >= lastClose {
+		return nil
+	}
+	return d.raw.Parse(parent, block, pc)
 }

@@ -2505,13 +2505,17 @@ func formatDoctorModelRoutingSummary(cfg *config.Config) string {
 	if coordRouting == "" {
 		coordRouting = config.DefaultSpecialistsCoordinatorModelRouting
 	}
+	archHandoff := strings.TrimSpace(cfg.Specialists.ArchitectHandoff)
+	if archHandoff == "" {
+		archHandoff = config.ProfileDefaultsFor(cfg.Profile).SpecialistsArchitectHandoff
+	}
 	var tierMapHarnesses []string
 	for _, h := range harnesses.CanonicalIDs() {
 		if hm, ok := cfg.Specialists.TierMap[h]; ok && !hm.IsEmpty() {
 			tierMapHarnesses = append(tierMapHarnesses, h)
 		}
 	}
-	summary := fmt.Sprintf("model_routing=%s, coordinator_model_routing=%s", modelRouting, coordRouting)
+	summary := fmt.Sprintf("model_routing=%s, coordinator_model_routing=%s, architect_handoff=%s", modelRouting, coordRouting, archHandoff)
 	if len(tierMapHarnesses) > 0 {
 		summary += fmt.Sprintf(", tier_map=[%s]", strings.Join(tierMapHarnesses, ", "))
 	}

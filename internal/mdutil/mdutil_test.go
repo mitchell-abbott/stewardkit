@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/mitchell-abbott/stewardkit/internal/testutil"
 )
 
 func TestParseGFMAndFrontmatter(t *testing.T) {
@@ -583,6 +585,208 @@ func TestInlineCodeHelpers(t *testing.T) {
 			if got := UnwrapSingleInlineCode(formatted); got != val {
 				t.Errorf("UnwrapSingleInlineCode(FormatInlineCode(%q)) = %q (formatted=%q)", val, got, formatted)
 			}
+		}
+	})
+
+	t.Run("extract_inline_code_spans", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			in   string
+			want []string
+		}{
+			{
+				name: "empty_and_no_backticks",
+				in:   "plain prose with no code spans\n",
+				want: []string{},
+			},
+			{
+				name: "single_and_multi_backtick_and_adjacent",
+				in:   "Edit `internal/mdutil/mdutil.go` and ``foo `bar` baz`` plus `a.go`/`b.go` and `x.go``y.go` and `` `wrapped` ``.",
+				want: []string{"internal/mdutil/mdutil.go", "foo `bar` baz", "a.go", "b.go", "x.go``y.go", "`wrapped`"},
+			},
+			{
+				name: "skips_backtick_and_tilde_fenced_blocks",
+				in: strings.Join([]string{
+					"Before `keep/one.go`.",
+					"```go",
+					"// `ignore/in_backtick_fence.go`",
+					"```",
+					"Middle `keep/two.go`.",
+					"~~~markdown",
+					"Use `ignore/in_tilde_fence.go`",
+					"~~~",
+					"After `keep/three.go`.",
+				}, "\n"),
+				want: []string{"keep/one.go", "keep/two.go", "keep/three.go"},
+			},
+			{
+				name: "skips_indented_code_blocks_and_preserves_list_items",
+				in: strings.Join([]string{
+					"- Item `keep/list.go`",
+					"    continuation `keep/list_cont.go`",
+					"",
+					"Paragraph ending the list `keep/para.go`.",
+					"",
+					"    `ignore/indented_block.go`",
+					"    ``ignore/indented_double.go``",
+					"",
+					"Final `keep/end.go`.",
+				}, "\n"),
+				want: []string{"keep/list.go", "keep/list_cont.go", "keep/para.go", "keep/end.go"},
+			},
+			{
+				name: "unmatched_backticks_do_not_pair_across_blank_lines_or_fences",
+				in: strings.Join([]string{
+					"Unmatched ` opener",
+					"",
+					"Next paragraph `keep/valid.go` and trailing `",
+					"```",
+					"fenced",
+					"```",
+					"After fence `keep/after.go`",
+				}, "\n"),
+				want: []string{"keep/valid.go", "keep/after.go"},
+			},
+			{
+				name: "multiline_inline_span_normalizes_newline_to_space",
+				in:   "Span `line1\nline2` end.",
+				want: []string{"line1 line2"},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				got := ExtractInlineCodeSpans(tc.in)
+				if got == nil {
+					t.Fatalf("ExtractInlineCodeSpans returned nil, want non-nil slice")
+				}
+				if !reflect.DeepEqual(got, tc.want) {
+					t.Errorf("ExtractInlineCodeSpans() = %#v, want %#v", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("strip_html_comments_outside_code", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			in   string
+			want string
+		}{
+			{
+				name: "preserves_inline_code_span_comment_markers",
+				in:   "Marker `<!-- stewardkit:start` stays intact <!-- real comment --> end.",
+				want: "Marker `<!-- stewardkit:start` stays intact  end.",
+			},
+			{
+				name: "preserves_fenced_and_indented_code_blocks",
+				in: strings.Join([]string{
+					"<!-- top comment -->",
+					"```html",
+					"<!-- keep fenced -->",
+					"```",
+					"",
+					"    <!-- keep indented -->",
+					"",
+					"<span>keep tag</span> <!-- drop inline -->",
+				}, "\n"),
+				want: strings.Join([]string{
+					"",
+					"```html",
+					"<!-- keep fenced -->",
+					"```",
+					"",
+					"    <!-- keep indented -->",
+					"",
+					"<span>keep tag</span> ",
+				}, "\n"),
+			},
+			{
+				name: "strips_multiline_and_unclosed_comment_blocks",
+				in: strings.Join([]string{
+					"<!--",
+					"multi line",
+					"",
+					"with blank line",
+					"-->",
+					"Keep this line.",
+					"<!-- unclosed to eof",
+					"still comment",
+				}, "\n"),
+				want: strings.Join([]string{
+					"",
+					"Keep this line.",
+					"",
+					"",
+				}, "\n"),
+			},
+			{
+				name: "commonmark_short_and_boundary_comments",
+				in:   "a<!-->b<!--->c<!-- normal -->d`<!-- keep -->`e",
+				want: "abcd`<!-- keep -->`e",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				if got := StripHTMLCommentsOutsideCode(tc.in); got != tc.want {
+					t.Errorf("StripHTMLCommentsOutsideCode() =\n%q\nwant:\n%q", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("strip_html_comments_outside_code_linear_stress", func(t *testing.T) {
+		t.Parallel()
+		budget := testutil.LinearBudget(2 * time.Second)
+		cases := []struct {
+			name string
+			in   string
+		}{
+			{
+				name: "repeated_unclosed_comment_without_close",
+				in:   "lead " + strings.Repeat("<!-- ", 4000),
+			},
+			{
+				name: "valid_comment_then_repeated_unclosed_comments",
+				in:   "lead <!-- ok --> " + strings.Repeat("<!-- ", 4000),
+			},
+			{
+				name: "repeated_comment_openers_with_single_trailing_close",
+				in:   "lead " + strings.Repeat("<!-- ", 4000) + "-->",
+			},
+			{
+				name: "valid_comment_with_repeated_pi_openers",
+				in:   "lead <!-- ok --> " + strings.Repeat("<? ", 4000),
+			},
+			{
+				name: "valid_comment_with_repeated_decl_openers",
+				in:   "lead <!-- ok --> " + strings.Repeat("<!A ", 4000),
+			},
+			{
+				name: "valid_comment_with_repeated_cdata_openers",
+				in:   "lead <!-- ok --> " + strings.Repeat("<![CDATA[ ", 4000),
+			},
+			{
+				name: "valid_comment_with_repeated_unclosed_tags",
+				in:   "lead <!-- ok --> " + strings.Repeat(`<a x="`, 4000),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				t0 := time.Now()
+				got := StripHTMLCommentsOutsideCode(tc.in)
+				if dt := time.Since(t0); dt > budget {
+					t.Fatalf("%s took %v (budget %v; non-linear blowup)", tc.name, dt, budget)
+				}
+				if strings.Contains(got, "<!-- ok -->") {
+					t.Errorf("%s failed to strip valid comment", tc.name)
+				}
+			})
 		}
 	})
 }

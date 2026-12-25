@@ -669,6 +669,10 @@ func TestAllCLISubcommandsErrorEnvelopeAndExitCodes(t *testing.T) {
 		"skills cache list":    {"--repo", brokenRepo, "--json"},
 		"skills cache prune":   {"--repo", brokenRepo, "--json"},
 		"skills cache clear":   {"--repo", brokenRepo, "--json"},
+		"spec save":            {"--file", missingSkillFile, "--branch", "feat/x", "--json", brokenRepo},
+		"spec validate":        {"--branch", "feat/x", "--json", brokenRepo},
+		"spec show":            {"--branch", "feat/x", "--json", brokenRepo},
+		"spec clear":           {"--branch", "feat/x", "--json", brokenRepo},
 	}
 
 	// Pure in-memory read-only `cobra.NoArgs` commands that inspect only compiled
