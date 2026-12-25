@@ -3,6 +3,7 @@ dist/
 build/
 .env
 .stewardkit.local.toml
+ROADMAP.local.md
 .DS_Store
 Thumbs.db
 *.db
