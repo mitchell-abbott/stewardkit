@@ -7894,7 +7894,7 @@ func TestBatch2AConfigAntiTamperAndEveryCommitPRReceipt(t *testing.T) {
 		// F1 regression: set-tier --home .git, --home ., mid-freeze set-tier, and restricted subagents are blocked,
 		// while normal Lead set-tier outside freeze with external home is allowed.
 		f1TOML := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1)
-		f1TOML = strings.Replace(f1TOML, "[stewardkit.bar]\n", "[stewardkit.bar]\nblocked_new_globs = [\".config/**\"]\n", 1)
+		f1TOML = strings.Replace(f1TOML, "[stewardkit.bar]\n", "[stewardkit.bar]\nblocked_new_globs = [\".config/**\", \"AppData/**\"]\n", 1)
 		f1Repo, f1Home, f1Env := initTestGitRepo(t, f1TOML)
 		writeTestFile(t, filepath.Join(f1Repo, ".stewardkit", "specialists", "git-workflow", "SKILL.md"),
 			makeValidGuardSpecialistSkill("git-workflow", "stewardkit-tailored-git-workflow", "standard", "medium"), 0o644)
@@ -7935,6 +7935,18 @@ func TestBatch2AConfigAntiTamperAndEveryCommitPRReceipt(t *testing.T) {
 			ToolInput: map[string]any{"command": "stewardkit user-config set-tier --home . --harness claude --tier flagship --model m"},
 		}), f1Opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "blocked_new_globs" {
 			t.Errorf("set-tier --home . as backend = (%+v, %v), want deny/blocked_new_globs", dec, err)
+		}
+
+		// Explicit Platform: "windows" check (classifyStewardkitUserConfig derives AppData/Roaming/stewardkit/config.toml on Windows).
+		winF1Opts := f1Opts
+		winF1Opts.Platform = "windows"
+		if dec, err := EvaluateGuard(ctx, f1Repo, mustJSON(t, GuardInput{
+			Cwd:       f1Repo,
+			ToolName:  "Bash",
+			AgentType: "backend",
+			ToolInput: map[string]any{"command": "stewardkit user-config set-tier --home . --harness claude --tier flagship --model m"},
+		}), winF1Opts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "blocked_new_globs" {
+			t.Errorf("set-tier --home . as backend (windows) = (%+v, %v), want deny/blocked_new_globs", dec, err)
 		}
 
 		// Restricted subagents (read-only, git-workflow, docs-only, specialist-author) running set-tier without --home -> deny/subagent_write_authority.
