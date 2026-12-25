@@ -1668,11 +1668,49 @@ func TestBuildCompactReminder_ArchitectSpecReinjection(t *testing.T) {
 			t.Errorf("formatCompactReminderMarkdown missing backtick-fenced path %q:\n%s", wantFenced, md)
 		}
 
-		// Two-pass redaction: a BiDi-split token that only reassembles after BiDi stripping must still be redacted.
-		bidiSplitSecret := "ghp_" + "\u202e" + "1234567890abcdef" + "1234567890abcdef" + "1234"
-		sanitizedSplit := sanitizeCompactSpecInline("/tmp/spec-" + bidiSplitSecret + ".md")
-		if strings.Contains(sanitizedSplit, "\u202e") || strings.Contains(sanitizedSplit, secret) {
-			t.Errorf("sanitizeCompactSpecInline leaked BiDi-split secret: %q", sanitizedSplit)
+		// Two-pass redaction: BiDi-split and ANSI-split tokens that only reassemble after
+		// SanitizeTerminalText must be redacted across sanitizeCompactSpecInline,
+		// CompactArchitectSpec.RedactedCopy, and CompactReminderResult.RedactedCopy.
+		bodyFrag := "1234567890abcdef" + "1234567890abcdef" + "1234"
+		for _, tc := range []struct {
+			name  string
+			split string
+		}{
+			{"bidi_split", "ghp_" + "\u202e" + bodyFrag},
+			{"ansi_split", "ghp_" + "\x1b[31m" + bodyFrag},
+		} {
+			sanitized := sanitizeCompactSpecInline("/tmp/spec-" + tc.split + ".md")
+			if !strings.Contains(sanitized, "REDACTED") || strings.Contains(sanitized, bodyFrag) || strings.Contains(sanitized, "\u202e") || strings.Contains(sanitized, "\x1b") {
+				t.Errorf("%s: sanitizeCompactSpecInline failed two-pass redaction: %q", tc.name, sanitized)
+			}
+
+			specCopy := (&CompactArchitectSpec{
+				Present:   true,
+				Path:      "/tmp/spec-" + tc.split + ".md",
+				UpdatedAt: "2026-06-01T12:00:00Z-" + tc.split,
+			}).RedactedCopy()
+			for fieldName, val := range map[string]string{
+				"CompactArchitectSpec.Path":      specCopy.Path,
+				"CompactArchitectSpec.UpdatedAt": specCopy.UpdatedAt,
+			} {
+				if !strings.Contains(val, "REDACTED") || strings.Contains(val, bodyFrag) || strings.Contains(val, "\u202e") || strings.Contains(val, "\x1b") {
+					t.Errorf("%s: %s failed two-pass redaction: %q", tc.name, fieldName, val)
+				}
+			}
+
+			remCopy := (&CompactReminderResult{
+				ArchitectHandoff: "auto-" + tc.split,
+				ArchitectSpec: &CompactArchitectSpec{
+					Present: true,
+					Path:    "/tmp/spec-" + tc.split + ".md",
+				},
+			}).RedactedCopy()
+			if !strings.Contains(remCopy.ArchitectHandoff, "REDACTED") || strings.Contains(remCopy.ArchitectHandoff, bodyFrag) || strings.Contains(remCopy.ArchitectHandoff, "\u202e") || strings.Contains(remCopy.ArchitectHandoff, "\x1b") {
+				t.Errorf("%s: CompactReminderResult.ArchitectHandoff failed two-pass redaction: %q", tc.name, remCopy.ArchitectHandoff)
+			}
+			if remCopy.ArchitectSpec == nil || !strings.Contains(remCopy.ArchitectSpec.Path, "REDACTED") || strings.Contains(remCopy.ArchitectSpec.Path, bodyFrag) {
+				t.Errorf("%s: CompactReminderResult.ArchitectSpec.Path failed two-pass redaction: %+v", tc.name, remCopy.ArchitectSpec)
+			}
 		}
 	})
 

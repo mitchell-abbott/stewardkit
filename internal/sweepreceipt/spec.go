@@ -407,7 +407,11 @@ func (r *ShowSpecResult) RedactedCopy() ShowSpecResult {
 		SpecPath:  sanitizeSpecInline(r.SpecPath),
 		MetaPath:  sanitizeSpecInline(r.MetaPath),
 		Metadata:  metaOut,
-		Content:   prescreens.RedactSecretsInText(r.Content),
+		Content: prescreens.RedactSecretsInText(
+			skills.SanitizeMultilineTerminalText(
+				prescreens.RedactSecretsInText(r.Content),
+			),
+		),
 	}
 }
 
@@ -483,7 +487,13 @@ func (r ClearSpecResult) MarshalJSON() ([]byte, error) {
 }
 
 func sanitizeSpecInline(s string) string {
-	return mdutil.SanitizeInlineControlChars(prescreens.RedactSecretsInText(s))
+	return mdutil.SanitizeInlineControlChars(
+		prescreens.RedactSecretsInText(
+			skills.SanitizeTerminalText(
+				prescreens.RedactSecretsInText(s),
+			),
+		),
+	)
 }
 
 func sanitizeSpecInlineSlice(src []string) []string {
@@ -744,11 +754,34 @@ func extractCanonicalSpecSections(doc *mdutil.Document) (map[string]string, []st
 	var errs []string
 
 	for i, h := range topHeadings {
-		if h.level != 2 || !h.isATX {
+		if !h.isATX {
+			errs = append(errs, fmt.Sprintf(
+				"Setext heading %q at line %d is not allowed (use ATX headings)",
+				prescreens.RedactSecretsInText(h.text),
+				h.line,
+			))
+			continue
+		}
+		if h.level == 1 {
+			if len(orderSeen) > 0 {
+				errs = append(errs, fmt.Sprintf(
+					"mid-body top-level H1 heading %q at line %d is not allowed after canonical sections",
+					prescreens.RedactSecretsInText(h.text),
+					h.line,
+				))
+			}
+			continue
+		}
+		if h.level != 2 {
 			continue
 		}
 		cIdx, isCanonical := canonicalIdx[h.text]
 		if !isCanonical {
+			errs = append(errs, fmt.Sprintf(
+				"non-canonical top-level H2 section %q at line %d is not allowed",
+				prescreens.RedactSecretsInText(h.text),
+				h.line,
+			))
 			continue
 		}
 		if prevLine, dup := seen[h.text]; dup {
@@ -781,7 +814,7 @@ func extractCanonicalSpecSections(doc *mdutil.Document) (map[string]string, []st
 			errs = append(errs, fmt.Sprintf("missing required section %q", safeName))
 			continue
 		}
-		if strings.TrimSpace(stripHTMLComments(bodies[name])) == "" {
+		if strings.TrimSpace(mdutil.StripHTMLCommentsOutsideCode(bodies[name])) == "" {
 			errs = append(errs, fmt.Sprintf("section %q has empty body", safeName))
 		}
 	}
@@ -797,27 +830,6 @@ func extractCanonicalSpecSections(doc *mdutil.Document) (map[string]string, []st
 	}
 
 	return bodies, errs
-}
-
-func stripHTMLComments(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	pos := 0
-	for pos < len(s) {
-		openIdx := strings.Index(s[pos:], "<!--")
-		if openIdx < 0 {
-			b.WriteString(s[pos:])
-			break
-		}
-		b.WriteString(s[pos : pos+openIdx])
-		afterOpen := pos + openIdx + 4
-		closeIdx := strings.Index(s[afterOpen:], "-->")
-		if closeIdx < 0 {
-			break
-		}
-		pos = afterOpen + closeIdx + 3
-	}
-	return b.String()
 }
 
 type proposedPathEntry struct {
@@ -1018,13 +1030,31 @@ func resolveEffectiveSpecRepoRoot(repoRoot string, cfg *config.Config) (string, 
 }
 
 func detectNewInternalPackages(repoRoot string, cfg *config.Config, proposedEntries []proposedPathEntry) []string {
-	pkgSet := make(map[string]bool)
+	return detectNewInternalPackagesForOS(repoRoot, cfg, proposedEntries, runtime.GOOS == "darwin" || runtime.GOOS == "windows")
+}
+
+func detectNewInternalPackagesForOS(
+	repoRoot string,
+	cfg *config.Config,
+	proposedEntries []proposedPathEntry,
+	caseInsensitive bool,
+) []string {
+	const internalPrefix = "internal/"
+	pkgMap := make(map[string]string) // dedupKey -> canonical pkgName
 	for _, entry := range proposedEntries {
 		p := entry.path
-		if !strings.HasPrefix(p, "internal/") {
-			continue
+		var rest string
+		if caseInsensitive {
+			if len(p) <= len(internalPrefix) || !strings.EqualFold(p[:len(internalPrefix)], internalPrefix) {
+				continue
+			}
+			rest = p[len(internalPrefix):]
+		} else {
+			if !strings.HasPrefix(p, internalPrefix) {
+				continue
+			}
+			rest = strings.TrimPrefix(p, internalPrefix)
 		}
-		rest := strings.TrimPrefix(p, "internal/")
 		var pkgName string
 		if slashIdx := strings.IndexByte(rest, '/'); slashIdx > 0 {
 			pkgName = rest[:slashIdx]
@@ -1036,9 +1066,15 @@ func detectNewInternalPackages(repoRoot string, cfg *config.Config, proposedEntr
 		if pkgName == "" || pkgName == "." || pkgName == ".." {
 			continue
 		}
-		pkgSet[pkgName] = true
+		dedupKey := pkgName
+		if caseInsensitive {
+			dedupKey = strings.ToLower(pkgName)
+		}
+		if _, exists := pkgMap[dedupKey]; !exists {
+			pkgMap[dedupKey] = pkgName
+		}
 	}
-	if len(pkgSet) == 0 {
+	if len(pkgMap) == 0 {
 		return nil
 	}
 
@@ -1059,15 +1095,15 @@ func detectNewInternalPackages(repoRoot string, cfg *config.Config, proposedEntr
 	}
 	defer root.Close()
 
-	pkgs := make([]string, 0, len(pkgSet))
-	for pkg := range pkgSet {
+	pkgs := make([]string, 0, len(pkgMap))
+	for _, pkg := range pkgMap {
 		pkgs = append(pkgs, pkg)
 	}
 	sort.Strings(pkgs)
 
 	var reasons []string
 	for _, pkg := range pkgs {
-		rel := "internal/" + pkg
+		rel := internalPrefix + pkg
 		safeRel := prescreens.RedactSecretsInText(rel)
 		info, statErr := root.Lstat(rel)
 		switch {
@@ -1089,12 +1125,28 @@ func detectNewInternalPackages(repoRoot string, cfg *config.Config, proposedEntr
 	return reasons
 }
 
+func leadingIndentCols(line string) int {
+	cols := 0
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case ' ':
+			cols++
+		case '\t':
+			cols += 4 - (cols % 4)
+		default:
+			return cols
+		}
+	}
+	return cols
+}
+
 // extractLabeledSectionValue searches sectionBody (after stripping HTML
-// comments and skipping fenced/indented code blocks via goldmark ParseGFM) for
-// all lines matching labelLower followed by `:` / `—` / `-`, returning the
-// first non-"None" value (or "None" only if every matching line is "None").
+// comments outside code via goldmark AST and skipping fenced/indented code
+// blocks via goldmark ParseGFM) for all lines matching labelLower followed by
+// `:` / `—` / `-` in strictly O(N) time, evaluating !isNoneValue per
+// individual sub-bullet so a leading `- none.` never masks a real item.
 func extractLabeledSectionValue(sectionBody, labelLower string) (string, bool) {
-	cleaned := stripHTMLComments(sectionBody)
+	cleaned := mdutil.StripHTMLCommentsOutsideCode(sectionBody)
 	doc := mdutil.ParseGFM(cleaned, mdutil.ParseOptions{})
 	codeMask := doc.AllCodeLineMask()
 	lines := doc.Lines
@@ -1102,10 +1154,11 @@ func extractLabeledSectionValue(sectionBody, labelLower string) (string, bool) {
 	foundAny := false
 	firstMatchVal := ""
 
-	for i, rawLine := range lines {
+	for i := 0; i < len(lines); i++ {
 		if i < len(codeMask) && codeMask[i] {
 			continue
 		}
+		rawLine := lines[i]
 		trimmed := strings.TrimSpace(rawLine)
 		if trimmed == "" {
 			continue
@@ -1136,9 +1189,12 @@ func extractLabeledSectionValue(sectionBody, labelLower string) (string, bool) {
 
 		val := rest
 		if val == "" {
-			// Collect indented sub-bullets if the value is listed below the header line.
-			var sub []string
-			for j := i + 1; j < len(lines); j++ {
+			// Collect strictly more-indented sub-bullets in O(N) by advancing i.
+			labelIndent := leadingIndentCols(rawLine)
+			var allSub []string
+			var nonNoneSub []string
+			j := i + 1
+			for ; j < len(lines); j++ {
 				if j < len(codeMask) && codeMask[j] {
 					break
 				}
@@ -1146,7 +1202,7 @@ func extractLabeledSectionValue(sectionBody, labelLower string) (string, bool) {
 				if strings.TrimSpace(subLine) == "" {
 					break
 				}
-				if !strings.HasPrefix(subLine, " ") && !strings.HasPrefix(subLine, "\t") {
+				if leadingIndentCols(subLine) <= labelIndent {
 					break
 				}
 				subTrim := strings.TrimSpace(subLine)
@@ -1154,10 +1210,18 @@ func extractLabeledSectionValue(sectionBody, labelLower string) (string, bool) {
 					subTrim = strings.TrimSpace(subTrim[2:])
 				}
 				if subTrim != "" {
-					sub = append(sub, subTrim)
+					allSub = append(allSub, subTrim)
+					if !isNoneValue(subTrim) {
+						nonNoneSub = append(nonNoneSub, subTrim)
+					}
 				}
 			}
-			val = strings.Join(sub, "; ")
+			i = j - 1
+			if len(nonNoneSub) > 0 {
+				val = strings.Join(nonNoneSub, "; ")
+			} else if len(allSub) > 0 {
+				val = allSub[0]
+			}
 		}
 
 		if !foundAny {

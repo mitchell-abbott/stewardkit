@@ -666,6 +666,71 @@ func TestInlineCodeHelpers(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("strip_html_comments_outside_code", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			in   string
+			want string
+		}{
+			{
+				name: "preserves_inline_code_span_comment_markers",
+				in:   "Marker `<!-- stewardkit:start` stays intact <!-- real comment --> end.",
+				want: "Marker `<!-- stewardkit:start` stays intact  end.",
+			},
+			{
+				name: "preserves_fenced_and_indented_code_blocks",
+				in: strings.Join([]string{
+					"<!-- top comment -->",
+					"```html",
+					"<!-- keep fenced -->",
+					"```",
+					"",
+					"    <!-- keep indented -->",
+					"",
+					"<span>keep tag</span> <!-- drop inline -->",
+				}, "\n"),
+				want: strings.Join([]string{
+					"",
+					"```html",
+					"<!-- keep fenced -->",
+					"```",
+					"",
+					"    <!-- keep indented -->",
+					"",
+					"<span>keep tag</span> ",
+				}, "\n"),
+			},
+			{
+				name: "strips_multiline_and_unclosed_comment_blocks",
+				in: strings.Join([]string{
+					"<!--",
+					"multi line",
+					"",
+					"with blank line",
+					"-->",
+					"Keep this line.",
+					"<!-- unclosed to eof",
+					"still comment",
+				}, "\n"),
+				want: strings.Join([]string{
+					"",
+					"Keep this line.",
+					"",
+					"",
+				}, "\n"),
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				if got := StripHTMLCommentsOutsideCode(tc.in); got != tc.want {
+					t.Errorf("StripHTMLCommentsOutsideCode() =\n%q\nwant:\n%q", got, tc.want)
+				}
+			})
+		}
+	})
 }
 
 func TestTableAndMarkdownFormatting(t *testing.T) {

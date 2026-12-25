@@ -11955,5 +11955,107 @@ flagship = ["opus-medium", "opus-high"]
 			!strings.Contains(decSym.AdditionalContext, "unable to inspect external Architect Spec store") {
 			t.Errorf("Symlinked spec store expected non-blocking warning advisory, got: %q", decSym.AdditionalContext)
 		}
+
+		// 8. T2-4 SEC-R2-1: Symlinked <repo>/.git dir and symlinked <repo>/.git/HEAD leaf
+		// must fail closed in resolveBranchPureFS (return empty branch "") without leaking
+		// external branch names into AdditionalContext.
+		extGitDir := filepath.Join(t.TempDir(), ".git")
+		writeTestFile(t, filepath.Join(extGitDir, "HEAD"), "ref: refs/heads/feat/external-leaked-branch\n", 0o644)
+
+		symDotGitRepo := t.TempDir()
+		if err := os.Symlink(extGitDir, filepath.Join(symDotGitRepo, ".git")); err != nil {
+			t.Fatalf("os.Symlink(.git): %v", err)
+		}
+		writeTestFile(t, filepath.Join(symDotGitRepo, ".stewardkit.toml"), strictTOML, 0o644)
+		writeTestFile(t, filepath.Join(symDotGitRepo, ".stewardkit", "specialists", "backend", "SKILL.md"),
+			makeValidGuardSpecialistSkill("backend", "stewardkit-tailored-backend", "standard", "medium"), 0o644)
+		if _, gotBranch := resolveBranchPureFS(symDotGitRepo); gotBranch != "" {
+			t.Errorf("resolveBranchPureFS(symlinked .git dir) = %q, want empty", gotBranch)
+		}
+		decSymGitDir, err := EvaluateGuard(ctx, symDotGitRepo, backendSpawn(symDotGitRepo), noPathOpts)
+		if err != nil || decSymGitDir.Decision != GuardDecisionAllow {
+			t.Fatalf("symlinked .git dir spawn = (%+v, %v), want allow", decSymGitDir, err)
+		}
+		if strings.Contains(decSymGitDir.AdditionalContext, "external-leaked-branch") {
+			t.Errorf("symlinked .git dir leaked external branch in AdditionalContext: %q", decSymGitDir.AdditionalContext)
+		}
+
+		symHeadRepo := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(symHeadRepo, ".git"), 0o755); err != nil {
+			t.Fatalf("MkdirAll(.git): %v", err)
+		}
+		if err := os.Symlink(filepath.Join(extGitDir, "HEAD"), filepath.Join(symHeadRepo, ".git", "HEAD")); err != nil {
+			t.Fatalf("os.Symlink(.git/HEAD): %v", err)
+		}
+		writeTestFile(t, filepath.Join(symHeadRepo, ".stewardkit.toml"), strictTOML, 0o644)
+		writeTestFile(t, filepath.Join(symHeadRepo, ".stewardkit", "specialists", "backend", "SKILL.md"),
+			makeValidGuardSpecialistSkill("backend", "stewardkit-tailored-backend", "standard", "medium"), 0o644)
+		if _, gotBranch := resolveBranchPureFS(symHeadRepo); gotBranch != "" {
+			t.Errorf("resolveBranchPureFS(symlinked .git/HEAD) = %q, want empty", gotBranch)
+		}
+		decSymHead, err := EvaluateGuard(ctx, symHeadRepo, backendSpawn(symHeadRepo), noPathOpts)
+		if err != nil || decSymHead.Decision != GuardDecisionAllow {
+			t.Fatalf("symlinked .git/HEAD spawn = (%+v, %v), want allow", decSymHead, err)
+		}
+		if strings.Contains(decSymHead.AdditionalContext, "external-leaked-branch") {
+			t.Errorf("symlinked .git/HEAD leaked external branch in AdditionalContext: %q", decSymHead.AdditionalContext)
+		}
+
+		// 9. T2-7: Symlinked <key>.md leaf and deleted .md with intact .json must surface
+		// non-blocking "Architect Spec warning:" in AdditionalContext.
+		leafRepo, leafHome, leafEnv := initTestGitRepo(t, strictTOML)
+		writeTestFile(t, filepath.Join(leafRepo, ".stewardkit", "specialists", "backend", "SKILL.md"),
+			makeValidGuardSpecialistSkill("backend", "stewardkit-tailored-backend", "standard", "medium"), 0o644)
+		runTestGit(t, leafRepo, "checkout", "-b", "feat/leaf-tamper")
+		leafCfg, err := config.Load(ctx, leafRepo, config.LoadOptions{HomeDir: leafHome, Env: leafEnv})
+		if err != nil {
+			t.Fatalf("config.Load(leafRepo): %v", err)
+		}
+		savedLeaf, err := sweepreceipt.SaveBranchSpec(ctx, leafRepo, leafCfg, "feat/leaf-tamper", sampleValidCompactArchitectSpec, sweepreceipt.SaveSpecOptions{
+			ResolveOpts: config.ResolveOptions{HomeDir: leafHome, Env: leafEnv},
+		})
+		if err != nil {
+			t.Fatalf("SaveBranchSpec(leafRepo): %v", err)
+		}
+		leafOpts := GuardOptions{
+			Event:   GuardEventPreToolUse,
+			Format:  HookFormatClaude,
+			HomeDir: leafHome,
+			Env: map[string]string{
+				"PATH":            "",
+				"HOME":            leafHome,
+				"XDG_CONFIG_HOME": leafEnv["XDG_CONFIG_HOME"],
+				"XDG_STATE_HOME":  leafEnv["XDG_STATE_HOME"],
+			},
+		}
+
+		// 9a. Replace <key>.md with a symlink -> non-blocking warning advisory.
+		if err := os.Remove(savedLeaf.SpecPath); err != nil {
+			t.Fatalf("os.Remove(SpecPath): %v", err)
+		}
+		decoyMD := filepath.Join(t.TempDir(), "decoy.md")
+		writeTestFile(t, decoyMD, "# decoy\n", 0o600)
+		if err := os.Symlink(decoyMD, savedLeaf.SpecPath); err != nil {
+			t.Fatalf("os.Symlink(SpecPath): %v", err)
+		}
+		decSymLeaf, err := EvaluateGuard(ctx, leafRepo, backendSpawn(leafRepo), leafOpts)
+		if err != nil || decSymLeaf.Decision != GuardDecisionAllow {
+			t.Fatalf("symlinked <key>.md leaf spawn = (%+v, %v), want non-blocking allow", decSymLeaf, err)
+		}
+		if !strings.Contains(decSymLeaf.AdditionalContext, "Architect Spec warning:") {
+			t.Errorf("symlinked <key>.md leaf expected Architect Spec warning in AdditionalContext, got: %q", decSymLeaf.AdditionalContext)
+		}
+
+		// 9b. Delete <key>.md leaving <key>.json orphaned -> non-blocking warning advisory.
+		if err := os.Remove(savedLeaf.SpecPath); err != nil {
+			t.Fatalf("os.Remove(symlinked SpecPath): %v", err)
+		}
+		decOrphanLeaf, err := EvaluateGuard(ctx, leafRepo, backendSpawn(leafRepo), leafOpts)
+		if err != nil || decOrphanLeaf.Decision != GuardDecisionAllow {
+			t.Fatalf("orphaned <key>.json spawn = (%+v, %v), want non-blocking allow", decOrphanLeaf, err)
+		}
+		if !strings.Contains(decOrphanLeaf.AdditionalContext, "Architect Spec warning:") {
+			t.Errorf("orphaned <key>.json expected Architect Spec warning in AdditionalContext, got: %q", decOrphanLeaf.AdditionalContext)
+		}
 	})
 }

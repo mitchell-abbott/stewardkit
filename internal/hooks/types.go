@@ -11,7 +11,6 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/checks"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
-	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/skills"
 )
@@ -532,9 +531,9 @@ func (s *CompactArchitectSpec) RedactedCopy() CompactArchitectSpec {
 	}
 	return CompactArchitectSpec{
 		Present:              s.Present,
-		Path:                 mdutil.SanitizeInlineControlChars(prescreens.RedactSecretsInText(s.Path)),
+		Path:                 sanitizeCompactSpecInline(s.Path),
 		Revision:             s.Revision,
-		UpdatedAt:            mdutil.SanitizeInlineControlChars(prescreens.RedactSecretsInText(s.UpdatedAt)),
+		UpdatedAt:            sanitizeCompactSpecInline(s.UpdatedAt),
 		OwnerCheckinRequired: s.OwnerCheckinRequired,
 	}
 }
@@ -609,7 +608,7 @@ func (r *CompactReminderResult) RedactedCopy() CompactReminderResult {
 		CoordinatorSkillPath:      prescreens.RedactSecretsInText(r.CoordinatorSkillPath),
 		CoordinatorRecommendation: coordRecOut,
 		TierMap:                   config.RedactedTierMap(r.TierMap),
-		ArchitectHandoff:          mdutil.SanitizeInlineControlChars(prescreens.RedactSecretsInText(r.ArchitectHandoff)),
+		ArchitectHandoff:          sanitizeCompactSpecInline(r.ArchitectHandoff),
 		ArchitectSpec:             archSpecOut,
 		Branch:                    prescreens.RedactSecretsInText(r.Branch),
 		HeadSHA:                   prescreens.RedactSecretsInText(r.HeadSHA),

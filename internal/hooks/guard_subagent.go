@@ -4893,11 +4893,21 @@ func resolveBranchPureFS(resolvedRoot string) (gitRoot, branch string) {
 	if strings.TrimSpace(gitRoots.gitRoot) == "" {
 		return "", ""
 	}
-	gitDir := gitRoots.gitDir
-	if gitDir == "" {
-		gitDir = filepath.Join(gitRoots.gitRoot, ".git")
+	var (
+		headLine string
+		ok       bool
+	)
+	if gitRoots.gitDir == "" {
+		raw, err := fsutil.ReadRegularUTF8InRoot(gitRoots.gitRoot, ".git/HEAD", maxGitPointerFileBytes)
+		if err != nil {
+			return gitRoots.gitRoot, ""
+		}
+		line, _, _ := strings.Cut(raw, "\n")
+		headLine = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		ok = true
+	} else {
+		headLine, ok = readBoundedGitPointerLine(gitRoots.gitDir, "HEAD")
 	}
-	headLine, ok := readBoundedGitPointerLine(gitDir, "HEAD")
 	if !ok || len(headLine) < 4 || !strings.EqualFold(headLine[:4], "ref:") {
 		return gitRoots.gitRoot, ""
 	}

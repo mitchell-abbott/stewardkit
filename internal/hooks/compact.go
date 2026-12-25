@@ -434,9 +434,9 @@ func formatCompactReminderMarkdownWithSpecWarning(res *CompactReminderResult, us
 }
 
 func sanitizeCompactSpecInline(s string) string {
-	return prescreens.RedactSecretsInText(
-		skills.SanitizeTerminalText(
-			mdutil.SanitizeInlineControlChars(
+	return mdutil.SanitizeInlineControlChars(
+		prescreens.RedactSecretsInText(
+			skills.SanitizeTerminalText(
 				prescreens.RedactSecretsInText(s),
 			),
 		),

@@ -307,16 +307,16 @@ var (
 
 // ProfilePreset holds the profile-governed default values for light, standard, or strict.
 type ProfilePreset struct {
-	OrchestrationMode          string
-	RequireSpecialistSkills    bool
-	GitDeliveryMode            string
-	BarRequireTestsDocParity   bool
-	BarNoTestFiguresInDocs     bool
-	BarRealCasesOnly           bool
-	BarVerifierAuditMode       string
-	BarReleaseAuditMode        string
-	HygieneMaxFollowupsCheckin int
-	HygieneAllowOvernightLoops bool
+	OrchestrationMode           string
+	RequireSpecialistSkills     bool
+	GitDeliveryMode             string
+	BarRequireTestsDocParity    bool
+	BarNoTestFiguresInDocs      bool
+	BarRealCasesOnly            bool
+	BarVerifierAuditMode        string
+	BarReleaseAuditMode         string
+	HygieneMaxFollowupsCheckin  int
+	HygieneAllowOvernightLoops  bool
 	HygieneAllowAgentAllowOnce  bool
 	SpecialistsArchitectHandoff string
 	SimplifyAutoSweep           bool

@@ -31,6 +31,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/simplify"
@@ -39,17 +40,17 @@ import (
 )
 
 const (
-	maxAutoSymbols         = 20
-	maxGrepLinesPerQuery   = 25
-	maxGrepLineChars       = 512
-	maxGrepRawLineBytes    = 4096
-	grepQueryTimeout       = 15 * time.Second
-	maxInteractionRefBytes = 32_768
+	maxAutoSymbols              = 20
+	maxGrepLinesPerQuery        = 25
+	maxGrepLineChars            = 512
+	maxGrepRawLineBytes         = 4096
+	grepQueryTimeout            = 15 * time.Second
+	maxInteractionRefBytes      = 32_768
 	maxTestOutputBytes          = 16_384
 	maxArchitectSpecInlineBytes = 16 << 10
 	maxSymbolLineLen            = 512
-	defaultTestTimeoutSec  = 300
-	defaultBaselineMaxByte = 100_000
+	defaultTestTimeoutSec       = 300
+	defaultBaselineMaxByte      = 100_000
 )
 
 var (
@@ -309,8 +310,24 @@ type ArchitectSpecSummary struct {
 	Content              string                           `json:"-"`
 }
 
+func sanitizeArchSpecInline(s string) string {
+	return mdutil.SanitizeInlineControlChars(prescreens.RedactSecretsInText(skills.SanitizeTerminalText(prescreens.RedactSecretsInText(s))))
+}
+
+func sanitizeArchSpecInlineSlice(src []string) []string {
+	out := make([]string, len(src))
+	for i, s := range src {
+		out[i] = sanitizeArchSpecInline(s)
+	}
+	return out
+}
+
+func sanitizeArchSpecMultiline(s string) string {
+	return prescreens.RedactSecretsInText(skills.SanitizeMultilineTerminalText(prescreens.RedactSecretsInText(s)))
+}
+
 // RedactedCopy returns a deep, non-mutating copy of ArchitectSpecSummary with
-// guaranteed non-nil slices and defense-in-depth secret redaction.
+// guaranteed non-nil slices and two-pass BiDi/ANSI + secret sanitization.
 func (s *ArchitectSpecSummary) RedactedCopy() ArchitectSpecSummary {
 	if s == nil {
 		return ArchitectSpecSummary{
@@ -320,21 +337,26 @@ func (s *ArchitectSpecSummary) RedactedCopy() ArchitectSpecSummary {
 	}
 	revs := make([]sweepreceipt.SpecRevisionEntry, len(s.Revisions))
 	for i := range s.Revisions {
-		revs[i] = s.Revisions[i].RedactedCopy()
+		revs[i] = sweepreceipt.SpecRevisionEntry{
+			Revision:   s.Revisions[i].Revision,
+			UpdatedAt:  sanitizeArchSpecInline(s.Revisions[i].UpdatedAt),
+			Reason:     sanitizeArchSpecInline(s.Revisions[i].Reason),
+			SpecSHA256: sanitizeArchSpecInline(s.Revisions[i].SpecSHA256),
+		}
 	}
 	return ArchitectSpecSummary{
 		Present:              s.Present,
-		Source:               prescreens.RedactSecretsInText(s.Source),
-		Path:                 prescreens.RedactSecretsInText(s.Path),
-		Branch:               prescreens.RedactSecretsInText(s.Branch),
+		Source:               sanitizeArchSpecInline(s.Source),
+		Path:                 sanitizeArchSpecInline(s.Path),
+		Branch:               sanitizeArchSpecInline(s.Branch),
 		Revision:             s.Revision,
-		UpdatedAt:            prescreens.RedactSecretsInText(s.UpdatedAt),
-		SpecSHA256:           prescreens.RedactSecretsInText(s.SpecSHA256),
+		UpdatedAt:            sanitizeArchSpecInline(s.UpdatedAt),
+		SpecSHA256:           sanitizeArchSpecInline(s.SpecSHA256),
 		OwnerCheckinRequired: s.OwnerCheckinRequired,
-		OwnerCheckinReasons:  prescreens.RedactStringSlice(s.OwnerCheckinReasons),
+		OwnerCheckinReasons:  sanitizeArchSpecInlineSlice(s.OwnerCheckinReasons),
 		Revisions:            revs,
 		Truncated:            s.Truncated,
-		Content:              prescreens.RedactSecretsInText(s.Content),
+		Content:              sanitizeArchSpecMultiline(s.Content),
 	}
 }
 
@@ -3186,18 +3208,18 @@ func resolveArchitectSpecForSweep(
 		rawContent, err := sweepreceipt.ReadSpecFileBounded(expanded)
 		if err != nil {
 			return nil, &SweepPrepError{
-				Msg: prescreens.RedactSecretsInText(err.Error()),
+				Msg: sanitizeArchSpecInline(err.Error()),
 				Err: err,
 			}
 		}
-		redacted := prescreens.RedactSecretsInText(rawContent)
+		redacted := sanitizeArchSpecMultiline(rawContent)
 		specSHA := sha256HexString(redacted)
 		bounded, truncated := truncateUTF8Bytes(redacted, maxArchitectSpecInlineBytes)
 		return &ArchitectSpecSummary{
 			Present:              true,
 			Source:               "flag",
-			Path:                 prescreens.RedactSecretsInText(expanded),
-			Branch:               branch,
+			Path:                 sanitizeArchSpecInline(expanded),
+			Branch:               sanitizeArchSpecInline(branch),
 			SpecSHA256:           specSHA,
 			OwnerCheckinRequired: false,
 			OwnerCheckinReasons:  []string{},
@@ -3212,7 +3234,7 @@ func resolveArchitectSpecForSweep(
 	showRes, err := sweepreceipt.LoadBranchSpec(repoRoot, mode, branch, config.ResolveOptions{HomeDir: resolvedHome})
 	if err != nil {
 		return nil, &SweepPrepError{
-			Msg: prescreens.RedactSecretsInText(err.Error()),
+			Msg: sanitizeArchSpecInline(err.Error()),
 			Err: err,
 		}
 	}
@@ -3220,12 +3242,12 @@ func resolveArchitectSpecForSweep(
 		return nil, nil
 	}
 	meta := showRes.Metadata.RedactedCopy()
-	redacted := prescreens.RedactSecretsInText(showRes.Content)
+	redacted := sanitizeArchSpecMultiline(showRes.Content)
 	bounded, truncated := truncateUTF8Bytes(redacted, maxArchitectSpecInlineBytes)
-	return &ArchitectSpecSummary{
+	summary := &ArchitectSpecSummary{
 		Present:              true,
 		Source:               "branch-store",
-		Path:                 prescreens.RedactSecretsInText(showRes.SpecPath),
+		Path:                 sanitizeArchSpecInline(showRes.SpecPath),
 		Branch:               meta.Branch,
 		Revision:             meta.Revision,
 		UpdatedAt:            meta.UpdatedAt,
@@ -3235,7 +3257,9 @@ func resolveArchitectSpecForSweep(
 		Revisions:            meta.Revisions,
 		Truncated:            truncated,
 		Content:              bounded,
-	}, nil
+	}
+	rc := summary.RedactedCopy()
+	return &rc, nil
 }
 
 // PrepareSweep runs folded pre-sweep checks, diff-scoped static pre-screens,

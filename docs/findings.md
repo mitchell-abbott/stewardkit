@@ -52,6 +52,16 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `D-3` | Dropped | — | Dropped | CR-2 — Dropped: Duplicate of SEC-3, consolidated into T-3. (Dec 25, 2026, 1:16 AM CST) |
 | `D-4` | Dropped | — | Dropped | CR-4 — Dropped: Duplicate of SEC-6, consolidated into T-7. (Dec 25, 2026, 1:16 AM CST) |
 | `D-5` | Dropped | — | Dropped | RM-1 — Dropped: Duplicate/subset of CR-6, consolidated into T-10 and T-11. (Dec 25, 2026, 1:16 AM CST) |
+| `T2-1` | Keep | Style | Fixed | CR2-2: gofmt formatting fix |
+| `T2-2` | Keep | Docs | Fixed | CR2-1: Updated docs/how-it-works.md and docs/configuration.md for Architect-First Spec Handoff (init/user-config/profile table/sweep-prep/sweepreceipt/compact-reminder/config_backfill) |
+| `T2-3` | Keep | Perf | Fixed | PERF-2: Round 2 performance finding fixed |
+| `T2-4` | Keep | Safety | Fixed | SEC-R2-1: Round 2 security finding fixed |
+| `T2-5` | Keep | Safety | Fixed | SEC-R2-2: Round 2 security finding fixed |
+| `T2-6` | Keep | Safety | Fixed | SEC-R2-3: Round 2 security finding fixed |
+| `T2-7` | Keep | Safety | Fixed | SEC-R2-4: Round 2 security finding fixed |
+| `T2-8` | Keep | Safety | Fixed | SEC-R2-5: Round 2 security finding fixed |
+| `T2-9` | Keep | Safety | Fixed | SEC-R2-6: Round 2 security finding fixed |
+| `RM2-1` | Keep | Docs | Open Follow-Up | SECURITY.md:37 — main-only non-releasable maintenance PR after v2.1.0 ships to update 6 -> 7 locked [stewardkit.specialists] keys adding architect_handoff |
 
 ## Completed Branches
 

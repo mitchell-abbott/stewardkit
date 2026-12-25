@@ -2482,9 +2482,9 @@ ignore_globs = []
 	//    for both project and user configs, and backfills profile-aware defaults
 	//    (light -> false; standard/strict -> true).
 	for _, tc := range []struct {
-		profile          string
-		wantAutoSweep    bool
-		wantArchHandoff  string
+		profile         string
+		wantAutoSweep   bool
+		wantArchHandoff string
 	}{
 		{profile: "light", wantAutoSweep: false, wantArchHandoff: "off"},
 		{profile: "standard", wantAutoSweep: true, wantArchHandoff: "auto"},

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -459,15 +460,11 @@ func LoadBranchSpec(
 	mdText, readErr := fsutil.ReadRegularUTF8InOpenRoot(specsRoot, mdFileName, specPath, MaxArchitectSpecBytes)
 	if readErr != nil {
 		if errors.Is(readErr, os.ErrNotExist) {
-			return &ShowSpecResult{
-				OK:        true,
-				Mode:      mode,
-				Exists:    false,
-				Branch:    branch,
-				BranchKey: branchKey,
-				SpecPath:  specPath,
-				MetaPath:  metaPath,
-			}, nil
+			return nil, newReceiptError(
+				"architect spec integrity error: metadata exists at %s but markdown spec %s is missing",
+				prescreens.RedactSecretsInText(metaPath),
+				prescreens.RedactSecretsInText(specPath),
+			)
 		}
 		return nil, wrapReceiptError(
 			readErr,
@@ -532,25 +529,51 @@ func HasBranchSpec(
 		return false, err
 	}
 
-	specsRoot, _, exists, err := openSpecsStore(loc)
+	specsRoot, specsAbs, exists, err := openSpecsStore(loc)
 	if err != nil || !exists {
 		return false, err
 	}
 	defer specsRoot.Close()
 
-	for _, name := range []string{branchKey + ".json", branchKey + ".md"} {
-		info, statErr := specsRoot.Lstat(name)
-		if statErr != nil {
-			if errors.Is(statErr, os.ErrNotExist) {
-				return false, nil
-			}
-			return false, wrapReceiptError(statErr, "unable to inspect architect spec %s: %s", name, prescreens.RedactSecretsInText(statErr.Error()))
+	metaName := branchKey + ".json"
+	mdName := branchKey + ".md"
+	metaPath := filepath.Join(specsAbs, metaName)
+	mdPath := filepath.Join(specsAbs, mdName)
+
+	metaInfo, metaErr := specsRoot.Lstat(metaName)
+	metaExists := false
+	if metaErr != nil {
+		if !errors.Is(metaErr, os.ErrNotExist) {
+			return false, wrapReceiptError(metaErr, "unable to inspect architect spec metadata %s: %s", prescreens.RedactSecretsInText(metaPath), prescreens.RedactSecretsInText(metaErr.Error()))
 		}
-		if fsutil.IsInfoSymlinkOrJunction(info) || !info.Mode().IsRegular() {
-			return false, nil
+	} else {
+		if fsutil.IsInfoSymlinkOrJunction(metaInfo) || !metaInfo.Mode().IsRegular() {
+			return false, newReceiptError("refusing non-regular or symlinked architect spec metadata at %s", prescreens.RedactSecretsInText(metaPath))
 		}
+		metaExists = true
 	}
-	return true, nil
+
+	mdInfo, mdErr := specsRoot.Lstat(mdName)
+	mdExists := false
+	if mdErr != nil {
+		if !errors.Is(mdErr, os.ErrNotExist) {
+			return false, wrapReceiptError(mdErr, "unable to inspect architect spec %s: %s", prescreens.RedactSecretsInText(mdPath), prescreens.RedactSecretsInText(mdErr.Error()))
+		}
+	} else {
+		if fsutil.IsInfoSymlinkOrJunction(mdInfo) || !mdInfo.Mode().IsRegular() {
+			return false, newReceiptError("refusing non-regular or symlinked architect spec at %s", prescreens.RedactSecretsInText(mdPath))
+		}
+		mdExists = true
+	}
+
+	if metaExists && !mdExists {
+		return false, newReceiptError(
+			"architect spec integrity error: metadata exists at %s but markdown spec %s is missing",
+			prescreens.RedactSecretsInText(metaPath),
+			prescreens.RedactSecretsInText(mdPath),
+		)
+	}
+	return metaExists && mdExists, nil
 }
 
 // ClearBranchSpec removes external Architect Spec files for branch (or all
@@ -629,7 +652,7 @@ func ClearBranchSpec(
 		}
 		entries, readErr := dirFile.ReadDir(maxSpecStoreDirEntries + 1)
 		_ = dirFile.Close()
-		if readErr != nil {
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			return nil, wrapReceiptError(readErr, "unable to read architect spec store: %s", prescreens.RedactSecretsInText(readErr.Error()))
 		}
 		if len(entries) > maxSpecStoreDirEntries {

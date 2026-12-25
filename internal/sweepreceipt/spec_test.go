@@ -499,9 +499,9 @@ func TestSpecStoreSaveLoadHasClearAndConcurrency(t *testing.T) {
 		t.Parallel()
 		repoRoot, _, resolveOpts := makeSpecTestRepo(t)
 		cfg, err := config.DefaultConfigForProfile("strict")
-	if err != nil {
-		t.Fatalf("DefaultConfigForProfile: %v", err)
-	}
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
 		cfg.Mode = config.ModeProject
 		branch := "feat/architect-first-spec-handoff"
 		ctx := context.Background()
@@ -648,9 +648,9 @@ func TestSpecStoreSaveLoadHasClearAndConcurrency(t *testing.T) {
 		t.Parallel()
 		repoRoot, _, resolveOpts := makeSpecTestRepo(t)
 		cfg, err := config.DefaultConfigForProfile("strict")
-	if err != nil {
-		t.Fatalf("DefaultConfigForProfile: %v", err)
-	}
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
 		cfg.Mode = config.ModeExcluded
 		ctx := context.Background()
 
@@ -712,9 +712,9 @@ func TestSpecStoreSaveLoadHasClearAndConcurrency(t *testing.T) {
 		t.Parallel()
 		repoRoot, _, resolveOpts := makeSpecTestRepo(t)
 		cfg, err := config.DefaultConfigForProfile("strict")
-	if err != nil {
-		t.Fatalf("DefaultConfigForProfile: %v", err)
-	}
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
 		cfg.Mode = config.ModeProject
 		branch := "feat/concurrent"
 		md := validArchitectSpecMarkdown("", "")
@@ -1078,6 +1078,209 @@ func TestArchitectSpecRound2Regressions(t *testing.T) {
 
 		if _, err := ClearBranchSpec(context.Background(), repoRoot, cfg.Mode, "", true, false, resolveOpts); err == nil || !strings.Contains(err.Error(), "exceeds maximum entry limit") {
 			t.Fatalf("expected bounded ReadDir failure, got %v", err)
+		}
+	})
+
+	t.Run("T2_3_linear_labeled_extraction_and_per_bullet_non_none", func(t *testing.T) {
+		t.Parallel()
+		// 1. Per-bullet !isNoneValue: leading `- none.` must NOT mask following real sub-bullet;
+		//    same-indent sibling bullet must NOT be swallowed.
+		body := strings.Join([]string{
+			"  - Open Decisions / Unvetted Dependencies:",
+			"    - none.",
+			"    - Adopt dep X after owner review",
+			"  - Same-indent sibling bullet",
+		}, "\n")
+		val, ok := extractLabeledSectionValue(body, "open decisions / unvetted dependencies")
+		if !ok || !strings.Contains(val, "Adopt dep X") || strings.Contains(val, "Same-indent sibling") {
+			t.Fatalf("extractLabeledSectionValue = (%q, %v), want 'Adopt dep X' without sibling", val, ok)
+		}
+
+		// Same-indent sibling after empty label with no indented children must NOT be swallowed.
+		bodySiblingOnly := strings.Join([]string{
+			"  - Open Decisions / Unvetted Dependencies:",
+			"  - Unrelated sibling bullet",
+		}, "\n")
+		valSib, okSib := extractLabeledSectionValue(bodySiblingOnly, "open decisions / unvetted dependencies")
+		if !okSib || valSib != "" {
+			t.Fatalf("expected empty value (not swallowing same-indent sibling), got (%q, %v)", valSib, okSib)
+		}
+
+		// 2. ~64 KiB stress input stays strictly linear O(N).
+		var stress strings.Builder
+		stress.WriteString("- Open Decisions / Unvetted Dependencies:\n")
+		for i := 0; i < 1500; i++ {
+			stress.WriteString("  - Open Decisions / Unvetted Dependencies:\n")
+		}
+		start := time.Now()
+		_, _ = extractLabeledSectionValue(stress.String(), "open decisions / unvetted dependencies")
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("extractLabeledSectionValue took %v on ~64 KiB repeated labels (expected linear O(N))", elapsed)
+		}
+	})
+
+	t.Run("T2_5_two_pass_sanitization_redacts_ansi_bidi_split_secrets", func(t *testing.T) {
+		t.Parallel()
+		prefix := "gh" + "p_"
+		partA := strings.Repeat("Xy12", 4)
+		partB := strings.Repeat("Zw34", 5)
+		splitSecret := prefix + "\x1b[31m" + partA + "\u202e" + partB
+
+		sanitizedInline := sanitizeSpecInline("token=" + splitSecret)
+		if strings.Contains(sanitizedInline, partA) || strings.Contains(sanitizedInline, partB) {
+			t.Fatalf("sanitizeSpecInline leaked split secret: %q", sanitizedInline)
+		}
+
+		show := ShowSpecResult{
+			OK:      true,
+			Mode:    config.ModeProject,
+			Exists:  true,
+			Branch:  "feat/x",
+			Content: "line1\nsecret=" + splitSecret + "\nline3",
+		}
+		rc := show.RedactedCopy()
+		if strings.Contains(rc.Content, partA) || strings.Contains(rc.Content, partB) {
+			t.Fatalf("ShowSpecResult.RedactedCopy().Content leaked split secret: %q", rc.Content)
+		}
+		if !strings.Contains(rc.Content, "line1\n") || !strings.Contains(rc.Content, "\nline3") {
+			t.Fatalf("ShowSpecResult.RedactedCopy().Content did not preserve multiline structure: %q", rc.Content)
+		}
+	})
+
+	t.Run("T2_6_goldmark_html_comment_code_preservation_and_heading_strictness", func(t *testing.T) {
+		t.Parallel()
+		repoRoot, _, _ := makeSpecTestRepo(t)
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		minTier, minEffort := skills.DomainMinFloor("architect")
+
+		// Vector A: inline code span `<!-- stewardkit:start` and fenced code block with `<!--` count as non-empty
+		// and do NOT swallow subsequent lines.
+		codeCommentMD := validArchitectSpecMarkdown(
+			"- Marker `<!-- stewardkit:start` in `internal/mdutil/mdutil.go`\n- New internal/ packages: None\n",
+			"```html\n<!-- example marker -->\n```\n- **Open Decisions / Unvetted Dependencies:** Need dep approval\n",
+		)
+		resCode, err := ValidateArchitectSpec(repoRoot, cfg, codeCommentMD, ValidateSpecOptions{ModelTier: minTier, Effort: minEffort})
+		if err != nil || !resCode.OK {
+			t.Fatalf("expected inline/fenced comment markers to pass: res=%+v err=%v", resCode, err)
+		}
+		if !resCode.HasOpenDecisions {
+			t.Fatalf("expected Open Decisions after fenced HTML comment to be detected")
+		}
+
+		// Vector B1: non-canonical top-level H2 rejected.
+		nonCanonMD := validArchitectSpecMarkdown("", "") + "\n## Extra Non-Canonical Section\nhello\n"
+		resNonCanon, err := ValidateArchitectSpec(repoRoot, cfg, nonCanonMD, ValidateSpecOptions{ModelTier: minTier, Effort: minEffort})
+		if err != nil || resNonCanon.OK {
+			t.Fatalf("expected non-canonical top-level H2 to fail validation, got ok=%v errs=%v", resNonCanon.OK, resNonCanon.Errors)
+		}
+
+		// Vector B2: mid-body top-level H1 after canonical H2 rejected.
+		midH1MD := validArchitectSpecMarkdown("", "") + "\n# Mid-Body Heading\nhello\n"
+		resMidH1, err := ValidateArchitectSpec(repoRoot, cfg, midH1MD, ValidateSpecOptions{ModelTier: minTier, Effort: minEffort})
+		if err != nil || resMidH1.OK {
+			t.Fatalf("expected mid-body top-level H1 to fail validation, got ok=%v errs=%v", resMidH1.OK, resMidH1.Errors)
+		}
+
+		// Vector B3: Setext H1 rejected.
+		setextH1MD := "Architect Spec\n==============\n\n" + strings.TrimPrefix(validArchitectSpecMarkdown("", ""), "# Architect Spec: Feature X\n\n")
+		resSetextH1, err := ValidateArchitectSpec(repoRoot, cfg, setextH1MD, ValidateSpecOptions{ModelTier: minTier, Effort: minEffort})
+		if err != nil || resSetextH1.OK {
+			t.Fatalf("expected Setext H1 to fail validation, got ok=%v errs=%v", resSetextH1.OK, resSetextH1.Errors)
+		}
+	})
+
+	t.Run("T2_7_load_and_has_branch_spec_fail_closed_on_missing_md_or_symlink", func(t *testing.T) {
+		t.Parallel()
+		repoRoot, _, resolveOpts := makeSpecTestRepo(t)
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		cfg.Mode = config.ModeProject
+		branch := "feat/fail-closed-missing-md"
+		minTier, minEffort := skills.DomainMinFloor("architect")
+
+		saved, err := SaveBranchSpec(context.Background(), repoRoot, cfg, branch, validArchitectSpecMarkdown("", ""), SaveSpecOptions{
+			ModelTier:   minTier,
+			Effort:      minEffort,
+			ResolveOpts: resolveOpts,
+		})
+		if err != nil {
+			t.Fatalf("SaveBranchSpec: %v", err)
+		}
+
+		// Remove .md while .json remains -> both LoadBranchSpec and HasBranchSpec MUST fail closed.
+		if err := os.Remove(saved.SpecPath); err != nil {
+			t.Fatalf("remove md: %v", err)
+		}
+		if _, err := LoadBranchSpec(repoRoot, cfg.Mode, branch, resolveOpts); err == nil || !strings.Contains(err.Error(), "integrity error") {
+			t.Fatalf("LoadBranchSpec should fail closed when .md missing, got %v", err)
+		}
+		if _, err := HasBranchSpec(repoRoot, cfg.Mode, branch, resolveOpts); err == nil || !strings.Contains(err.Error(), "integrity error") {
+			t.Fatalf("HasBranchSpec should fail closed when .md missing, got %v", err)
+		}
+
+		// Replace .md with a symlink -> HasBranchSpec MUST fail closed with error (not false, nil).
+		if runtime.GOOS != "windows" {
+			target := filepath.Join(t.TempDir(), "other.md")
+			if err := os.WriteFile(target, []byte("x"), 0o600); err != nil {
+				t.Fatalf("write target: %v", err)
+			}
+			if err := os.Symlink(target, saved.SpecPath); err != nil {
+				t.Fatalf("symlink md: %v", err)
+			}
+			if _, err := HasBranchSpec(repoRoot, cfg.Mode, branch, resolveOpts); err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("HasBranchSpec should fail closed on symlinked .md, got %v", err)
+			}
+		}
+	})
+
+	t.Run("T2_8_case_insensitive_internal_package_detection", func(t *testing.T) {
+		t.Parallel()
+		repoRoot, _, _ := makeSpecTestRepo(t)
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		entries := []proposedPathEntry{
+			{path: "Internal/BrandNew/a.go", isDir: false},
+			{path: "internal/brandnew/b.go", isDir: false},
+		}
+
+		// Case-insensitive (macOS/Windows): matches both and deduplicates to 1 reason.
+		ciReasons := detectNewInternalPackagesForOS(repoRoot, cfg, entries, true)
+		if len(ciReasons) != 1 || !strings.Contains(strings.ToLower(ciReasons[0]), "internal/brandnew") {
+			t.Fatalf("case-insensitive detectNewInternalPackagesForOS = %v, want 1 deduplicated reason", ciReasons)
+		}
+
+		// Case-sensitive (Linux): only matches exact `internal/brandnew/b.go`.
+		csReasons := detectNewInternalPackagesForOS(repoRoot, cfg, entries, false)
+		if len(csReasons) != 1 || !strings.Contains(csReasons[0], `"internal/brandnew"`) {
+			t.Fatalf("case-sensitive detectNewInternalPackagesForOS = %v, want 1 exact-case reason", csReasons)
+		}
+	})
+
+	t.Run("T2_9_clear_all_on_empty_existing_specs_dir_succeeds_without_eof", func(t *testing.T) {
+		t.Parallel()
+		repoRoot, _, resolveOpts := makeSpecTestRepo(t)
+		storeDir, err := ResolveSpecStoreDir(repoRoot, resolveOpts)
+		if err != nil {
+			t.Fatalf("ResolveSpecStoreDir: %v", err)
+		}
+		if err := os.MkdirAll(storeDir, 0o700); err != nil {
+			t.Fatalf("mkdir storeDir: %v", err)
+		}
+
+		resDry, err := ClearBranchSpec(context.Background(), repoRoot, config.ModeProject, "", true, true, resolveOpts)
+		if err != nil || !resDry.OK || resDry.RemovedCount != 0 {
+			t.Fatalf("ClearBranchSpec(clearAll, dryRun) on empty specs dir = %+v err=%v", resDry, err)
+		}
+		resReal, err := ClearBranchSpec(context.Background(), repoRoot, config.ModeProject, "", true, false, resolveOpts)
+		if err != nil || !resReal.OK || resReal.RemovedCount != 0 {
+			t.Fatalf("ClearBranchSpec(clearAll) on empty specs dir = %+v err=%v", resReal, err)
 		}
 	})
 }

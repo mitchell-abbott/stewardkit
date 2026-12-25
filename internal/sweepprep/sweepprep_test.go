@@ -9613,4 +9613,128 @@ func TestSweepPrepArchitectSpecAttachment(t *testing.T) {
 			t.Errorf("expected no active freeze lockfile after corrupt branch spec error, got active=%v path=%s", freezeState.Active, freezeState.FreezePath)
 		}
 	})
+
+	t.Run("bidi_and_ansi_split_secrets_redacted_in_redacted_copy_flag_and_branch_store", func(t *testing.T) {
+		tokPrefix := strings.Join([]string{"gh", "p_"}, "")
+		bodyFragA := strings.Repeat("Z9y8", 4)
+		bodyFragB := strings.Repeat("W7v6", 5)
+		bidiToken := tokPrefix + bodyFragA + "\u202e" + bodyFragB
+		ansiToken := tokPrefix + bodyFragA + "\x1b[31m" + bodyFragB
+
+		// 1. ArchitectSpecSummary.RedactedCopy covers inline metadata fields and multiline Content.
+		rawSummary := &ArchitectSpecSummary{
+			Present:              true,
+			Source:               "flag " + bidiToken,
+			Path:                 "/tmp/" + ansiToken + "/spec.md",
+			Branch:               "feat/" + bidiToken,
+			Revision:             1,
+			UpdatedAt:            "2026-12-25T00:00:00Z " + ansiToken,
+			SpecSHA256:           bidiToken,
+			OwnerCheckinRequired: true,
+			OwnerCheckinReasons:  []string{"reason " + bidiToken, "reason " + ansiToken},
+			Revisions: []sweepreceipt.SpecRevisionEntry{
+				{Revision: 1, UpdatedAt: "2026-12-25T00:00:00Z", Reason: "rev " + ansiToken, SpecSHA256: bidiToken},
+			},
+			Content: "line1: " + bidiToken + "\nline2: " + ansiToken + "\n",
+		}
+		rc := rawSummary.RedactedCopy()
+		for fieldName, val := range map[string]string{
+			"Source":               rc.Source,
+			"Path":                 rc.Path,
+			"Branch":               rc.Branch,
+			"UpdatedAt":            rc.UpdatedAt,
+			"SpecSHA256":           rc.SpecSHA256,
+			"OwnerCheckinReasons0": rc.OwnerCheckinReasons[0],
+			"OwnerCheckinReasons1": rc.OwnerCheckinReasons[1],
+			"RevisionReason":       rc.Revisions[0].Reason,
+			"RevisionSHA":          rc.Revisions[0].SpecSHA256,
+			"Content":              rc.Content,
+		} {
+			if !strings.Contains(val, "REDACTED") {
+				t.Errorf("RedactedCopy.%s missing REDACTED marker: %q", fieldName, val)
+			}
+			if strings.Contains(val, bodyFragA) || strings.Contains(val, bodyFragB) {
+				t.Errorf("RedactedCopy.%s leaked secret body fragment: %q", fieldName, val)
+			}
+			if strings.Contains(val, "\u202e") || strings.Contains(val, "\x1b[31m") {
+				t.Errorf("RedactedCopy.%s leaked BiDi/ANSI control sequence: %q", fieldName, val)
+			}
+		}
+
+		// 2. --arch-spec flag path redacts BiDi-split and ANSI-split secrets before 16 KiB truncation & bundling.
+		home, repo := initProjectRepo(t, t.TempDir(), nil)
+		runGitTest(t, repo, "checkout", "-b", "feat/bidi-ansi-spec")
+		writeFile(t, filepath.Join(repo, "pkg", "s.go"), "package pkg\nfunc S() int { return 1 }\n")
+		runGitTest(t, repo, "add", "pkg/s.go")
+		runGitTest(t, repo, "commit", "-m", "add s")
+
+		flagSpecPath := filepath.Join(t.TempDir(), "flag-spec.md")
+		writeFile(t, flagSpecPath, makeValidArchitectSpecMarkdown("\nBiDi: "+bidiToken+"\nANSI: "+ansiToken+"\n"))
+		flagRep, err := PrepareSweep(ctx, repo, SweepOptions{
+			ArchSpecPath:  flagSpecPath,
+			SkipChecks:    true,
+			IncludeSkills: Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(--arch-spec bidi/ansi): %v", err)
+		}
+		for _, out := range []string{flagRep.ArchitectSpec.Content, flagRep.BundleMarkdown} {
+			if !strings.Contains(out, "REDACTED") {
+				t.Errorf("--arch-spec output missing REDACTED marker")
+			}
+			if strings.Contains(out, bodyFragA) || strings.Contains(out, bodyFragB) {
+				t.Errorf("--arch-spec output leaked secret body fragment")
+			}
+			if strings.Contains(out, "\u202e") || strings.Contains(out, "\x1b[31m") {
+				t.Errorf("--arch-spec output leaked BiDi/ANSI control sequence")
+			}
+		}
+
+		// 3. Branch-store spec on disk containing BiDi/ANSI-split secrets is redacted before bundling.
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		saveRes, err := sweepreceipt.SaveBranchSpec(ctx, repo, cfg, "feat/bidi-ansi-spec", makeValidArchitectSpecMarkdown(""), sweepreceipt.SaveSpecOptions{
+			ResolveOpts: config.ResolveOptions{HomeDir: home},
+		})
+		if err != nil {
+			t.Fatalf("SaveBranchSpec: %v", err)
+		}
+		storedMD := makeValidArchitectSpecMarkdown("\nBiDi: " + bidiToken + "\nANSI: " + ansiToken + "\n")
+		if err := os.WriteFile(saveRes.SpecPath, []byte(storedMD), 0o600); err != nil {
+			t.Fatalf("overwrite stored spec md: %v", err)
+		}
+		metaCopy := *saveRes.Metadata
+		metaCopy.SpecSHA256 = sha256HexString(storedMD)
+		metaBytes, err := json.Marshal(metaCopy)
+		if err != nil {
+			t.Fatalf("marshal updated meta: %v", err)
+		}
+		if err := os.WriteFile(saveRes.MetaPath, metaBytes, 0o600); err != nil {
+			t.Fatalf("overwrite stored spec meta: %v", err)
+		}
+		storeRep, err := PrepareSweep(ctx, repo, SweepOptions{
+			SkipChecks:    true,
+			IncludeSkills: Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(branch-store bidi/ansi): %v", err)
+		}
+		for _, out := range []string{storeRep.ArchitectSpec.Content, storeRep.BundleMarkdown} {
+			if !strings.Contains(out, "REDACTED") {
+				t.Errorf("branch-store output missing REDACTED marker")
+			}
+			if strings.Contains(out, bodyFragA) || strings.Contains(out, bodyFragB) {
+				t.Errorf("branch-store output leaked secret body fragment")
+			}
+			if strings.Contains(out, "\u202e") || strings.Contains(out, "\x1b[31m") {
+				t.Errorf("branch-store output leaked BiDi/ANSI control sequence")
+			}
+		}
+	})
 }
