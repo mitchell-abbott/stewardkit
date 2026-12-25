@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/sdlc-specialists-routing-playbooks` | Dec 23, 2026, 8:33 PM CST | Completed (Dec 24, 2026, 3:34 PM CST) | Fresh frozen re-sweep on 1540708 (WIN-NTFS-2 Windows CI test fix, tree_hash c97a65d9a6a8): 7/7 passes clean (code-review, security-audit 0/0/0/0, performance-audit 0/0/0/0, refactoring, verifier, release-manager, distinct triage); 0 kept findings, 1 coverage nit logged. |
+| `feat/sdlc-specialists-routing-playbooks` | Dec 23, 2026, 8:33 PM CST | Completed (Dec 24, 2026, 7:32 PM CST) | PR #524 spec audit & C1-C5 deterministic closures cleared 7/7 frozen sweep (0 kept findings, 0/0/0/0 security & performance audits) |
 
 ## Active Branch Steps & Kept Findings
 
@@ -34,12 +34,13 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `PRE130C-R7-2` | Dropped | Bar #3 (High) | Dropped | internal/hooks/guard.go — replaced inline git -c alias.* unwrapping with strict fail-closed shell_parse_limit (before allow-once) across all inline alias channels (-c, --config-env, GIT_CONFIG_PARAMETERS, GIT_CONFIG_KEY_*), eliminating custom alias splitting and chained-alias bypasses. — Dropped: Out-of-bar (Non-Goal #5 adversarial CLI flag-smuggling & wrapper-obfuscation boundary codified in docs/intent.md 1.28; code reverted/deleted) (Dec 21, 2026, 5:27 PM CST) |
 | `W2A-R1-D1` | Dropped | — | Dropped | Security SEC-2A-2 — Dropped: Duplicate of W2A-R1-2 (PERF-R1-1). (Dec 21, 2026, 11:57 PM CST) |
 | `W2A-R1-D2` | Dropped | — | Dropped | Code Review coverage.md note — Dropped: Out-of-bar — expected consequence of owner-approved Wave 2A D-A1/D-A3 purge unifying Python onto statement-level DocReaderModeLexer. (Dec 21, 2026, 11:57 PM CST) |
+| `R3-REF-D1` | Dropped | — | Dropped | Intentional PassStamp field parity across StampPass, VerifyReceipt, and VerifyPreCommitFixVerify prevents caller drift (Dec 24, 2026, 7:32 PM CST) |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
-| `feat/sdlc-specialists-routing-playbooks` | Dec 23, 2026, 8:33 PM CST | Dec 24, 2026, 3:34 PM CST | — | Fresh frozen re-sweep on 1540708 (WIN-NTFS-2 Windows CI test fix, tree_hash c97a65d9a6a8): 7/7 passes clean (code-review, security-audit 0/0/0/0, performance-audit 0/0/0/0, refactoring, verifier, release-manager, distinct triage); 0 kept findings, 1 coverage nit logged. |
+| `feat/sdlc-specialists-routing-playbooks` | Dec 23, 2026, 8:33 PM CST | Dec 24, 2026, 7:32 PM CST | — | PR #524 spec audit & C1-C5 deterministic closures cleared 7/7 frozen sweep (0 kept findings, 0/0/0/0 security & performance audits) |
 | `fix/pre-v200-release-hardening` | Dec 23, 2026, 3:09 PM CST | Dec 23, 2026, 5:41 PM CST | — | Pre-v2.0.0 security hardening, resolved-nits archive, and zero-PR-until-clean release audit rule closure — Step (3) branch-scoped sweep and Step (4) full-release-scope (main..HEAD) independent security audit cleared 0 Critical \| 0 High \| 0 Medium \| 0 Low. |
 | `fix/windows-allow-once-lock-retry` | Dec 23, 2026, 1:21 PM CST | Dec 23, 2026, 1:30 PM CST | — | Round 2 clean sweep (0/0/0/0) for fix/windows-allow-once-lock-retry |
 | `feat/subagent-domain-mismatch-guard` | Dec 23, 2026, 10:00 AM CST | Dec 23, 2026, 10:48 AM CST | — | Round 4 clean sweep (0/0/0/0/0) for feat/subagent-domain-mismatch-guard |
