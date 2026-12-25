@@ -592,6 +592,44 @@ func TestValidationErrors(t *testing.T) {
 	if !errors.As(err, &se) {
 		t.Fatalf("expected *SkillsError, got %T", err)
 	}
+
+	t.Run("RenderTailorBriefValidationCommand", func(t *testing.T) {
+		pkt := &RepoContextPacket{
+			RepoCacheID: "deadbeef01",
+			Policy:      RepoPolicyCues{Mode: config.ModeProject, Profile: "strict"},
+			Fingerprint: TailorFingerprint{
+				StewardKitVersion: "2.0.0",
+				StackManifestHash: "1111111111111111",
+				RulesHash:         "2222222222222222",
+			},
+		}
+		target := "/tmp/cache dir/stewardkit/tailored/deadbeef01/auditor/SKILL.md"
+		brief, err := RenderTailorBrief(TailorBriefOptions{
+			Domain:     "auditor",
+			Context:    pkt,
+			Storage:    TailoredStorageCache,
+			TargetPath: target,
+		})
+		if err != nil {
+			t.Fatalf("RenderTailorBrief: %v", err)
+		}
+		want := "stewardkit skills validate --domain auditor -- '" + target + "'"
+		if !strings.Contains(brief, want) {
+			t.Errorf("RenderTailorBrief missing quoted validation command %q:\n%s", want, brief)
+		}
+		noTarget, err := RenderTailorBrief(TailorBriefOptions{
+			Domain:  "coordinator",
+			Context: pkt,
+			Storage: TailoredStorageCache,
+		})
+		if err != nil {
+			t.Fatalf("RenderTailorBrief(no target): %v", err)
+		}
+		wantPlaceholder := "stewardkit skills validate --domain coordinator -- <target-skill-path>"
+		if !strings.Contains(noTarget, wantPlaceholder) {
+			t.Errorf("RenderTailorBrief(no target) missing placeholder command %q", wantPlaceholder)
+		}
+	})
 }
 
 func TestInferDomainsAndOrchestrationModeMatrix(t *testing.T) {
@@ -2308,4 +2346,86 @@ func TestMatchSkillsFromDiffExcludedModeFailsClosed(t *testing.T) {
 	if paths != nil || inv != nil || len(routing.Domains) != 0 {
 		t.Fatalf("expected empty results on ModeExcluded failure, got paths=%v inv=%v routing=%+v", paths, inv, routing)
 	}
+
+	t.Run("user_config_masked_propagates_deduplicated", func(t *testing.T) {
+		maskedHome := filepath.Join(tmp, "masked-home")
+		if err := os.MkdirAll(maskedHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		xdgTmp, err := os.MkdirTemp("", "stewardkit-skills-xdg-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(xdgTmp) })
+		maskedEnv := map[string]string{
+			"HOME":            maskedHome,
+			"XDG_CONFIG_HOME": xdgTmp,
+		}
+		repo := filepath.Join(tmp, "masked-repo")
+		initGitRepo(t, repo)
+		if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# Masked\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCmd(t, repo, "add", "-A")
+		runGitCmd(t, repo, "commit", "-m", "initial")
+		if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		assertMaskedOnce := func(label string, warnings []string) {
+			t.Helper()
+			count := 0
+			for _, w := range warnings {
+				if strings.Contains(w, "user_config_masked") {
+					count++
+				}
+			}
+			if count != 1 {
+				t.Fatalf("%s: expected exactly 1 user_config_masked warning, got %d in %v", label, count, warnings)
+			}
+		}
+
+		dInv, err := DiscoverSkills(context.Background(), DiscoverOptions{
+			RepoRoot: repo,
+			HomeDir:  maskedHome,
+			Env:      maskedEnv,
+			Platform: "linux",
+		})
+		if err != nil {
+			t.Fatalf("DiscoverSkills: %v", err)
+		}
+		assertMaskedOnce("DiscoverSkills", dInv.Warnings)
+
+		bpRes, err := ListBlueprints(context.Background(), ListBlueprintsOptions{
+			RepoRoot: repo,
+			HomeDir:  maskedHome,
+			Env:      maskedEnv,
+			Platform: "linux",
+		})
+		if err != nil {
+			t.Fatalf("ListBlueprints: %v", err)
+		}
+		assertMaskedOnce("ListBlueprints", bpRes.Warnings)
+
+		_, _, fdInv, err := MatchSkillsFromDiff(context.Background(), repo, MatchFromDiffOptions{
+			HomeDir:  maskedHome,
+			Env:      maskedEnv,
+			Platform: "linux",
+		})
+		if err != nil {
+			t.Fatalf("MatchSkillsFromDiff: %v", err)
+		}
+		assertMaskedOnce("MatchSkillsFromDiff", fdInv.Warnings)
+
+		pRes, err := MatchSkillsForPresetOrDomains(context.Background(), repo, PresetOrDomainsMatchOptions{
+			Preset:   "arena",
+			HomeDir:  maskedHome,
+			Env:      maskedEnv,
+			Platform: "linux",
+		})
+		if err != nil {
+			t.Fatalf("MatchSkillsForPresetOrDomains: %v", err)
+		}
+		assertMaskedOnce("MatchSkillsForPresetOrDomains", pRes.Warnings)
+	})
 }

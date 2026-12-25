@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -879,8 +880,6 @@ func TestCompactReminderFormatFallbackInlineTierMapSimplifyAndFallbackReasonCLI(
 }
 
 func TestSkillsMatchCoordinatorModelRoutingModesAndFindingsEscalationCLI(t *testing.T) {
-	t.Parallel()
-
 	// F1: coordinator_model_routing = "advisory" | "auto" | "off" on skills match --preset and --from-diff.
 	t.Run("f1_coordinator_model_routing_modes", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -1178,6 +1177,111 @@ func TestSkillsMatchCoordinatorModelRoutingModesAndFindingsEscalationCLI(t *test
 				t.Fatalf("CR-2: expected non-escalated coordinator_recommendation in Global state_mode=chat, got %+v", payload.CoordinatorRecommendation)
 			}
 		})
+	})
+
+	// I7-2: user_config_masked warning propagates across CLI surfaces and suppresses tier_map unconfigured hints.
+	t.Run("i7_2_user_config_masked_propagates_and_suppresses_tier_map_hints", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("XDG_CONFIG_HOME temp-dir masking is POSIX-only")
+		}
+		home := t.TempDir()
+		xdgTmp, err := os.MkdirTemp("", "stewardkit-cli-xdg-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(xdgTmp) })
+		t.Setenv("XDG_CONFIG_HOME", xdgTmp)
+		t.Setenv("HOME", home)
+
+		repo := t.TempDir()
+		cacheDir := t.TempDir()
+		writeFixtureFile(t, repo, "go.mod", "module example.com/i72demo\n\ngo 1.26.0\n")
+		writeFixtureFile(t, repo, "docs/intent.md", "# Intent\n")
+		writeFixtureFile(t, repo, ".stewardkit.toml", "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\norchestration_mode = \"subagents\"\nharnesses = [\"claude\"]\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n")
+		writeFixtureFile(t, repo, "app.go", "package app\n")
+		initGitFixture(t, repo, "main")
+		runGitFixture(t, repo, "add", "-A")
+		runGitFixture(t, repo, "commit", "-m", "init")
+		runGitFixture(t, repo, "checkout", "-b", "feat/i7-2-masked")
+		writeFixtureFile(t, repo, "app.go", "package app\nfunc Run() int { return 42 }\n")
+		runGitFixture(t, repo, "add", "app.go")
+		runGitFixture(t, repo, "commit", "-m", "feat: run")
+
+		// 1. user-config show (JSON + table)
+		code, out, errOut := runCLI(t, nil, "user-config", "show", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("user-config show --json failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		if !strings.Contains(out, "user_config_masked") {
+			t.Fatalf("user-config show --json missing user_config_masked:\n%s", out)
+		}
+		code, out, errOut = runCLI(t, nil, "user-config", "show", "--home", home)
+		if code != 0 || !strings.Contains(out, "user_config_masked") {
+			t.Fatalf("user-config show table missing user_config_masked (%d): out=%s err=%s", code, out, errOut)
+		}
+
+		// 2. doctor (valid shared config with localMissing && !userConfigLoaded)
+		code, out, errOut = runCLI(t, nil, "doctor", repo, "--home", home, "--allow-missing-specialists", "--json")
+		if !strings.Contains(out, "user_config_masked") {
+			t.Fatalf("doctor (valid config) missing user_config_masked (%d): out=%s err=%s", code, out, errOut)
+		}
+
+		// 3. skills list / blueprints / blueprints --presets / match --from-diff / match --preset
+		for _, args := range [][]string{
+			{"skills", "list", repo, "--home", home, "--json"},
+			{"skills", "blueprints", "--repo", repo, "--cache-dir", cacheDir, "--home", home, "--json"},
+			{"skills", "blueprints", "--presets", "--repo", repo, "--cache-dir", cacheDir, "--home", home, "--json"},
+			{"skills", "blueprints", "--presets", "--repo", repo, "--cache-dir", cacheDir, "--home", home},
+		} {
+			code, out, errOut = runCLI(t, nil, args...)
+			if code != 0 {
+				t.Fatalf("%v failed (%d): out=%s err=%s", args, code, out, errOut)
+			}
+			if strings.Count(out, "user_config_masked") != 1 {
+				t.Fatalf("%v expected exactly 1 user_config_masked occurrence, got:\n%s", args, out)
+			}
+		}
+
+		for _, args := range [][]string{
+			{"skills", "match", "--from-diff", "--base", "main", "--repo", repo, "--cache-dir", cacheDir, "--home", home},
+			{"skills", "match", "--preset", "arena", "--repo", repo, "--cache-dir", cacheDir, "--home", home},
+		} {
+			code, out, errOut = runCLI(t, nil, args...)
+			if code != 0 && code != cli.ExitCodePauseRequired {
+				t.Fatalf("%v failed (%d): out=%s err=%s", args, code, out, errOut)
+			}
+			if !strings.Contains(out, "user_config_masked") {
+				t.Fatalf("%v missing user_config_masked:\n%s", args, out)
+			}
+			if strings.Contains(out, "optional: configure personal model mappings") {
+				t.Fatalf("%v should suppress tier_map unconfigured hint when user_config_masked is present:\n%s", args, out)
+			}
+		}
+
+		// 4. sweep-prep suppresses "specialists.tier_map is not configured" hint
+		outMD := filepath.Join(t.TempDir(), "sweep.md")
+		code, out, errOut = runCLI(t, nil, "sweep-prep", repo, "--base", "main", "--home", home, "--skip-checks", "--out", outMD, "--json")
+		if code != 0 && code != cli.ExitCodePauseRequired {
+			t.Fatalf("sweep-prep failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		bundleBytes, err := os.ReadFile(outMD)
+		if err != nil {
+			t.Fatalf("read sweep bundle: %v", err)
+		}
+		bundle := string(bundleBytes)
+		if !strings.Contains(bundle, "user_config_masked") {
+			t.Fatalf("sweep-prep bundle missing user_config_masked:\n%s", bundle)
+		}
+		if strings.Contains(bundle, "specialists.tier_map` is not configured") {
+			t.Fatalf("sweep-prep bundle should suppress tier_map unconfigured hint when user_config_masked is present")
+		}
+
+		// 5. doctor (broken shared config fallback)
+		writeFixtureFile(t, repo, ".stewardkit.toml", "[stewardkit\nbroken = true\n")
+		code, out, errOut = runCLI(t, nil, "doctor", repo, "--home", home, "--allow-missing-specialists", "--json")
+		if !strings.Contains(out, "user_config_masked") {
+			t.Fatalf("doctor (broken config fallback) missing user_config_masked (%d): out=%s err=%s", code, out, errOut)
+		}
 	})
 }
 

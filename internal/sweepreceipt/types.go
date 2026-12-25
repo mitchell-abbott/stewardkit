@@ -501,6 +501,9 @@ type ObservedSpawnEntry struct {
 	Model          string `json:"model,omitempty"`
 	ResolvedTier   string `json:"resolved_tier,omitempty"`
 	ResolvedEffort string `json:"resolved_effort,omitempty"`
+	Harness        string `json:"harness,omitempty"`
+	ModelCapable   *bool  `json:"model_capable,omitempty"`
+	Source         string `json:"source,omitempty"`
 }
 
 // RedactedCopy returns a non-mutating copy of ObservedSpawnEntry with
@@ -508,6 +511,11 @@ type ObservedSpawnEntry struct {
 func (e *ObservedSpawnEntry) RedactedCopy() ObservedSpawnEntry {
 	if e == nil {
 		return ObservedSpawnEntry{}
+	}
+	var modelCapable *bool
+	if e.ModelCapable != nil {
+		v := *e.ModelCapable
+		modelCapable = &v
 	}
 	return ObservedSpawnEntry{
 		Timestamp:      prescreens.RedactSecretsInText(e.Timestamp),
@@ -517,6 +525,9 @@ func (e *ObservedSpawnEntry) RedactedCopy() ObservedSpawnEntry {
 		Model:          prescreens.RedactSecretsInText(e.Model),
 		ResolvedTier:   prescreens.RedactSecretsInText(e.ResolvedTier),
 		ResolvedEffort: prescreens.RedactSecretsInText(e.ResolvedEffort),
+		Harness:        prescreens.RedactSecretsInText(e.Harness),
+		ModelCapable:   modelCapable,
+		Source:         prescreens.RedactSecretsInText(e.Source),
 	}
 }
 

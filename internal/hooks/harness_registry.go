@@ -359,3 +359,26 @@ func SupportedHookHarnesses() []string {
 func SupportedHookFormats() []string {
 	return slices.Clone(supportedHookFormatNames)
 }
+
+var subagentSpawnPreToolEventPriority = []string{
+	"PreToolUse",
+	"BeforeTool",
+	"preToolUse",
+	"pre_tool_call",
+}
+
+// SubagentSpawnPreToolEvent returns the canonical pre-tool hook event name used
+// to observe subagent/swarm spawns for capEntry, derived strictly from the
+// 19-harness HarnessHookRegistry(). Returns "" for non-subagent-spawn harnesses
+// (cursor, windsurf) and not_applicable harnesses.
+func SubagentSpawnPreToolEvent(capEntry HarnessHookCapability) string {
+	if capEntry.Status != HarnessHookSupported || len(capEntry.Events) == 0 {
+		return ""
+	}
+	for _, want := range subagentSpawnPreToolEventPriority {
+		if slices.Contains(capEntry.Events, want) {
+			return want
+		}
+	}
+	return ""
+}

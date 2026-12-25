@@ -1035,6 +1035,15 @@ func RenderTailorBrief(opts TailorBriefOptions) (string, error) {
 	b.WriteString("- **Hard-Ban Fidelity**: Preserve all StewardKit Hard Bans (read-only reviewer discipline, no un-swept post-sweep pushes, mandatory independent triage & Round 2+ fix verification, no unapproved edits to `bar.protected_files`, and never weakening safety guards).\n")
 	b.WriteString("- **Whole-Class Sibling-Sink Mandate**: During reviews, fix briefs, and class fixes, enumerate every sibling sink/caller sharing the failure class in the touched package/surface (never reporting or patching only 1 hunk site), return a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`), and enforce fail-closed Round 2+ pre-commit fix-verification (`--siblings-checked`).\n")
 	b.WriteString("- **`generated_at` Body-Only Hard Rule**: `generated_at` strictly tracks when the specialist's Markdown body content was authored or modified. Set/update `generated_at` ONLY when creating a new specialist or editing its Markdown body; NEVER alter `generated_at` on version-only or frontmatter-only refreshes (and always update `generated_at` whenever modifying an existing specialist's Markdown body).\n")
+	if safeTargetPath != "" {
+		validateTarget := safeTargetPath
+		if strings.ContainsAny(validateTarget, " \t'\"\\$`!;|&()<>[]{}*?") {
+			validateTarget = "'" + strings.ReplaceAll(validateTarget, "'", `'\''`) + "'"
+		}
+		fmt.Fprintf(&b, "- **Mandatory Validation Command**: Run after drafting and confirm exit 0 before reporting completion:\n\n%s\n", markdownFence(fmt.Sprintf("stewardkit skills validate --domain %s -- %s", slug, validateTarget), "sh"))
+	} else {
+		fmt.Fprintf(&b, "- **Mandatory Validation Command**: Run %s after drafting and confirm exit 0 before reporting completion.\n", markdownCodeSpan(fmt.Sprintf("stewardkit skills validate --domain %s -- <target-skill-path>", slug)))
+	}
 	if storage == TailoredStorageCache {
 		b.WriteString("- **Zero-Footprint Storage Guard**: Write ONLY to the external cache target path above; never create or modify files inside the repository workspace.\n")
 	} else {

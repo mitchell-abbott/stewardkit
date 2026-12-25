@@ -4338,4 +4338,30 @@ func TestBarBlockedNewAndRatchetNoGrowthGlobs(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("load_user_config_with_warnings_masked", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		xdgTmp := filepath.Join(os.TempDir(), fmt.Sprintf("stewardkit-xdg-masked-%d", os.Getpid()))
+		t.Cleanup(func() { _ = os.RemoveAll(xdgTmp) })
+		if err := os.MkdirAll(xdgTmp, 0o700); err != nil {
+			t.Fatalf("mkdir xdgTmp: %v", err)
+		}
+		uc, warnings, err := config.LoadUserConfigWithWarnings(config.ResolveOptions{
+			HomeDir:  tmpHome,
+			Platform: "linux",
+			Env: map[string]string{
+				"HOME":            tmpHome,
+				"XDG_CONFIG_HOME": xdgTmp,
+			},
+		})
+		if err != nil {
+			t.Fatalf("LoadUserConfigWithWarnings: %v", err)
+		}
+		if uc != nil {
+			t.Fatalf("expected nil UserConfig when no file exists, got %+v", uc)
+		}
+		if len(warnings) != 1 || !strings.Contains(warnings[0], "user_config_masked") {
+			t.Fatalf("expected single user_config_masked warning, got %v", warnings)
+		}
+	})
 }

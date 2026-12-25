@@ -1296,16 +1296,21 @@ func ReadReceipt(repoRoot, mode, treeHash string, opts ...config.ResolveOptions)
 }
 
 func loadObservedSpawnsFromStore(loc storeLocation) ([]ObservedSpawnEntry, error) {
+	entries, _, err := loadObservedSpawnsFromStoreWithPresence(loc)
+	return entries, err
+}
+
+func loadObservedSpawnsFromStoreWithPresence(loc storeLocation) ([]ObservedSpawnEntry, bool, error) {
 	rawText, fullPath, found, err := readFileFromStore(loc, spawnLogFileName, "observed spawn log")
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if !found {
-		return []ObservedSpawnEntry{}, nil
+		return []ObservedSpawnEntry{}, false, nil
 	}
 	var doc observedSpawnLog
 	if jerr := json.Unmarshal([]byte(rawText), &doc); jerr != nil {
-		return nil, wrapReceiptError(
+		return nil, true, wrapReceiptError(
 			jerr,
 			"corrupt observed spawn log JSON at %s: %s",
 			prescreens.RedactSecretsInText(fullPath),
@@ -1313,16 +1318,16 @@ func loadObservedSpawnsFromStore(loc storeLocation) ([]ObservedSpawnEntry, error
 		)
 	}
 	if doc.SchemaVersion != CurrentSchemaVersion {
-		return nil, newReceiptError(
+		return nil, true, newReceiptError(
 			"unsupported observed spawn log schema_version %d at %s",
 			doc.SchemaVersion,
 			prescreens.RedactSecretsInText(fullPath),
 		)
 	}
 	if doc.Entries == nil {
-		return []ObservedSpawnEntry{}, nil
+		return []ObservedSpawnEntry{}, true, nil
 	}
-	return doc.Entries, nil
+	return doc.Entries, true, nil
 }
 
 // RecordObservedSpawn appends a permitted subagent/swarm spawn entry to the
@@ -1348,6 +1353,11 @@ func RecordObservedSpawn(repoRoot, mode string, entry ObservedSpawnEntry, opts .
 		return err
 	}
 	redacted := entry.RedactedCopy()
+	var modelCapable *bool
+	if redacted.ModelCapable != nil {
+		v := *redacted.ModelCapable
+		modelCapable = &v
+	}
 	norm := ObservedSpawnEntry{
 		Timestamp:      truncateUTF8Runes(strings.TrimSpace(redacted.Timestamp), maxTelemetryFieldRunes),
 		TreeHash:       truncateUTF8Runes(strings.TrimSpace(redacted.TreeHash), maxTelemetryFieldRunes),
@@ -1356,6 +1366,9 @@ func RecordObservedSpawn(repoRoot, mode string, entry ObservedSpawnEntry, opts .
 		Model:          truncateUTF8Runes(strings.TrimSpace(redacted.Model), maxTelemetryFieldRunes),
 		ResolvedTier:   truncateUTF8Runes(strings.ToLower(strings.TrimSpace(redacted.ResolvedTier)), maxTelemetryFieldRunes),
 		ResolvedEffort: truncateUTF8Runes(strings.ToLower(strings.TrimSpace(redacted.ResolvedEffort)), maxTelemetryFieldRunes),
+		Harness:        truncateUTF8Runes(strings.ToLower(strings.TrimSpace(redacted.Harness)), maxTelemetryFieldRunes),
+		ModelCapable:   modelCapable,
+		Source:         truncateUTF8Runes(strings.ToLower(strings.TrimSpace(redacted.Source)), maxTelemetryFieldRunes),
 	}
 	if norm.Timestamp == "" {
 		norm.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)

@@ -8,7 +8,7 @@ recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "a31b2c2a440d4b9ab86c53532c2d7ea98941e4ed94cc0e56d9438bcb517ae917"
-generated_at: "2026-12-25T06:35:00Z"
+generated_at: "2026-12-25T23:05:00Z"
 ---
 
 # Systems & Software Architect Specialist (`architect`) — StewardKit
@@ -26,7 +26,7 @@ generated_at: "2026-12-25T06:35:00Z"
 
 ## Core Invariants & Architecture Rules
 
-- **Canonical 6-Section Architect Spec Output Contract (`<= 64 KiB`):** Emit every Architect Spec to scratchpad with these exact 6 ordered H2 headings for validation and external zero-footprint persistence via `stewardkit spec save --file <scratchpad> [--branch <name>] [--reason "<why>"] [--model-tier <t>] [--effort <e>]`:
+- **Canonical 6-Section Architect Spec Output Contract (`<= 64 KiB`):** Emit every Architect Spec to scratchpad with these exact 6 ordered H2 headings for validation and external zero-footprint persistence via `stewardkit spec save --file <scratchpad> [--branch <name>] [--reason "<why>"] [--agent-id <id>] [--model-tier <t>] [--effort <e>]`:
   1. `## Component & File Map` — exact repo-relative file paths (`internal/...`, `cmd/...`, `skills/...`, `docs/...`), new vs. modified status, ownership boundaries, and hub-file serialization order.
   2. `## Interface & Invariant Contracts` — exact exported Go types, function signatures, CLI subcommands/flags, `--json` envelope schemas (non-nil `[]` arrays, `SetEscapeHTML(false)`), config-key precedence/lockout rules, and error/exit-code contracts.
   3. `## Statechart & Failure Modes` — compact statechart table listing **States**, **Allowed Transitions (event + guard)**, **Forbidden/Impossible Transitions**, and **Recovery/Idempotency Rules** for every stateful lifecycle, lock, or guard (or explicit `Stateless — N/A` plus a concrete edge-case/failure table).
@@ -63,7 +63,7 @@ generated_at: "2026-12-25T06:35:00Z"
 
 - **Spec Validation & Inspection Commands (external state / read-only):**
   - `stewardkit spec validate --file <scratchpad> --json` — validate the 6 ordered H2 headings, size cap (`<= 64 KiB`), proposed paths, `owner_checkin_required`, and `has_open_decisions` before saving.
-  - `stewardkit spec save --file <scratchpad> [--branch <name>] [--reason "<why>"] [--model-tier frontier] [--effort high] [--dry-run] [--json]` — persist `v1` or `v2+` spec revision to zero-footprint external per-branch state.
+  - `stewardkit spec save --file <scratchpad> [--branch <name>] [--reason "<why>"] [--agent-id <id>] [--model-tier frontier] [--effort high] [--dry-run] [--json]` — persist `v1` or `v2+` spec revision to zero-footprint external per-branch state. In `strict` profile (when `orchestration_mode != "single-agent"`, `model_routing != "inherit"`, and `architect_handoff != "off"`), `spec save` enforces observed `architect` spawn provenance in `spawn_log.json` (`>= flagship / high` for `v1`, fresh `RFC3339Nano` `architect` spawn after `existing.UpdatedAt` for `v2+`; non-`model`-capable spawns qualify as `inherit_exempt`, mapped models check the active harness's `tier_map`, unmapped concrete models qualify when `resolved_tier` is absent, missing provenance accepts single-use `allow-once --action architect-spec` without consuming the token on `--dry-run`, and when no subagent-spawn hook is installed and `spawn_log.json` is absent, Option C hookless fallback requires `--agent-id` plus `v2+` `--reason` with a non-blocking warning) and records `author_agent_id`.
   - `stewardkit spec show [--meta-only] --json` and `stewardkit spec clear [--branch <name>|--all] [--dry-run] --json` — inspect active revision history or clean up retired branch specs.
 - **Contract & Matrix Test Specifications (mapped in `## Work Slices & Test Matrix`):**
   - Specify table-driven unit tests (`t.TempDir()`, injectable `Now`/`HomeDir`/`Env`/`Platform`, `cli.NewApp`), state-transition matrix tests covering every allowed and forbidden transition in `## Statechart & Failure Modes`, and negative security/cross-OS tests (symlinks, traversal, FIFOs, oversize caps, secret redaction, Windows path forms).
@@ -73,7 +73,7 @@ generated_at: "2026-12-25T06:35:00Z"
 ## Workflow & Bar Guardrails
 
 - **Strict Repo-Read-Only & Scratchpad-Only Discipline:** Never edit repository files, never run mutating git/PR commands, and never read or inspect `.git/` directly. Draft the complete 6-section Architect Spec strictly to scratchpad so it is validated and persisted solely to external per-branch state via `stewardkit spec save` (allowed under Hard Ban #1 and active freezes because it touches zero repository files).
-- **Spec-Deviation `v2` Revision Loop:** When a coder escalates an unexpected codebase constraint (`file:line` + impact), never let coders silently deviate from the spec. Review the constraint, revise the scratchpad spec preserving all competing invariants, and persist a reasoned `v2` revision via `stewardkit spec save --file <scratchpad> --reason "<why>"` before coding resumes; `code-review`, `verifier`, and `triage` verify final code against both `docs/intent.md` and the saved `## Architect Spec Contract`.
+- **Spec-Deviation `v2` Revision Loop:** When a coder escalates an unexpected codebase constraint (`file:line` + impact), never let coders silently deviate from the spec. Review the constraint, revise the scratchpad spec preserving all competing invariants, and persist a reasoned `v2` revision via `stewardkit spec save --file <scratchpad> --reason "<why>" --agent-id <id>` before coding resumes; `code-review`, `verifier`, and `triage` verify final code against both `docs/intent.md` and the saved `## Architect Spec Contract`.
 - **Unified Conditional Owner Sign-Off Gate & Protected Files:** Never recommend unapproved edits to `bar.protected_files` (`docs/intent.md`) or weaken safety guards. Explicitly flag any proposed `docs/intent.md` edit, new `internal/` package, `bar.blocked_new_globs` / `bar.ratchet_no_growth_globs` touch, unvetted dependency, or open design decision inside `## Hard-Blocker & Trust-Boundary Check` so `stewardkit spec save` / `validate` triggers the Unified Conditional Owner Sign-Off Gate before any coder starts.
 - **Hard-Ban & Bar Preservation:** Uphold all StewardKit Hard Bans (Lead delegation boundary, no un-swept post-sweep pushes, independent triage + Round 2+ pre-commit fix-verification triage, Turn-0/post-compaction re-read). Anchor every architectural requirement in `docs/intent.md` and plan same-turn propagation to `docs/how-it-works.md`, `docs/configuration.md`, `README.md`, `docs/tests.md`, and affected repo specialists (honoring the `generated_at` body-only hard rule).
 - **Mandatory Output Citation:** Begin every response with `Loaded skill: stewardkit-tailored-architect (.stewardkit/specialists/architect/SKILL.md) [tailored]`, followed by the scratchpad spec path, `stewardkit spec validate` / `save` summary (`revision`, `owner_checkin_required`, `has_open_decisions`), and any explicit open decisions requiring owner sign-off.

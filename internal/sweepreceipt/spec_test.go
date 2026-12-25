@@ -882,19 +882,52 @@ func TestSpecStoreSaveLoadHasClearAndConcurrency(t *testing.T) {
 			t.Fatalf("expected failure with only inherit / below-floor architect spawns")
 		}
 
-		// 3. tier_map configured rejects empty ResolvedTier even with explicit model.
+		// 3. Active-harness tier_map scoping & Option-B unmapped concrete model acceptance.
 		cfgWithTierMap := *cfg
 		cfgWithTierMap.Specialists.TierMap = map[string]config.HarnessTierMap{
-			"antigravity": {Flagship: []string{"Neon"}},
+			"antigravity": {
+				Standard: []string{"FastModel"},
+				Flagship: []string{"Neon"},
+			},
 		}
-		seedArchitectSpawn(t, repoRoot, cfg.Mode, resolveOpts, t0.Add(4*time.Millisecond), "Neon", "", config.EffortHigh)
+		// Mapped below-floor model on matching harness is rejected.
+		if err := RecordObservedSpawn(repoRoot, cfg.Mode, ObservedSpawnEntry{
+			Timestamp:      t0.Add(4 * time.Millisecond).Format(time.RFC3339Nano),
+			Domain:         "architect",
+			LoadedSkill:    "architect",
+			Model:          "FastModel",
+			ResolvedEffort: config.EffortHigh,
+			Harness:        "antigravity",
+		}, resolveOpts); err != nil {
+			t.Fatalf("seed mapped below-floor spawn: %v", err)
+		}
 		if _, err := SaveBranchSpec(ctx, repoRoot, &cfgWithTierMap, branch, md, SaveSpecOptions{
 			ModelTier:   config.ModelTierFlagship,
 			Effort:      config.EffortHigh,
 			ResolveOpts: resolveOpts,
 			Now:         func() time.Time { return t0.Add(5 * time.Millisecond) },
 		}); err == nil {
-			t.Fatalf("expected failure when tier_map is set and ResolvedTier is empty")
+			t.Fatalf("expected failure when active harness tier_map maps model below flagship floor")
+		}
+		// Same model name on a different unmapped harness (cross-harness) or an unmapped concrete model (Option B) qualifies.
+		if err := RecordObservedSpawn(repoRoot, cfg.Mode, ObservedSpawnEntry{
+			Timestamp:      t0.Add(6 * time.Millisecond).Format(time.RFC3339Nano),
+			Domain:         "architect",
+			LoadedSkill:    "architect",
+			Model:          "FastModel",
+			ResolvedEffort: config.EffortHigh,
+			Harness:        "claude",
+		}, resolveOpts); err != nil {
+			t.Fatalf("seed cross-harness spawn: %v", err)
+		}
+		if _, err := SaveBranchSpec(ctx, repoRoot, &cfgWithTierMap, branch, md, SaveSpecOptions{
+			ModelTier:   config.ModelTierFlagship,
+			Effort:      config.EffortHigh,
+			DryRun:      true,
+			ResolveOpts: resolveOpts,
+			Now:         func() time.Time { return t0.Add(7 * time.Millisecond) },
+		}); err != nil {
+			t.Fatalf("expected cross-harness unmapped model to qualify under Option B, got %v", err)
 		}
 
 		// 4. Qualifying flagship/high spawn allows v1 save and persists redacted AuthorAgentID.
@@ -1575,6 +1608,118 @@ func TestArchitectSpecRound2Regressions(t *testing.T) {
 		resReal, err := ClearBranchSpec(context.Background(), repoRoot, config.ModeProject, "", true, false, resolveOpts)
 		if err != nil || !resReal.OK || resReal.RemovedCount != 0 {
 			t.Fatalf("ClearBranchSpec(clearAll) on empty specs dir = %+v err=%v", resReal, err)
+		}
+	})
+
+	t.Run("I7_5_non_model_capable_allow_once_and_hookless_option_c", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		cfg.Mode = config.ModeProject
+		md := validArchitectSpecMarkdown("", "")
+		t0 := time.Date(2026, 12, 25, 13, 0, 0, 0, time.UTC)
+
+		// (a) Non-model-capable spawn (ModelCapable=false / Source=inherit_exempt) qualifies.
+		repoCap, _, optsCap := makeSpecTestRepo(t)
+		notCapable := false
+		if err := RecordObservedSpawn(repoCap, cfg.Mode, ObservedSpawnEntry{
+			Timestamp:    t0.Format(time.RFC3339Nano),
+			Domain:       "architect",
+			LoadedSkill:  "architect",
+			Model:        "inherit",
+			ModelCapable: &notCapable,
+			Source:       "inherit_exempt",
+			Harness:      "cline",
+		}, optsCap); err != nil {
+			t.Fatalf("RecordObservedSpawn(inherit_exempt): %v", err)
+		}
+		if _, err := SaveBranchSpec(ctx, repoCap, cfg, "feat/i7-5-exempt", md, SaveSpecOptions{
+			ModelTier:   config.ModelTierFlagship,
+			Effort:      config.EffortHigh,
+			ResolveOpts: optsCap,
+			Now:         func() time.Time { return t0.Add(time.Second) },
+		}); err != nil {
+			t.Fatalf("expected inherit_exempt spawn to qualify, got %v", err)
+		}
+
+		// (b) allow-once --action architect-spec: --dry-run does not consume; live save consumes.
+		repoAO, _, optsAO := makeSpecTestRepo(t)
+		hooksTrue := true
+		if _, err := GrantAllowOnce(ctx, repoAO, AllowOnceOptions{
+			Action:   AllowActionArchitectSpec,
+			Reason:   "owner override",
+			HomeDir:  optsAO.HomeDir,
+			Env:      optsAO.Env,
+			Platform: optsAO.Platform,
+			Config:   cfg,
+			Now:      func() time.Time { return t0 },
+		}); err != nil {
+			t.Fatalf("GrantAllowOnce: %v", err)
+		}
+		dryAO, err := SaveBranchSpec(ctx, repoAO, cfg, "feat/i7-5-ao", md, SaveSpecOptions{
+			DryRun:                   true,
+			SubagentSpawnHooksActive: &hooksTrue,
+			ResolveOpts:              optsAO,
+			Now:                      func() time.Time { return t0.Add(time.Second) },
+		})
+		if err != nil || !strings.Contains(strings.Join(dryAO.Warnings, "\n"), "dry-run; token not consumed") {
+			t.Fatalf("expected dry-run allow-once pass without consumption, got res=%+v err=%v", dryAO, err)
+		}
+		liveAO, err := SaveBranchSpec(ctx, repoAO, cfg, "feat/i7-5-ao", md, SaveSpecOptions{
+			SubagentSpawnHooksActive: &hooksTrue,
+			ResolveOpts:              optsAO,
+			Now:                      func() time.Time { return t0.Add(2 * time.Second) },
+		})
+		if err != nil || !strings.Contains(strings.Join(liveAO.Warnings, "\n"), "single-use allow-once token") {
+			t.Fatalf("expected live allow-once save to succeed and consume token, got res=%+v err=%v", liveAO, err)
+		}
+		if _, err := SaveBranchSpec(ctx, repoAO, cfg, "feat/i7-5-ao", md, SaveSpecOptions{
+			SubagentSpawnHooksActive: &hooksTrue,
+			ResolveOpts:              optsAO,
+			Now:                      func() time.Time { return t0.Add(3 * time.Second) },
+		}); err == nil {
+			t.Fatalf("expected second save after token consumption to fail closed")
+		}
+
+		// (c) Option C hookless mode: v1 requires --agent-id; v2 requires --agent-id and --reason.
+		repoHL, _, optsHL := makeSpecTestRepo(t)
+		hooksFalse := false
+		if _, err := SaveBranchSpec(ctx, repoHL, cfg, "feat/i7-5-hl", md, SaveSpecOptions{
+			SubagentSpawnHooksActive: &hooksFalse,
+			ResolveOpts:              optsHL,
+			Now:                      func() time.Time { return t0 },
+		}); err == nil || !strings.Contains(err.Error(), "--agent-id") || !strings.Contains(err.Error(), "spawn_log.json") {
+			t.Fatalf("hookless v1 without --agent-id should fail, got %v", err)
+		}
+		hlV1, err := SaveBranchSpec(ctx, repoHL, cfg, "feat/i7-5-hl", md, SaveSpecOptions{
+			AgentID:                  "arch-hl-1",
+			SubagentSpawnHooksActive: &hooksFalse,
+			ResolveOpts:              optsHL,
+			Now:                      func() time.Time { return t0.Add(time.Second) },
+		})
+		if err != nil || !strings.Contains(strings.Join(hlV1.Warnings, "\n"), "verified --agent-id only") {
+			t.Fatalf("hookless v1 with --agent-id should pass with warning, got res=%+v err=%v", hlV1, err)
+		}
+		if _, err := SaveBranchSpec(ctx, repoHL, cfg, "feat/i7-5-hl", md, SaveSpecOptions{
+			AgentID:                  "arch-hl-2",
+			SubagentSpawnHooksActive: &hooksFalse,
+			ResolveOpts:              optsHL,
+			Now:                      func() time.Time { return t0.Add(2 * time.Second) },
+		}); err == nil || !strings.Contains(err.Error(), "--reason") {
+			t.Fatalf("hookless v2 without --reason should fail, got %v", err)
+		}
+		hlV2, err := SaveBranchSpec(ctx, repoHL, cfg, "feat/i7-5-hl", md, SaveSpecOptions{
+			AgentID:                  "arch-hl-2",
+			Reason:                   "refined contract",
+			SubagentSpawnHooksActive: &hooksFalse,
+			ResolveOpts:              optsHL,
+			Now:                      func() time.Time { return t0.Add(3 * time.Second) },
+		})
+		if err != nil || hlV2.Revision != 2 || !strings.Contains(strings.Join(hlV2.Warnings, "\n"), "verified --agent-id only") {
+			t.Fatalf("hookless v2 with --agent-id and --reason should pass with warning, got res=%+v err=%v", hlV2, err)
 		}
 	})
 }

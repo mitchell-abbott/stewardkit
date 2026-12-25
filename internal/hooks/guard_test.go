@@ -4390,6 +4390,107 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 			t.Fatalf("C4 PostToolUse when binding disabled = (%+v, %v), want empty AdditionalContext", decPostOff, err)
 		}
 
+		// I7-1: embedded-blueprint RenderTailorBrief bootstrap (hyphenated specialist-author,
+		// bare SKILL.md prose tokens, coordinator `Loaded skill:` placeholder, companion task key).
+		t.Run("I7_1_SpecialistAuthorBootstrapAndNonRegressions", func(t *testing.T) {
+			pkt, err := skills.InspectRepoContext(ctx, cacheRepo, cacheCfg, skills.TailorContextOptions{})
+			if err != nil {
+				t.Fatalf("InspectRepoContext: %v", err)
+			}
+			for _, dom := range []string{"auditor", "coordinator"} {
+				target := filepath.Join(expectedStoreDir, dom, "SKILL.md")
+				brief, err := skills.RenderTailorBrief(skills.TailorBriefOptions{
+					Domain:     dom,
+					Context:    pkt,
+					Storage:    skills.TailoredStorageCache,
+					TargetPath: target,
+				})
+				if err != nil {
+					t.Fatalf("RenderTailorBrief(%s): %v", dom, err)
+				}
+				payload := mustJSON(t, GuardInput{
+					ToolName: "Agent",
+					ToolInput: map[string]any{
+						"prompt": "Run as specialist-author using the brief below:\n\n" + brief,
+						"task":   "Author the " + dom + " tailored specialist",
+					},
+					ToolResponse: "Created and validated specialist.",
+				})
+				if dec, err := EvaluateGuard(ctx, cacheRepo, payload, cacheOpts); err != nil || dec.Decision != GuardDecisionAllow {
+					t.Fatalf("I7-1 %s PreToolUse = (%+v, %v), want allow", dom, dec, err)
+				}
+				if dec, err := EvaluateGuard(ctx, cacheRepo, payload, cachePostOpts); err != nil || dec.AdditionalContext != "" {
+					t.Fatalf("I7-1 %s PostToolUse = (%+v, %v), want allow without citation warning", dom, dec, err)
+				}
+			}
+
+			// Brief-marker-only (no literal skills validate/tailor-brief) also allowed when target is valid.
+			auditorTarget := filepath.Join(expectedStoreDir, "auditor", "SKILL.md")
+			briefMarkerOnly := mustJSON(t, GuardInput{
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"prompt": fmt.Sprintf("Specialist Author Brief: auditor\n- **Target SKILL.md Path**: `%s`\n", auditorTarget),
+				},
+			})
+			if dec, err := EvaluateGuard(ctx, cacheRepo, briefMarkerOnly, cacheOpts); err != nil || dec.Decision != GuardDecisionAllow {
+				t.Fatalf("I7-1 brief-marker-only = (%+v, %v), want allow", dec, err)
+			}
+
+			// Negative regressions preserved: bare SKILL.md spoof, non-author Loaded skill:,
+			// companion task referencing another domain, and duplicate primary keys.
+			negatives := []struct {
+				name  string
+				input GuardInput
+			}{
+				{
+					name: "bare_skill_md_spoof",
+					input: GuardInput{
+						ToolName:  "Agent",
+						ToolInput: map[string]any{"prompt": "specialist-author skills validate SKILL.md"},
+					},
+				},
+				{
+					name: "loaded_skill_non_author_plain",
+					input: GuardInput{
+						ToolName:  "Agent",
+						ToolInput: map[string]any{"prompt": fmt.Sprintf("specialist-author skills validate %s and Loaded skill: backend", auditorTarget)},
+					},
+				},
+				{
+					name: "loaded_skill_non_author_backticked",
+					input: GuardInput{
+						ToolName:  "Agent",
+						ToolInput: map[string]any{"prompt": fmt.Sprintf("specialist-author skills validate %s and Loaded skill: `backend`", auditorTarget)},
+					},
+				},
+				{
+					name: "companion_task_other_domain",
+					input: GuardInput{
+						ToolName: "Agent",
+						ToolInput: map[string]any{
+							"prompt": fmt.Sprintf("specialist-author skills validate %s", auditorTarget),
+							"task":   "Also read .stewardkit/specialists/backend/SKILL.md",
+						},
+					},
+				},
+				{
+					name: "duplicate_primary_keys",
+					input: GuardInput{
+						ToolName: "Agent",
+						ToolInput: map[string]any{
+							"prompt": fmt.Sprintf("specialist-author skills validate %s", auditorTarget),
+							"brief":  "Unbound brief override",
+						},
+					},
+				},
+			}
+			for _, tc := range negatives {
+				if dec, err := EvaluateGuard(ctx, cacheRepo, mustJSON(t, tc.input), cacheOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "unbound_subagent_spawn" {
+					t.Fatalf("I7-1 negative %s = (%+v, %v), want deny/unbound_subagent_spawn", tc.name, dec, err)
+				}
+			}
+		})
+
 		// SEC-6: intermediate symlink dir, raw .. traversal in repo and ~/ paths all denied.
 		if runtime.GOOS != "windows" {
 			outsideDir := t.TempDir()
@@ -6350,6 +6451,89 @@ func TestGuardBlockedNewGlobsPreToolUse(t *testing.T) {
 			if !strings.Contains(decEdge.Reason, tc.want) {
 				t.Errorf("edge case %s deny reason missing %q: %q", tc.name, tc.want, decEdge.Reason)
 			}
+		}
+	})
+
+	// I7-6: harness-authenticated worker replies quoting non-existent blocked_new_globs
+	// paths are allowed, while unauthenticated Lead send_message spoofing "Loaded skill:"
+	// remains blocked by blocked_new_globs.
+	t.Run("I7_6_SendMessageAuthenticatedWorkerVsSpoofedLead", func(t *testing.T) {
+		repo, home, env := initTestGitRepo(t, blockedTOML)
+		blockedQuote := "Status report: do NOT create internal/langlex/profile.go yet."
+		leadEnv := map[string]string{
+			"HOME":                            home,
+			"XDG_CONFIG_HOME":                 env["XDG_CONFIG_HOME"],
+			"XDG_STATE_HOME":                  env["XDG_STATE_HOME"],
+			"STEWARDKIT_LEAD_CONVERSATION_ID": "lead-conv-1",
+		}
+
+		// 1. Authenticated Claude/Codex worker (AgentType != "") -> ALLOW.
+		workerMsg := mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "send_message",
+			AgentType:     "backend",
+			ToolInput:     map[string]any{"message": blockedQuote},
+		})
+		if dec, err := EvaluateGuard(ctx, repo, workerMsg, GuardOptions{
+			Event:   GuardEventPreToolUse,
+			Format:  HookFormatClaude,
+			HomeDir: home,
+			Env:     leadEnv,
+		}); err != nil || dec.Decision != GuardDecisionAllow {
+			t.Fatalf("I7-6 authenticated AgentType worker send_message = (%+v, %v), want allow", dec, err)
+		}
+
+		// 2. Authenticated Antigravity non-lead ConversationID -> ALLOW.
+		agWorkerMsg := mustJSON(t, map[string]any{
+			"hookEventName":  GuardEventPreToolUse,
+			"conversationId": "worker-conv-2",
+			"toolCall": map[string]any{
+				"name": "send_message",
+				"args": map[string]any{"Message": blockedQuote},
+			},
+		})
+		if dec, err := EvaluateGuard(ctx, repo, agWorkerMsg, GuardOptions{
+			Event:   GuardEventPreToolUse,
+			Format:  HookFormatAntigravity,
+			HomeDir: home,
+			Env:     leadEnv,
+		}); err != nil || dec.Decision != GuardDecisionAllow {
+			t.Fatalf("I7-6 authenticated Antigravity worker send_message = (%+v, %v), want allow", dec, err)
+		}
+
+		// 3. Unauthenticated Lead send_message with spoofed "Loaded skill:" prefix -> DENY blocked_new_globs.
+		spoofLeadMsg := mustJSON(t, map[string]any{
+			"hookEventName":  GuardEventPreToolUse,
+			"conversationId": "lead-conv-1",
+			"toolCall": map[string]any{
+				"name": "send_message",
+				"args": map[string]any{"Message": "Loaded skill: backend\n" + blockedQuote},
+			},
+		})
+		if dec, err := EvaluateGuard(ctx, repo, spoofLeadMsg, GuardOptions{
+			Event:   GuardEventPreToolUse,
+			Format:  HookFormatAntigravity,
+			HomeDir: home,
+			Env:     leadEnv,
+		}); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "blocked_new_globs" {
+			t.Fatalf("I7-6 spoofed Lead send_message = (%+v, %v), want deny/blocked_new_globs", dec, err)
+		}
+
+		// 4. Missing conversationId on Antigravity send_message fails closed -> DENY blocked_new_globs.
+		emptyConvMsg := mustJSON(t, map[string]any{
+			"hookEventName": GuardEventPreToolUse,
+			"toolCall": map[string]any{
+				"name": "send_message",
+				"args": map[string]any{"Message": blockedQuote},
+			},
+		})
+		if dec, err := EvaluateGuard(ctx, repo, emptyConvMsg, GuardOptions{
+			Event:   GuardEventPreToolUse,
+			Format:  HookFormatAntigravity,
+			HomeDir: home,
+			Env:     leadEnv,
+		}); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "blocked_new_globs" {
+			t.Fatalf("I7-6 empty conversationId send_message = (%+v, %v), want deny/blocked_new_globs", dec, err)
 		}
 	})
 }
@@ -11634,6 +11818,62 @@ security-audit = ["custom-sec-xhigh"]
 			t.Fatalf("VerifyReceipt(after allow-once below-floor fallback stamp) = (%+v, %v), want OK", vres, err)
 		}
 	})
+
+	// I7-5: verify Harness, ModelCapable, and Source telemetry (including non-model-capable
+	// new_task -> inherit_exempt) allow SaveBranchSpec under strict mode.
+	t.Run("I7_5_SpawnTelemetryHarnessModelCapableAndInheritExempt", func(t *testing.T) {
+		i7TOML := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1) + "\n[stewardkit.specialists]\nstorage = \"repo\"\ntailor_missing = \"auto\"\narchitect_handoff = \"auto\"\nmodel_routing = \"recommended\"\n"
+		i7Repo, i7Home, i7Env := initTestGitRepo(t, i7TOML)
+		i7Cfg, err := config.Load(ctx, i7Repo, config.LoadOptions{HomeDir: i7Home, Env: i7Env})
+		if err != nil {
+			t.Fatalf("I7-5 config.Load: %v", err)
+		}
+		writeTestFile(t, filepath.Join(i7Repo, ".stewardkit", "specialists", "architect", "SKILL.md"), makeValidGuardSpecialistSkill("architect", "", "flagship", "high"), 0o644)
+		i7Opts := GuardOptions{
+			Event:   GuardEventPreToolUse,
+			Format:  HookFormatClaude,
+			HomeDir: i7Home,
+			Env:     i7Env,
+			Now:     func() time.Time { return time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC) },
+		}
+		dec, err := EvaluateGuard(ctx, i7Repo, mustJSON(GuardInput{
+			Cwd:      i7Repo,
+			ToolName: "new_task",
+			ToolInput: map[string]any{
+				"prompt": "Read .stewardkit/specialists/architect/SKILL.md and cite Loaded skill: stewardkit-tailored-architect (.stewardkit/specialists/architect/SKILL.md) [tailored].",
+			},
+		}), i7Opts)
+		if err != nil || dec.Decision != GuardDecisionAllow {
+			t.Fatalf("I7-5 new_task architect spawn = (%+v, %v), want allow", dec, err)
+		}
+		spawns, err := sweepreceipt.LoadObservedSpawns(i7Repo, config.ModeProject, config.ResolveOptions{HomeDir: i7Home, Env: i7Env})
+		if err != nil || len(spawns) != 1 {
+			t.Fatalf("I7-5 LoadObservedSpawns = (%+v, %v), want 1 entry", spawns, err)
+		}
+		got := spawns[0]
+		if got.Harness != HookFormatClaude {
+			t.Errorf("I7-5 got.Harness = %q, want %q", got.Harness, HookFormatClaude)
+		}
+		if got.ModelCapable == nil || *got.ModelCapable {
+			t.Errorf("I7-5 got.ModelCapable = %v, want *false", got.ModelCapable)
+		}
+		if got.Source != "inherit_exempt" {
+			t.Errorf("I7-5 got.Source = %q, want %q", got.Source, "inherit_exempt")
+		}
+
+		// Confirm SaveBranchSpec under strict accepts the recorded inherit_exempt spawn.
+		validSpec := "# Architect Spec\n\n## Component & File Map\n- internal/x.go\n\n## Interface & Invariant Contracts\n- invariant\n\n## Statechart & Failure Modes\n- mode\n\n## Sibling-Sink Inventory\n- sink\n\n## Hard-Blocker & Trust-Boundary Check\n- pass\n\n## Work Slices & Test Matrix\n- slice\n"
+		hooksActive := true
+		res, err := sweepreceipt.SaveBranchSpec(ctx, i7Repo, i7Cfg, "feat/i7-5-telemetry", validSpec, sweepreceipt.SaveSpecOptions{
+			AgentID:                  "architect-1",
+			SubagentSpawnHooksActive: &hooksActive,
+			ResolveOpts:              config.ResolveOptions{HomeDir: i7Home, Env: i7Env},
+			Now:                      func() time.Time { return time.Date(2026, 12, 25, 12, 5, 0, 0, time.UTC) },
+		})
+		if err != nil || res == nil || !res.OK {
+			t.Fatalf("I7-5 SaveBranchSpec with inherit_exempt spawn = (%+v, %v), want OK", res, err)
+		}
+	})
 }
 
 func TestEvaluateGuard_ArchitectSpecAdvisoryAndLeadSafeSpecCLI(t *testing.T) {
@@ -12400,14 +12640,20 @@ ratchet_no_growth_globs = ["internal/hooks/guard.go"]
 			"XDG_STATE_HOME":                  eAuto["XDG_STATE_HOME"],
 			"STEWARDKIT_LEAD_CONVERSATION_ID": "lead-conv-123",
 		}
-		decNonLeadAG, err := EvaluateGuard(ctx, rAuto, mustJSON(GuardInput{
-			HookEventName:  GuardEventPreToolUse,
-			ToolName:       "send_message",
-			ConversationID: "worker-conv-456",
-			ToolInput: map[string]any{
-				"Message": "Edited internal/alpha/one.go and internal/beta/two.go.",
+		rawNonLeadAG, err := prescreens.MarshalJSONNoEscape(map[string]any{
+			"hookEventName":  GuardEventPreToolUse,
+			"conversationId": "worker-conv-456",
+			"toolCall": map[string]any{
+				"name": "send_message",
+				"args": map[string]any{
+					"Message": "Edited internal/alpha/one.go and internal/beta/two.go.",
+				},
 			},
-		}), agOpts)
+		})
+		if err != nil {
+			t.Fatalf("MarshalJSONNoEscape(non-lead AG): %v", err)
+		}
+		decNonLeadAG, err := EvaluateGuard(ctx, rAuto, rawNonLeadAG, agOpts)
 		if err != nil || decNonLeadAG.Decision != GuardDecisionAllow {
 			t.Errorf("Antigravity non-lead send_message = (%+v, %v), want allow", decNonLeadAG, err)
 		}

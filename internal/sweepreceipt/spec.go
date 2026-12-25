@@ -255,13 +255,14 @@ func (r SpecValidationResult) MarshalJSON() ([]byte, error) {
 
 // SaveSpecOptions configures SaveBranchSpec.
 type SaveSpecOptions struct {
-	Reason      string                `json:"reason,omitempty"`
-	ModelTier   string                `json:"model_tier,omitempty"`
-	Effort      string                `json:"effort,omitempty"`
-	AgentID     string                `json:"agent_id,omitempty"`
-	DryRun      bool                  `json:"dry_run,omitempty"`
-	ResolveOpts config.ResolveOptions `json:"-"`
-	Now         func() time.Time      `json:"-"`
+	Reason                   string                `json:"reason,omitempty"`
+	ModelTier                string                `json:"model_tier,omitempty"`
+	Effort                   string                `json:"effort,omitempty"`
+	AgentID                  string                `json:"agent_id,omitempty"`
+	DryRun                   bool                  `json:"dry_run,omitempty"`
+	SubagentSpawnHooksActive *bool                 `json:"-"`
+	ResolveOpts              config.ResolveOptions `json:"-"`
+	Now                      func() time.Time      `json:"-"`
 }
 
 // RedactedCopy returns a non-mutating copy of SaveSpecOptions with secret
@@ -270,14 +271,20 @@ func (o *SaveSpecOptions) RedactedCopy() SaveSpecOptions {
 	if o == nil {
 		return SaveSpecOptions{}
 	}
+	var hooksActive *bool
+	if o.SubagentSpawnHooksActive != nil {
+		v := *o.SubagentSpawnHooksActive
+		hooksActive = &v
+	}
 	return SaveSpecOptions{
-		Reason:      sanitizeSpecInline(o.Reason),
-		ModelTier:   sanitizeSpecInline(o.ModelTier),
-		Effort:      sanitizeSpecInline(o.Effort),
-		AgentID:     truncateUTF8Runes(sanitizeSpecInline(o.AgentID), maxStampFieldRunes),
-		DryRun:      o.DryRun,
-		ResolveOpts: o.ResolveOpts,
-		Now:         o.Now,
+		Reason:                   sanitizeSpecInline(o.Reason),
+		ModelTier:                sanitizeSpecInline(o.ModelTier),
+		Effort:                   sanitizeSpecInline(o.Effort),
+		AgentID:                  truncateUTF8Runes(sanitizeSpecInline(o.AgentID), maxStampFieldRunes),
+		DryRun:                   o.DryRun,
+		SubagentSpawnHooksActive: hooksActive,
+		ResolveOpts:              o.ResolveOpts,
+		Now:                      o.Now,
 	}
 }
 

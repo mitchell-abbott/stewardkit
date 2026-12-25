@@ -782,6 +782,32 @@ func LoadUserConfig(opts ResolveOptions) (*UserConfig, error) {
 	return uc, err
 }
 
+// LoadUserConfigWithWarnings loads and validates user-level config.toml along with
+// diagnostic warnings (such as user_config_masked or user_config_inaccessible) even
+// when no user config file is loaded. Warnings are deduplicated while preserving order.
+func LoadUserConfigWithWarnings(opts ResolveOptions) (*UserConfig, []string, error) {
+	uc, diagWarnings, err := loadUserConfigWithDiagnostics(opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	var merged []string
+	seen := make(map[string]bool)
+	add := func(items []string) {
+		for _, w := range items {
+			if w == "" || seen[w] {
+				continue
+			}
+			seen[w] = true
+			merged = append(merged, w)
+		}
+	}
+	if uc != nil {
+		add(uc.Warnings)
+	}
+	add(diagWarnings)
+	return uc, merged, nil
+}
+
 func parseUserConfigTOML(rawText, ucFile string) (*UserConfig, error) {
 	data, err := decodeTOMLMap(rawText, ucFile)
 	if err != nil {

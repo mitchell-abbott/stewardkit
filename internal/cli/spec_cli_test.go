@@ -763,4 +763,71 @@ func TestSpecCLIRound2Regressions(t *testing.T) {
 			t.Errorf("unexpected allow-once payload: %+v", res)
 		}
 	})
+
+	t.Run("I7_5_option_c_hookless_and_allow_once_dry_run", func(t *testing.T) {
+		t.Parallel()
+		// Hookless mode (isolated home with zero installed hooks, no spawn_log.json).
+		hlHome := filepath.Join(tmp, "i7_5_hl_home")
+		if err := os.MkdirAll(hlHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		hlRepo := filepath.Join(tmp, "i7_5_hl_repo")
+		setupSpecGitRepo(t, hlRepo, "feat/i7-5-hl", true)
+
+		// v1 without --agent-id fails closed.
+		code, out, _ := runCLI(t, nil, "spec", "save", hlRepo, "--file", specPath, "--home", hlHome, "--json")
+		if code != 1 || !strings.Contains(out, "--agent-id") || !strings.Contains(strings.ToLower(out), "spawn_log.json") {
+			t.Fatalf("hookless v1 without --agent-id expected exit 1 mentioning --agent-id and spawn_log.json, got code=%d out=%s", code, out)
+		}
+		// v1 with --agent-id succeeds with warning.
+		code, out, errOut := runCLI(t, nil, "spec", "save", hlRepo, "--file", specPath, "--agent-id", "arch-hookless-1", "--home", hlHome, "--json")
+		if code != 0 || !strings.Contains(out, "verified --agent-id only") {
+			t.Fatalf("hookless v1 with --agent-id expected exit 0 with warning, got code=%d out=%s err=%s", code, out, errOut)
+		}
+		// v2 without --reason fails closed.
+		code, out, _ = runCLI(t, nil, "spec", "save", hlRepo, "--file", specPath, "--agent-id", "arch-hookless-2", "--home", hlHome, "--json")
+		if code != 1 || !strings.Contains(out, "--reason") {
+			t.Fatalf("hookless v2 without --reason expected exit 1 mentioning --reason, got code=%d out=%s", code, out)
+		}
+		// v2 with --agent-id + --reason succeeds with warning.
+		code, out, errOut = runCLI(t, nil, "spec", "save", hlRepo, "--file", specPath, "--agent-id", "arch-hookless-2", "--reason", "updated contract", "--home", hlHome, "--json")
+		if code != 0 || !strings.Contains(out, `"revision": 2`) || !strings.Contains(out, "verified --agent-id only") {
+			t.Fatalf("hookless v2 with --agent-id and --reason expected exit 0, got code=%d out=%s err=%s", code, out, errOut)
+		}
+
+		// Active-hook mode: repo .claude/settings.json has stewardkit hooks guard -> enforces spawn_log.json.
+		actHome := filepath.Join(tmp, "i7_5_act_home")
+		if err := os.MkdirAll(actHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		actRepo := filepath.Join(tmp, "i7_5_act_repo")
+		setupSpecGitRepo(t, actRepo, "feat/i7-5-act", true)
+		writeFixtureFile(t, actRepo, ".claude/settings.json", `{"hooks":{"PreToolUse":[{"matcher":"Agent","hooks":[{"type":"command","command":"stewardkit hooks guard --event PreToolUse --format claude"}]}]}}`)
+
+		// Fails closed without spawn_log.json or allow-once.
+		code, out, _ = runCLI(t, nil, "spec", "save", actRepo, "--file", specPath, "--agent-id", "arch-1", "--home", actHome, "--json")
+		if code != 1 || !strings.Contains(strings.ToLower(out), "spawn_log.json") {
+			t.Fatalf("active-hook v1 without spawn log expected exit 1, got code=%d out=%s", code, out)
+		}
+		// Grant allow-once --action architect-spec.
+		code, out, errOut = runCLI(t, nil, "hooks", "allow-once", "--repo", actRepo, "--action", "architect-spec", "--reason", "approved override", "--home", actHome, "--json")
+		if code != 0 {
+			t.Fatalf("hooks allow-once failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		// --dry-run succeeds WITHOUT consuming the token.
+		code, out, errOut = runCLI(t, nil, "spec", "save", actRepo, "--file", specPath, "--dry-run", "--home", actHome, "--json")
+		if code != 0 || !strings.Contains(out, "dry-run; token not consumed") {
+			t.Fatalf("active-hook --dry-run with allow-once expected exit 0 without consumption, got code=%d out=%s err=%s", code, out, errOut)
+		}
+		// Live save consumes the token and succeeds.
+		code, out, errOut = runCLI(t, nil, "spec", "save", actRepo, "--file", specPath, "--home", actHome, "--json")
+		if code != 0 || !strings.Contains(out, "single-use allow-once token") {
+			t.Fatalf("active-hook live save with allow-once expected exit 0 consuming token, got code=%d out=%s err=%s", code, out, errOut)
+		}
+		// Next save fails closed because token was consumed.
+		code, out, _ = runCLI(t, nil, "spec", "save", actRepo, "--file", specPath, "--reason", "no token", "--home", actHome, "--json")
+		if code != 1 {
+			t.Fatalf("expected subsequent save after token consumption to fail closed, got code=%d out=%s", code, out)
+		}
+	})
 }

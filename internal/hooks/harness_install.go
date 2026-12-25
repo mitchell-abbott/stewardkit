@@ -2375,3 +2375,143 @@ func checkClineScriptHooks(
 		Issues:       issues,
 	}, nil
 }
+
+func isStewardKitGuardHookCommand(cmd string) bool {
+	return strings.HasPrefix(strings.TrimSpace(cmd), "stewardkit hooks guard")
+}
+
+func hookListHasStewardKitGuard(rawList any, grouped bool) bool {
+	list, ok := rawList.([]any)
+	if !ok {
+		return false
+	}
+	for _, rawEntry := range list {
+		entryMap, ok := rawEntry.(map[string]any)
+		if !ok {
+			continue
+		}
+		if grouped {
+			hooksSlice, ok := entryMap["hooks"].([]any)
+			if !ok {
+				continue
+			}
+			for _, rawHook := range hooksSlice {
+				hookMap, ok := rawHook.(map[string]any)
+				if !ok {
+					continue
+				}
+				if cmdStr, ok := hookMap["command"].(string); ok && isStewardKitGuardHookCommand(cmdStr) {
+					return true
+				}
+			}
+			continue
+		}
+		for _, field := range []string{"command", "bash", "powershell"} {
+			if cmdStr, ok := entryMap[field].(string); ok && isStewardKitGuardHookCommand(cmdStr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func targetHasStewardKitPreToolGuard(capEntry HarnessHookCapability, target resolvedHarnessTarget, preToolEvent string) bool {
+	switch capEntry.ConfigKind {
+	case "json":
+		doc, _, exists, err := readExistingHarnessJSON(target, capEntry.DisplayName+" hooks directory", capEntry.DisplayName+" hooks")
+		if err != nil || !exists || doc == nil {
+			return false
+		}
+		if capEntry.ID == "antigravity" {
+			guardMap, ok := doc[antigravityStewardkitHookName].(map[string]any)
+			if !ok {
+				return false
+			}
+			return hookListHasStewardKitGuard(guardMap[preToolEvent], true)
+		}
+		hooksMap, ok := doc["hooks"].(map[string]any)
+		if !ok {
+			return false
+		}
+		_, isGrouped := groupedJSONHarnessSpecs[capEntry.ID]
+		return hookListHasStewardKitGuard(hooksMap[preToolEvent], isGrouped)
+	case "yaml":
+		raw, settingsPath, exists, err := readExistingHarnessRaw(target, capEntry.DisplayName+" config directory", capEntry.DisplayName+" config")
+		if err != nil || !exists {
+			return false
+		}
+		_, root, parseErr := parseHermesYAMLDoc(raw, settingsPath)
+		if parseErr != nil || root == nil {
+			return false
+		}
+		hooksNode, _ := findYAMLMapValue(root, "hooks")
+		if hooksNode == nil || hooksNode.Kind != yaml.MappingNode {
+			return false
+		}
+		evNode, _ := findYAMLMapValue(hooksNode, preToolEvent)
+		if evNode == nil || evNode.Kind != yaml.SequenceNode {
+			return false
+		}
+		for _, item := range evNode.Content {
+			if cmd, ok := yamlItemCommand(item); ok && isStewardKitGuardHookCommand(cmd) {
+				return true
+			}
+		}
+		return false
+	case "script":
+		dirRoot, dirAbs, dirExists, err := openVerifiedHarnessDirRoot(target, capEntry.DisplayName+" hooks directory")
+		if err != nil || !dirExists {
+			return false
+		}
+		defer dirRoot.Close()
+		info, lerr := dirRoot.Lstat(preToolEvent)
+		if lerr != nil || fsutil.IsInfoSymlinkOrJunction(info) || !info.Mode().IsRegular() {
+			return false
+		}
+		content, rerr := fsutil.ReadRegularUTF8InOpenRoot(dirRoot, preToolEvent, filepath.Join(dirAbs, preToolEvent), MaxHookSettingsBytes)
+		if rerr != nil {
+			return false
+		}
+		return strings.Contains(content, "stewardkit hooks guard")
+	default:
+		return false
+	}
+}
+
+// HasInstalledSubagentSpawnHook performs a read-only scan across repo and user
+// hook targets for all subagent-spawn-capable harnesses derived from the
+// canonical 19-harness HarnessHookRegistry(). Returns true iff at least one
+// target contains a StewardKit `hooks guard` entry under its pre-tool event.
+// Never mutates or creates directories/files on disk.
+func HasInstalledSubagentSpawnHook(repoRoot, homeDir string, env map[string]string, platform string) bool {
+	baseOpts := HarnessHookOptions{
+		HomeDir:  homeDir,
+		Env:      env,
+		Platform: platform,
+	}
+	for _, capEntry := range HarnessHookRegistry() {
+		ev := SubagentSpawnPreToolEvent(capEntry)
+		if ev == "" {
+			continue
+		}
+		if strings.TrimSpace(repoRoot) != "" && capEntry.RepoPathRel != "" {
+			repoOpts := baseOpts
+			repoOpts.UserLevel = false
+			if target, err := resolveHarnessTarget(capEntry, repoRoot, repoOpts); err == nil {
+				if targetHasStewardKitPreToolGuard(capEntry, target, ev) {
+					return true
+				}
+			}
+		}
+		if capEntry.UserPathRel != "" {
+			userOpts := baseOpts
+			userOpts.UserLevel = true
+			if target, err := resolveHarnessTarget(capEntry, repoRoot, userOpts); err == nil {
+				if targetHasStewardKitPreToolGuard(capEntry, target, ev) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}

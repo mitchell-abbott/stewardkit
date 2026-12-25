@@ -9,6 +9,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/hooks"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
@@ -122,13 +123,15 @@ func (a *App) newSpecSaveCommand() *cobra.Command {
 				return a.emitError("spec save", err, common.asJSON)
 			}
 
+			hooksActive := hooks.HasInstalledSubagentSpawnHook(repo, homeDir, nil, "")
 			res, err := sweepreceipt.SaveBranchSpec(cmd.Context(), repo, cfg, branch, rawMarkdown, sweepreceipt.SaveSpecOptions{
-				Reason:      reasonFlag,
-				ModelTier:   modelTierFlag,
-				Effort:      effortFlag,
-				AgentID:     agentIDFlag,
-				DryRun:      common.dryRun,
-				ResolveOpts: config.ResolveOptions{HomeDir: homeDir},
+				Reason:                   reasonFlag,
+				ModelTier:                modelTierFlag,
+				Effort:                   effortFlag,
+				AgentID:                  agentIDFlag,
+				DryRun:                   common.dryRun,
+				SubagentSpawnHooksActive: &hooksActive,
+				ResolveOpts:              config.ResolveOptions{HomeDir: homeDir},
 			})
 			if err != nil {
 				return a.emitError("spec save", err, common.asJSON)

@@ -1697,6 +1697,128 @@ func TestHooksCompactReminderAndHarnessInstall(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("I7_5_HasInstalledSubagentSpawnHook_all_19_harnesses", func(t *testing.T) {
+		t.Parallel()
+		all := HarnessHookRegistry()
+		if len(all) != 19 {
+			t.Fatalf("expected 19 canonical harnesses, got %d", len(all))
+		}
+
+		subagentCapable := map[string]bool{
+			"antigravity": true,
+			"claude":      true,
+			"codex":       true,
+			"copilot":     true,
+			"junie":       true,
+			"qwen":        true,
+			"hermes":      true,
+			"gemini":      true,
+			"cline":       true,
+			"kiro":        true,
+			"factory":     true,
+		}
+		nonSubagent := map[string]bool{
+			"cursor":   true,
+			"windsurf": true,
+		}
+
+		capableCount := 0
+		for _, capEntry := range all {
+			ev := SubagentSpawnPreToolEvent(capEntry)
+			switch {
+			case subagentCapable[capEntry.ID]:
+				capableCount++
+				if ev == "" {
+					t.Errorf("harness %q expected non-empty SubagentSpawnPreToolEvent", capEntry.ID)
+				}
+			case nonSubagent[capEntry.ID]:
+				if ev != "" {
+					t.Errorf("non-subagent harness %q expected empty SubagentSpawnPreToolEvent, got %q", capEntry.ID, ev)
+				}
+			default:
+				if capEntry.Status != HarnessHookNotApplicable || ev != "" {
+					t.Errorf("not_applicable harness %q expected empty event, got status=%s ev=%q", capEntry.ID, capEntry.Status, ev)
+				}
+			}
+		}
+		if capableCount != 11 {
+			t.Fatalf("expected 11 subagent-capable harnesses, got %d", capableCount)
+		}
+
+		// Clean repo + home returns false with zero writes.
+		emptyRepo := t.TempDir()
+		emptyHome := t.TempDir()
+		emptyEnv := testEnv(emptyHome)
+		if HasInstalledSubagentSpawnHook(emptyRepo, emptyHome, emptyEnv, "") {
+			t.Fatalf("expected false when no hooks installed")
+		}
+		if entries, err := os.ReadDir(emptyRepo); err != nil || len(entries) != 0 {
+			t.Fatalf("HasInstalledSubagentSpawnHook mutated emptyRepo: entries=%v err=%v", entries, err)
+		}
+		if entries, err := os.ReadDir(emptyHome); err != nil || len(entries) != 0 {
+			t.Fatalf("HasInstalledSubagentSpawnHook mutated emptyHome: entries=%v err=%v", entries, err)
+		}
+
+		// Every subagent-capable harness returns true when installed in repo scope
+		// (and user scope when UserPathRel != "").
+		ctx := context.Background()
+		for _, capEntry := range all {
+			if !subagentCapable[capEntry.ID] {
+				continue
+			}
+			repoDir := t.TempDir()
+			homeDir := t.TempDir()
+			env := testEnv(homeDir)
+			cfg := defaultGlobalConfig()
+			if _, err := InstallHarnessHooks(ctx, repoDir, HarnessHookOptions{
+				Harness: capEntry.ID,
+				HomeDir: homeDir,
+				Env:     env,
+				Config:  cfg,
+			}); err != nil {
+				t.Fatalf("InstallHarnessHooks(repo, %s): %v", capEntry.ID, err)
+			}
+			if !HasInstalledSubagentSpawnHook(repoDir, homeDir, env, "") {
+				t.Errorf("expected HasInstalledSubagentSpawnHook=true for repo-installed %q", capEntry.ID)
+			}
+			if capEntry.UserPathRel != "" {
+				uRepo := t.TempDir()
+				uHome := t.TempDir()
+				uEnv := testEnv(uHome)
+				if _, err := InstallHarnessHooks(ctx, uRepo, HarnessHookOptions{
+					Harness:   capEntry.ID,
+					UserLevel: true,
+					HomeDir:   uHome,
+					Env:       uEnv,
+					Config:    cfg,
+				}); err != nil {
+					t.Fatalf("InstallHarnessHooks(user, %s): %v", capEntry.ID, err)
+				}
+				if !HasInstalledSubagentSpawnHook(uRepo, uHome, uEnv, "") {
+					t.Errorf("expected HasInstalledSubagentSpawnHook=true for user-installed %q", capEntry.ID)
+				}
+			}
+		}
+
+		// Non-subagent harnesses (cursor, windsurf) stay false even when installed.
+		for id := range nonSubagent {
+			repoDir := t.TempDir()
+			homeDir := t.TempDir()
+			env := testEnv(homeDir)
+			if _, err := InstallHarnessHooks(ctx, repoDir, HarnessHookOptions{
+				Harness: id,
+				HomeDir: homeDir,
+				Env:     env,
+				Config:  defaultGlobalConfig(),
+			}); err != nil {
+				t.Fatalf("InstallHarnessHooks(%s): %v", id, err)
+			}
+			if HasInstalledSubagentSpawnHook(repoDir, homeDir, env, "") {
+				t.Errorf("expected HasInstalledSubagentSpawnHook=false for non-subagent harness %q", id)
+			}
+		}
+	})
 }
 
 func TestHooksJSONMarshalingRedactionAndNoEscape(t *testing.T) {

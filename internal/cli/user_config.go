@@ -238,11 +238,12 @@ func (a *App) newUserConfigShowCommand() *cobra.Command {
 			if err != nil {
 				return a.emitError("user-config", err, common.asJSON)
 			}
-			data, err := config.LoadUserConfig(opts)
+			data, diagWarnings, err := config.LoadUserConfigWithWarnings(opts)
 			if err != nil {
 				return a.emitError("user-config", err, common.asJSON)
 			}
 
+			warnings := prescreens.RedactStringSlice(diagWarnings)
 			if data == nil {
 				if common.asJSON {
 					return a.emitCommandJSON("user-config", map[string]any{
@@ -250,16 +251,19 @@ func (a *App) newUserConfigShowCommand() *cobra.Command {
 						"path":     prescreens.RedactSecretsInText(target),
 						"exists":   false,
 						"config":   nil,
-						"warnings": []string{},
+						"warnings": warnings,
 					})
 				}
-				printTable(a.Stdout, [][3]string{
+				rows := [][3]string{
 					{"PASS", "user-config", fmt.Sprintf("no user config at %s (run `stewardkit user-config init`)", target)},
-				})
+				}
+				for _, w := range warnings {
+					rows = append(rows, [3]string{"WARN", "warning", sanitizeTerminalText(w)})
+				}
+				printTable(a.Stdout, rows)
 				return nil
 			}
 
-			warnings := prescreens.RedactStringSlice(data.Warnings)
 			if common.asJSON {
 				return a.emitCommandJSON("user-config", map[string]any{
 					"ok":       true,

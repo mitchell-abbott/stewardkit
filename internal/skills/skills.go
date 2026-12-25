@@ -1154,6 +1154,7 @@ func discoverSkillsWithConfig(
 	hasSpecialistsCfg := false
 	repoMode := ""
 	var cfgHarnesses []string
+	var cfgWarnings []string
 
 	applyCfg := func(c *config.Config) {
 		if c == nil {
@@ -1163,6 +1164,7 @@ func discoverSkillsWithConfig(
 		recommendedCatalog = c.RecommendedSpecialistCatalog
 		orchestrationMode = c.OrchestrationMode
 		cfgHarnesses = c.Harnesses
+		cfgWarnings = slices.Clone(c.ConfigWarnings)
 		specCfg = c.Specialists
 		if specCfg.TailorMissing == "" {
 			specCfg.TailorMissing = config.DefaultSpecialistsTailorMissing
@@ -1244,6 +1246,11 @@ func discoverSkillsWithConfig(
 		if !seenWarnings[msg] {
 			seenWarnings[msg] = true
 			warnings = append(warnings, msg)
+		}
+	}
+	for _, cw := range cfgWarnings {
+		if cw != "" {
+			warn(cw)
 		}
 	}
 

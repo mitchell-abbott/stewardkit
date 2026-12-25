@@ -1173,9 +1173,7 @@ func ListBlueprints(ctx context.Context, opts ListBlueprintsOptions) (Blueprints
 		})
 	}
 
-	warnings := make([]string, 0, len(inventory.Warnings)+len(pkt.Warnings))
-	warnings = append(warnings, inventory.Warnings...)
-	warnings = append(warnings, pkt.Warnings...)
+	warnings := mergeUniqueWarnings(inventory.Warnings, pkt.Warnings)
 
 	return BlueprintsListResult{
 		OK:         true,
@@ -1185,6 +1183,24 @@ func ListBlueprints(ctx context.Context, opts ListBlueprintsOptions) (Blueprints
 		Blueprints: entries,
 		Warnings:   warnings,
 	}, nil
+}
+
+func mergeUniqueWarnings(groups ...[]string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, group := range groups {
+		for _, w := range group {
+			if w == "" || seen[w] {
+				continue
+			}
+			seen[w] = true
+			out = append(out, w)
+		}
+	}
+	if out == nil {
+		return []string{}
+	}
+	return out
 }
 
 type blueprintStatusInfo struct {
@@ -1662,9 +1678,7 @@ func MatchSkillsForPresetOrDomains(
 	}
 
 	rj := routing.ToRoutingJSON()
-	warnings := make([]string, 0, len(inventory.Warnings)+len(pkt.Warnings))
-	warnings = append(warnings, inventory.Warnings...)
-	warnings = append(warnings, pkt.Warnings...)
+	warnings := mergeUniqueWarnings(inventory.Warnings, pkt.Warnings)
 
 	modeLabel := "domains"
 	execNotes := []string{}

@@ -122,12 +122,23 @@ func coordinatorActionGuidanceCLI(profile, phase, coordModelRouting string) stri
 	}
 }
 
+func hasUserConfigVisibilityWarning(warnings []string) bool {
+	for _, w := range warnings {
+		low := strings.ToLower(w)
+		if strings.Contains(low, "user_config_masked") || strings.Contains(low, "user_config_inaccessible") {
+			return true
+		}
+	}
+	return false
+}
+
 func appendCoordinatorGuidanceRows(
 	rows [][3]string,
 	rec *skills.CoordinatorRecommendation,
 	profile string,
 	coordModelRouting string,
 	hasTierMap bool,
+	warnings []string,
 ) [][3]string {
 	if rec == nil {
 		return rows
@@ -141,7 +152,7 @@ func appendCoordinatorGuidanceRows(
 	if action := coordinatorActionGuidanceCLI(profile, redRec.Phase, coordModelRouting); action != "" {
 		rows = append(rows, [3]string{"ACTION", "coordinator", action})
 	}
-	if !hasTierMap && len(redRec.TierMapModels) == 0 {
+	if !hasTierMap && len(redRec.TierMapModels) == 0 && !hasUserConfigVisibilityWarning(warnings) {
 		rows = append(rows, [3]string{
 			"INFO",
 			"tier_map",
@@ -548,7 +559,7 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 				}
 
 				rows := make([][3]string, 0, len(routing.Domains)+len(inventory.Warnings)+8)
-				rows = appendCoordinatorGuidanceRows(rows, routing.CoordinatorRecommendation, profile, coordModelRouting, len(routing.TierMap) > 0)
+				rows = appendCoordinatorGuidanceRows(rows, routing.CoordinatorRecommendation, profile, coordModelRouting, len(routing.TierMap) > 0, inventory.Warnings)
 				if len(routing.Domains) == 0 {
 					rows = append(rows, [3]string{"INFO", "from-diff", "no reviewable changed files found"})
 				} else {
@@ -735,7 +746,7 @@ func (a *App) renderPresetMatchTable(res skills.PresetMatchResult, profile strin
 			sanitizeTerminalText(red.PresetDescription),
 		})
 	}
-	rows = appendCoordinatorGuidanceRows(rows, red.CoordinatorRecommendation, profile, red.CoordinatorModelRouting, len(red.TierMap) > 0)
+	rows = appendCoordinatorGuidanceRows(rows, red.CoordinatorRecommendation, profile, red.CoordinatorModelRouting, len(red.TierMap) > 0, red.Warnings)
 	for _, ph := range red.Phases {
 		rows = append(rows, [3]string{
 			"PHASE",

@@ -336,10 +336,11 @@ func coordinatorActionGuidanceMD(profile, phase, coordModelRouting string) strin
 	}
 }
 
-func renderCoordinatorRecommendationLines(sr *skills.DiffSkillRouting, profile string) []string {
+func renderCoordinatorRecommendationLines(sr *skills.DiffSkillRouting, profile string, suppressTierMapHint ...bool) []string {
 	if sr == nil || sr.CoordinatorRecommendation == nil {
 		return nil
 	}
+	suppressHint := len(suppressTierMapHint) > 0 && suppressTierMapHint[0]
 	rec := sr.CoordinatorRecommendation.RedactedCopy()
 	out := []string{
 		fmt.Sprintf("- **Phase:** %s | **Recommended Tier / Effort:** %s / %s", renderInlineCode(rec.Phase), renderInlineCode(rec.Tier), renderInlineCode(rec.Effort)),
@@ -378,7 +379,7 @@ func renderCoordinatorRecommendationLines(sr *skills.DiffSkillRouting, profile s
 	if actionGuidance := coordinatorActionGuidanceMD(profile, rec.Phase, sr.CoordinatorModelRouting); actionGuidance != "" {
 		out = append(out, fmt.Sprintf("- **Coordinator Action:** %s", actionGuidance))
 	}
-	if len(rec.TierMapModels) == 0 && len(sr.TierMap) == 0 {
+	if !suppressHint && len(rec.TierMapModels) == 0 && len(sr.TierMap) == 0 {
 		out = append(out, "- **Optional Model Mapping:** `specialists.tier_map` is not configured (optional); map abstract tiers to your preferred harness models anytime via `stewardkit user-config set-tier --harness <id> --tier <tier> --model <model>`.")
 	}
 	if rec.Binding == nil || (!rec.Binding.Matched && rec.Binding.Source != "tailor_required") {
@@ -976,14 +977,29 @@ func renderInteractionRefsSection(refs []InteractionRef) []string {
 	return out
 }
 
+func hasUserConfigVisibilityWarning(warnings []string) bool {
+	for _, w := range warnings {
+		low := strings.ToLower(w)
+		if strings.Contains(low, "user_config_masked") || strings.Contains(low, "user_config_inaccessible") {
+			return true
+		}
+	}
+	return false
+}
+
 func filterUserConfigWarnings(warnings []string) []string {
 	if len(warnings) == 0 {
 		return nil
 	}
 	var out []string
+	seen := make(map[string]bool)
 	for _, w := range warnings {
+		if seen[w] {
+			continue
+		}
 		low := strings.ToLower(w)
 		if strings.Contains(low, "user_config_masked") || strings.Contains(low, "user_config_inaccessible") {
+			seen[w] = true
 			out = append(out, w)
 		}
 	}
@@ -1024,7 +1040,7 @@ func appendCoordinatorAndTierMapBlock(
 		}
 		return lines
 	}
-	if coordLines := renderCoordinatorRecommendationLines(routing, profile); len(coordLines) > 0 {
+	if coordLines := renderCoordinatorRecommendationLines(routing, profile, hasUserConfigVisibilityWarning(allWarnings)); len(coordLines) > 0 {
 		lines = append(lines, "", headingPrefix+" Coordinator Binding & Self-Recommendation", "")
 		if len(userCfgWarningLines) > 0 {
 			lines = append(lines, userCfgWarningLines...)

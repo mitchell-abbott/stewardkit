@@ -345,6 +345,34 @@ func SubagentKnownSourceExt(ext string) bool {
 	return subagentKnownSourceExts[lower]
 }
 
+type labeledPrompt struct {
+	key  string
+	text string
+}
+
+func extractLabeledStringFields(toolInput map[string]any, keys []string) []labeledPrompt {
+	if len(toolInput) == 0 {
+		return nil
+	}
+	var out []labeledPrompt
+	for _, k := range keys {
+		if raw, ok := toolInput[k].(string); ok {
+			if trimmed := strings.TrimSpace(raw); trimmed != "" {
+				out = append(out, labeledPrompt{key: k, text: trimmed})
+			}
+		}
+	}
+	return out
+}
+
+func isCompanionTaskKey(key string) bool {
+	return strings.EqualFold(key, "task")
+}
+
+func isBenignSpecialistAuthorCompanionTask(text string) bool {
+	return len(extractSubagentSkillPaths(text)) == 0 && indexFoldASCII(text, "loaded skill:") < 0
+}
+
 func extractAllStringFields(toolInput map[string]any, keys []string) []string {
 	if len(toolInput) == 0 {
 		return nil
@@ -1190,6 +1218,9 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 				return !loadedPathSet[normalizeSubagentSkillPathKey(cand, r.opts.HomeDir, r.caseInsensitive)]
 			}
 			for _, cand := range authorPaths {
+				if isBareSkillMDToken(cand) {
+					continue
+				}
 				if isSpecialistAuthorSkillPath(cand, r.opts.HomeDir) && !isExemptSelfRepairTarget(cand) {
 					if dom, ok := resolveLoaded(cand, true); ok && dom != "" {
 						loadedSet[dom] = true
@@ -1300,10 +1331,11 @@ func modelListContains(models []string, target string) bool {
 }
 
 type swarmWorkerSpec struct {
-	prompts   []string
-	taskTexts []string
-	models    []string
-	types     []string
+	prompts        []string
+	labeledPrompts []labeledPrompt
+	taskTexts      []string
+	models         []string
+	types          []string
 }
 
 func extractNestedSwarmWorkers(toolInput map[string]any) (workers []swarmWorkerSpec, workerCapExceeded bool, promptCapExceeded bool, rawPromptBytes int) {
@@ -1330,18 +1362,19 @@ func extractNestedSwarmWorkers(toolInput map[string]any) (workers []swarmWorkerS
 				return out, true, promptCapExceeded, rawPromptBytes
 			}
 			var w swarmWorkerSpec
-			for _, p := range extractAllStringFields(m, subagentPromptKeys) {
-				rawPromptBytes += len(p)
+			for _, lp := range extractLabeledStringFields(m, subagentPromptKeys) {
+				rawPromptBytes += len(lp.text)
 				if rawPromptBytes > maxSubagentPromptScanBytes {
 					promptCapExceeded = true
 				}
 				if remainingBytes > 0 {
-					kept := p
+					kept := lp.text
 					if len(kept) > remainingBytes {
 						kept = kept[:remainingBytes]
 					}
 					remainingBytes -= len(kept)
 					w.prompts = append(w.prompts, kept)
+					w.labeledPrompts = append(w.labeledPrompts, labeledPrompt{key: lp.key, text: kept})
 				}
 			}
 			for _, t := range extractSubagentTaskStrings(m) {
@@ -1510,6 +1543,8 @@ type resolvedWorkerModelTelemetry struct {
 	model          string
 	resolvedTier   string
 	resolvedEffort string
+	harness        string
+	modelCapable   bool
 	source         string
 }
 
@@ -1676,6 +1711,7 @@ func recordObservedSubagentSpawn(
 	}); ferr == nil && freezeRes != nil && freezeRes.Active && freezeRes.State != nil {
 		treeHash = strings.TrimSpace(freezeRes.State.NonExemptTreeHash)
 	}
+	modelCapable := tel.modelCapable
 	_ = sweepreceipt.RecordObservedSpawn(
 		resolvedRoot,
 		cfg.Mode,
@@ -1687,6 +1723,9 @@ func recordObservedSubagentSpawn(
 			Model:          tel.model,
 			ResolvedTier:   tel.resolvedTier,
 			ResolvedEffort: tel.resolvedEffort,
+			Harness:        tel.harness,
+			ModelCapable:   &modelCapable,
+			Source:         tel.source,
 		},
 		config.ResolveOptions{
 			HomeDir:  opts.HomeDir,
@@ -1738,13 +1777,15 @@ func evaluateSingleWorkerModels(
 	}
 
 	tel := resolvedWorkerModelTelemetry{
-		domain:      bound.boundDomain,
-		loadedSkill: bound.boundSkill,
-		recTier:     recTier,
-		recEffort:   recEffort,
-		minTier:     minTier,
-		minEffort:   minEffort,
-		source:      "explicit",
+		domain:       bound.boundDomain,
+		loadedSkill:  bound.boundSkill,
+		recTier:      recTier,
+		recEffort:    recEffort,
+		minTier:      minTier,
+		minEffort:    minEffort,
+		harness:      strings.ToLower(strings.TrimSpace(effectiveFormat)),
+		modelCapable: modelCapable,
+		source:       "explicit",
 	}
 
 	for _, rawModel := range modelVals {
@@ -2002,7 +2043,11 @@ func evaluateSingleWorkerModels(
 			tel.model = "inherit"
 		}
 		if !hasExplicitNonInherit {
-			tel.source = "inherit"
+			if !modelCapable {
+				tel.source = "inherit_exempt"
+			} else {
+				tel.source = "inherit"
+			}
 		}
 		if enforceFloors && modelCapable && (profile == "strict" || (profile == "standard" && hasActiveTM)) {
 			hint := fmt.Sprintf("blueprint default %s/%s (minimum floor: %s/%s)", recTier, recEffort, minTier, minEffort)
@@ -2880,6 +2925,10 @@ func isSpecialistAuthorSkillPath(raw, homeDir string) bool {
 		strings.EqualFold(path.Base(path.Dir(norm)), "specialist-author")
 }
 
+func isBareSkillMDToken(raw string) bool {
+	return strings.EqualFold(strings.TrimSpace(raw), "SKILL.md")
+}
+
 func loadedSkillClausesAllBindSpecialistAuthor(prompt, homeDir string) bool {
 	const needle = "loaded skill:"
 	foundAny := false
@@ -2910,15 +2959,32 @@ func loadedSkillClausesAllBindSpecialistAuthor(prompt, homeDir string) bool {
 			if truncated {
 				return false
 			}
-			if len(clausePaths) > 0 {
-				for _, cand := range clausePaths {
+			qualifiedPaths := make([]string, 0, len(clausePaths))
+			for _, cand := range clausePaths {
+				if isBareSkillMDToken(cand) {
+					continue
+				}
+				qualifiedPaths = append(qualifiedPaths, cand)
+			}
+			if len(qualifiedPaths) > 0 {
+				for _, cand := range qualifiedPaths {
 					if !isSpecialistAuthorSkillPath(cand, homeDir) {
 						return false
 					}
 				}
 			} else {
-				rest := strings.TrimSpace(clause[len(needle):])
-				rest = strings.TrimLeft(rest, "`'\"(")
+				afterColon := strings.TrimLeft(clause[len(needle):], " \t")
+				if afterColon == "" || afterColon[0] == '<' || strings.IndexByte(",.;)]:", afterColon[0]) >= 0 {
+					pos = idx + clauseLen
+					continue
+				}
+				if strings.IndexByte("`'\"", afterColon[0]) >= 0 {
+					if len(afterColon) == 1 || strings.IndexByte(" \t,.;:)]`'\">", afterColon[1]) >= 0 {
+						pos = idx + clauseLen
+						continue
+					}
+				}
+				rest := strings.TrimLeft(afterColon, "`'\"(")
 				lowerRest := strings.ToLower(rest)
 				matchesAuthor := false
 				for _, prefix := range []string{"specialist-author", "stewardkit-tailored-specialist-author"} {
@@ -2949,10 +3015,14 @@ func isValidSpecialistAuthorPrompt(prompt, resolvedRoot string, cfg *config.Conf
 		return false
 	}
 	lowerPrompt := strings.ToLower(prompt)
-	if !strings.Contains(lowerPrompt, "specialist author") {
+	if !strings.Contains(lowerPrompt, "specialist author") && !strings.Contains(lowerPrompt, "specialist-author") {
 		return false
 	}
-	if !strings.Contains(lowerPrompt, "skills tailor-brief") && !strings.Contains(lowerPrompt, "skills validate") {
+	hasCommandMarker := strings.Contains(lowerPrompt, "skills tailor-brief") ||
+		strings.Contains(lowerPrompt, "skills validate") ||
+		(strings.Contains(lowerPrompt, "specialist author brief:") &&
+			(strings.Contains(lowerPrompt, "target skill.md path:") || strings.Contains(lowerPrompt, "target skill.md path**:")))
+	if !hasCommandMarker {
 		return false
 	}
 	if indexFoldASCII(prompt, "loaded skill:") >= 0 && !loadedSkillClausesAllBindSpecialistAuthor(prompt, opts.HomeDir) {
@@ -2966,6 +3036,9 @@ func isValidSpecialistAuthorPrompt(prompt, resolvedRoot string, cfg *config.Conf
 	hasValidTarget := false
 	targetDomain := ""
 	for _, raw := range skillPaths {
+		if isBareSkillMDToken(raw) {
+			continue
+		}
 		expanded, ok := expandSkillTildePath(raw, opts.HomeDir)
 		if !ok {
 			return false
@@ -3960,7 +4033,11 @@ func checkPreToolUseSubagentSpawn(
 	if nonGitGlobal {
 		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
-	prompts := extractAllStringFields(input.ToolInput, subagentPromptKeys)
+	labeledPrompts := extractLabeledStringFields(input.ToolInput, subagentPromptKeys)
+	prompts := make([]string, 0, len(labeledPrompts))
+	for _, lp := range labeledPrompts {
+		prompts = append(prompts, lp.text)
+	}
 	taskTexts := extractSubagentTaskStrings(input.ToolInput)
 	workers, workerCapExceeded, promptCapExceeded, rawWorkerPromptBytes := extractNestedSwarmWorkers(input.ToolInput)
 
@@ -4091,28 +4168,31 @@ func checkPreToolUseSubagentSpawn(
 	// evaluates in BOTH Project Mode AND Global Mode whenever a single domain is bound.
 	if activeSubagentEval {
 		type subagentEvalUnit struct {
-			prompts   []string
-			taskTexts []string
-			types     []string
-			models    []string
+			prompts        []string
+			labeledPrompts []labeledPrompt
+			taskTexts      []string
+			types          []string
+			models         []string
 		}
 		topTypes := extractAllStringFields(input.ToolInput, subagentTypeKeys)
 		topModels := extractAllStringFields(input.ToolInput, subagentModelKeys)
 		var units []subagentEvalUnit
 		if len(workers) == 0 {
 			units = []subagentEvalUnit{{
-				prompts:   prompts,
-				taskTexts: taskTexts,
-				types:     topTypes,
-				models:    topModels,
+				prompts:        prompts,
+				labeledPrompts: labeledPrompts,
+				taskTexts:      taskTexts,
+				types:          topTypes,
+				models:         topModels,
 			}}
 		} else {
 			if len(prompts) > 0 || len(taskTexts) > 0 {
 				units = append(units, subagentEvalUnit{
-					prompts:   prompts,
-					taskTexts: taskTexts,
-					types:     topTypes,
-					models:    topModels,
+					prompts:        prompts,
+					labeledPrompts: labeledPrompts,
+					taskTexts:      taskTexts,
+					types:          topTypes,
+					models:         topModels,
 				})
 			}
 			for _, w := range workers {
@@ -4125,10 +4205,11 @@ func checkPreToolUseSubagentSpawn(
 					wModels = topModels
 				}
 				units = append(units, subagentEvalUnit{
-					prompts:   w.prompts,
-					taskTexts: w.taskTexts,
-					types:     wTypes,
-					models:    wModels,
+					prompts:        w.prompts,
+					labeledPrompts: w.labeledPrompts,
+					taskTexts:      w.taskTexts,
+					types:          wTypes,
+					models:         wModels,
 				})
 			}
 		}
@@ -4146,11 +4227,22 @@ func checkPreToolUseSubagentSpawn(
 			}
 
 			if enforced {
+				hasValidPrimaryAuthor := false
+				for _, lp := range u.labeledPrompts {
+					if !isCompanionTaskKey(lp.key) && isValidSpecialistAuthorPrompt(lp.text, resolver.resolvedRoot, resolver.cfg, resolver.opts) {
+						hasValidPrimaryAuthor = true
+						break
+					}
+				}
 				allValid := len(u.prompts) > 0
 				failHasSkillRef, failHasExisting, failHasCitation := false, false, false
-				for _, prompt := range u.prompts {
-					ok, hasRef, hasEx, hasCit := validateSingleSubagentPrompt(prompt, resolver)
+				for _, lp := range u.labeledPrompts {
+					ok, hasRef, hasEx, hasCit := validateSingleSubagentPrompt(lp.text, resolver)
 					if !ok {
+						if hasValidPrimaryAuthor && bound.boundDomain == "specialist-author" && len(bound.loadedDomains) == 1 &&
+							isCompanionTaskKey(lp.key) && isBenignSpecialistAuthorCompanionTask(lp.text) {
+							continue
+						}
 						allValid = false
 						failHasSkillRef = hasRef
 						failHasExisting = hasEx
@@ -4383,25 +4475,56 @@ func evaluatePostToolUseSubagent(resolvedRoot string, cfg *config.Config, input 
 	if enforced, _ := isSubagentBindingEnforced(resolvedRoot, cfg, nonGitGlobal); !enforced {
 		return allowGuardDecision(cfg.Mode, GuardEventPostToolUse, "", "", false)
 	}
-	prompts := extractAllStringFields(input.ToolInput, subagentPromptKeys)
+	labeledPrompts := extractLabeledStringFields(input.ToolInput, subagentPromptKeys)
 	workers, _, _, _ := extractNestedSwarmWorkers(input.ToolInput)
-	var evalPrompts []string
-	evalPrompts = append(evalPrompts, prompts...)
-	if len(prompts) == 0 {
-		evalPrompts = append(evalPrompts, extractSubagentTaskStrings(input.ToolInput)...)
-	}
-	for _, w := range workers {
-		if len(w.prompts) > 0 {
-			evalPrompts = append(evalPrompts, w.prompts...)
-		} else if len(w.taskTexts) > 0 {
-			evalPrompts = append(evalPrompts, w.taskTexts...)
+	var evalUnits [][]labeledPrompt
+	if len(labeledPrompts) > 0 {
+		evalUnits = append(evalUnits, labeledPrompts)
+	} else {
+		var taskUnits []labeledPrompt
+		for _, t := range extractSubagentTaskStrings(input.ToolInput) {
+			taskUnits = append(taskUnits, labeledPrompt{key: "tasks", text: t})
+		}
+		if len(taskUnits) > 0 {
+			evalUnits = append(evalUnits, taskUnits)
 		}
 	}
-	if len(evalPrompts) > 0 && len(evalPrompts) <= maxSubagentSkillPathChecks {
+	for _, w := range workers {
+		if len(w.labeledPrompts) > 0 {
+			evalUnits = append(evalUnits, w.labeledPrompts)
+		} else if len(w.taskTexts) > 0 {
+			var taskUnits []labeledPrompt
+			for _, t := range w.taskTexts {
+				taskUnits = append(taskUnits, labeledPrompt{key: "tasks", text: t})
+			}
+			evalUnits = append(evalUnits, taskUnits)
+		}
+	}
+	totalEvalPrompts := 0
+	for _, unit := range evalUnits {
+		totalEvalPrompts += len(unit)
+	}
+	if totalEvalPrompts > 0 && totalEvalPrompts <= maxSubagentSkillPathChecks {
 		allAuthoring := true
-		for _, prompt := range evalPrompts {
-			if !isValidSpecialistAuthorPrompt(prompt, resolvedRoot, cfg, opts) {
+		for _, unit := range evalUnits {
+			hasValidPrimaryAuthor := false
+			for _, lp := range unit {
+				if !isCompanionTaskKey(lp.key) && isValidSpecialistAuthorPrompt(lp.text, resolvedRoot, cfg, opts) {
+					hasValidPrimaryAuthor = true
+					break
+				}
+			}
+			for _, lp := range unit {
+				if isValidSpecialistAuthorPrompt(lp.text, resolvedRoot, cfg, opts) {
+					continue
+				}
+				if hasValidPrimaryAuthor && isCompanionTaskKey(lp.key) && isBenignSpecialistAuthorCompanionTask(lp.text) {
+					continue
+				}
 				allAuthoring = false
+				break
+			}
+			if !allAuthoring {
 				break
 			}
 		}
@@ -5277,17 +5400,26 @@ func checkPreToolUseSubagentMessage(
 	if nonGitGlobal {
 		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
-	prompts := extractAllStringFields(input.ToolInput, subagentPromptKeys)
+	labeledPrompts := extractLabeledStringFields(input.ToolInput, subagentPromptKeys)
+	prompts := make([]string, 0, len(labeledPrompts))
+	for _, lp := range labeledPrompts {
+		prompts = append(prompts, lp.text)
+	}
 	taskTexts := extractSubagentTaskStrings(input.ToolInput)
 	scanTexts := make([]string, 0, len(prompts)+len(taskTexts))
 	scanTexts = append(scanTexts, prompts...)
 	scanTexts = append(scanTexts, taskTexts...)
 
+	leadConvID := strings.TrimSpace(lookupEnv(opts.Env, "STEWARDKIT_LEAD_CONVERSATION_ID"))
+	convID := strings.TrimSpace(input.ConversationID)
+	isAuthenticatedWorker := strings.TrimSpace(input.AgentType) != "" ||
+		(input.antigravityFormat && leadConvID != "" && convID != "" && convID != leadConvID)
+
 	blockedNewActive := cfg.Mode == config.ModeProject && !nonGitGlobal && resolvedRoot != "" && len(cfg.Bar.BlockedNewGlobs) > 0
 	archActive, archHandoff := isArchitectSpecGateActive(resolvedRoot, cfg, nonGitGlobal)
 
 	var required []requiredAllowOnce
-	if blockedNewActive {
+	if blockedNewActive && !isAuthenticatedWorker {
 		if blockedHits := matchSubagentBlockedNewPaths(scanTexts, resolvedRoot, effectiveCwd, cfg.Bar.BlockedNewGlobs, opts); len(blockedHits) > 0 {
 			required = append(required, requiredAllowOnce{
 				action: sweepreceipt.AllowActionProtectedFile,
@@ -5302,13 +5434,7 @@ func checkPreToolUseSubagentMessage(
 	}
 
 	if archActive && len(scanTexts) > 0 {
-		skipSpecGate := strings.TrimSpace(input.AgentType) != ""
-		if !skipSpecGate && input.antigravityFormat {
-			leadConvID := strings.TrimSpace(lookupEnv(opts.Env, "STEWARDKIT_LEAD_CONVERSATION_ID"))
-			if leadConvID != "" && strings.TrimSpace(input.ConversationID) != leadConvID {
-				skipSpecGate = true
-			}
-		}
+		skipSpecGate := isAuthenticatedWorker
 		if !skipSpecGate {
 			for _, t := range scanTexts {
 				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(t)), "loaded skill:") {
