@@ -11030,6 +11030,18 @@ func TestEvaluateGuard_CoordinatorAckLatchLifecycleC2(t *testing.T) {
 			env:     env,
 		},
 		{
+			name:    "pascal_SubagentStop",
+			format:  HookFormatClaude,
+			payload: []byte(fmt.Sprintf(`{"hook_event_name":"SubagentStop","session_id":"lead-sess-1","cwd":%q}`, repo)),
+			env:     env,
+		},
+		{
+			name:    "upper_SUBAGENT_STOP",
+			format:  HookFormatHermes,
+			payload: []byte(fmt.Sprintf(`{"event":"SUBAGENT_STOP","session_id":"lead-sess-1","cwd":%q}`, repo)),
+			env:     env,
+		},
+		{
 			name:    "hermes_subagent_stop",
 			format:  HookFormatHermes,
 			payload: []byte(fmt.Sprintf(`{"event":"subagent_stop","session_id":"lead-sess-1","cwd":%q}`, repo)),
@@ -11048,9 +11060,21 @@ func TestEvaluateGuard_CoordinatorAckLatchLifecycleC2(t *testing.T) {
 			env:     env,
 		},
 		{
+			name:    "empty_session_stop_cannot_clear_scoped_latch",
+			format:  HookFormatCursor,
+			payload: mustJSON(GuardInput{HookEventName: GuardEventStop, Cwd: repo}),
+			env:     env,
+		},
+		{
 			name:    "antigravity_non_lead_conv_stop",
 			format:  HookFormatAntigravity,
 			payload: []byte(fmt.Sprintf(`{"hookEventName":"Stop","conversationId":"conv-worker-2","terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, repo)),
+			env:     map[string]string{"HOME": home, "STEWARDKIT_LEAD_CONVERSATION_ID": "lead-sess-1"},
+		},
+		{
+			name:    "antigravity_empty_conv_stop",
+			format:  HookFormatAntigravity,
+			payload: []byte(fmt.Sprintf(`{"hookEventName":"Stop","terminationReason":"NO_TOOL_CALL","fullyIdle":true,"cwd":%q}`, repo)),
 			env:     map[string]string{"HOME": home, "STEWARDKIT_LEAD_CONVERSATION_ID": "lead-sess-1"},
 		},
 	}
@@ -11067,6 +11091,53 @@ func TestEvaluateGuard_CoordinatorAckLatchLifecycleC2(t *testing.T) {
 			t.Fatalf("%s: non-lead Stop prematurely cleared lead latch, got (%+v, %v)", tc.name, stillBlocked, bErr)
 		}
 	}
+
+	// 2b. F2 Vector B: Antigravity PreToolUse spawn with empty conversationId when STEWARDKIT_LEAD_CONVERSATION_ID is set is non-lead (must not hit coordinator_pause_required).
+	agyNonLeadSpawnPayload := []byte(fmt.Sprintf(
+		`{"hookEventName":"PreToolUse","toolName":"invoke_subagent","toolInput":{"model":"opus","prompt":"Read .stewardkit/specialists/code-review/SKILL.md and cite Loaded skill: stewardkit-tailored-code-review (.stewardkit/specialists/code-review/SKILL.md) [tailored]."},"cwd":%q}`,
+		repo,
+	))
+	agyNonLeadDec, err := EvaluateGuard(ctx, repo, agyNonLeadSpawnPayload, GuardOptions{
+		Event:   GuardEventPreToolUse,
+		Format:  HookFormatAntigravity,
+		HomeDir: home,
+		Env:     map[string]string{"HOME": home, "STEWARDKIT_LEAD_CONVERSATION_ID": "lead-sess-1"},
+	})
+	if err != nil || agyNonLeadDec.Decision != GuardDecisionAllow {
+		t.Fatalf("Antigravity PreToolUse with empty conversationId and STEWARDKIT_LEAD_CONVERSATION_ID set = (%+v, %v), want allow", agyNonLeadDec, err)
+	}
+
+	// 2c. F2 Vector A fail-closed: Stop must NOT delete a corrupt/unreadable latch file.
+	var latchPath string
+	if werr := filepath.WalkDir(home, func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && d.Name() == "coordinator_ack_pending.json" {
+			latchPath = p
+		}
+		return nil
+	}); werr != nil || latchPath == "" {
+		t.Fatalf("locate coordinator_ack_pending.json under %q: path=%q err=%v", home, latchPath, werr)
+	}
+	origLatchBytes, rerr := os.ReadFile(latchPath)
+	if rerr != nil {
+		t.Fatalf("ReadFile(latchPath): %v", rerr)
+	}
+	writeTestFile(t, latchPath, "{corrupt-json", 0o600)
+	if sDec, sErr := EvaluateGuard(ctx, repo, mustJSON(GuardInput{
+		HookEventName: GuardEventStop,
+		SessionID:     "lead-sess-1",
+		Cwd:           repo,
+	}), GuardOptions{
+		Event:   GuardEventStop,
+		Format:  HookFormatCursor,
+		HomeDir: home,
+		Env:     env,
+	}); sErr != nil || sDec.Decision != GuardDecisionAllow {
+		t.Fatalf("Stop on corrupt latch = (%+v, %v), want allow without deleting latch", sDec, sErr)
+	}
+	if _, statErr := os.Stat(latchPath); statErr != nil {
+		t.Fatalf("Stop unexpectedly deleted unreadable/corrupt latch file: %v", statErr)
+	}
+	writeTestFile(t, latchPath, string(origLatchBytes), 0o600)
 
 	// 3. Lead GuardEventStop clears the latch cleanly when yielding turn to the user.
 	stopDec, err := EvaluateGuard(ctx, repo, mustJSON(GuardInput{
@@ -11333,6 +11404,17 @@ security-audit = ["custom-sec-xhigh"]
 		}), opts)
 		if err != nil || bfDec.Decision != GuardDecisionAllow || !bfDec.AllowOnceConsumed {
 			t.Fatalf("below-floor spawn with allow-once = (%+v, %v), want allow with AllowOnceConsumed=true", bfDec, err)
+		}
+		if !strings.Contains(bfDec.AdditionalContext, "Verified spawn binding:") ||
+			!strings.Contains(bfDec.AdditionalContext, "domain=code-review") ||
+			!strings.Contains(bfDec.AdditionalContext, "model=lightweight") {
+			t.Errorf("F13: allow-once-permitted spawn dropped Verified spawn binding telemetry in AdditionalContext: %q", bfDec.AdditionalContext)
+		}
+		if bfDec.HookSpecificOutput == nil || bfDec.HookSpecificOutput.AdditionalContext != bfDec.AdditionalContext {
+			t.Errorf("F13: HookSpecificOutput.AdditionalContext mismatch: got %+v, want %q", bfDec.HookSpecificOutput, bfDec.AdditionalContext)
+		}
+		if !strings.Contains(bfDec.Reason, "allow-once") {
+			t.Errorf("F13: expected allow-once reason preserved, got %q", bfDec.Reason)
 		}
 		afterEntries, err := sweepreceipt.LoadObservedSpawns(repo, config.ModeProject, config.ResolveOptions{HomeDir: home, Env: env})
 		if err != nil {

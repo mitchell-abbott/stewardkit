@@ -1597,3 +1597,131 @@ func TestItem5CoordinatorEscalationSurfacesSubtreesAndStackDeps(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditFixesVendorFrontmatterDuplicateTierAndPresetPhaseCoordinator(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// F4: Concrete vendor model names in YAML frontmatter scalars fail Gate D with vendor_model_name.
+	t.Run("f4_vendor_model_name_in_frontmatter", func(t *testing.T) {
+		baseSkill := makeRealisticUnslopSkill(
+			"backend", "standard", "high", "go.mod",
+			"Keep handlers stateless.", "Preserve error wrapping.",
+			"2.0.0", strings.Repeat("a", 64), strings.Repeat("b", 64), "2026-01-15T00:00:00Z",
+		)
+		vendorDescSkill := strings.Replace(
+			baseSkill,
+			`description: "Repo-tailored backend specialist with concise verifiable guardrails"`,
+			`description: "Repo specialist for Claude Opus and Gemini Neon"`,
+			1,
+		)
+		res, err := ValidateTailoredSkillContent(ctx, "SKILL.md", vendorDescSkill, ValidateTailoredOptions{Domain: "backend"})
+		if err != nil {
+			t.Fatalf("ValidateTailoredSkillContent: %v", err)
+		}
+		if res.OK || !hasIssueCode(res.Errors, "vendor_model_name") {
+			t.Fatalf("F4: expected vendor_model_name failure for frontmatter description, got ok=%v errs=%+v", res.OK, res.Errors)
+		}
+		// Should report both tokens without duplicating a single token.
+		vendorErrCount := 0
+		for _, e := range res.Errors {
+			if e.Code == "vendor_model_name" {
+				vendorErrCount++
+			}
+		}
+		if vendorErrCount != 2 {
+			t.Errorf("F4: expected 2 distinct vendor_model_name errors (claude opus, gemini neon), got %d: %+v", vendorErrCount, res.Errors)
+		}
+	})
+
+	// F8: Duplicate recommended_model_tier or recommended_effort keys fail closed as FreshnessInvalid in InspectTailoredSkill.
+	t.Run("f8_duplicate_tier_effort_frontmatter_invalid", func(t *testing.T) {
+		dir := t.TempDir()
+		live := TailorFingerprint{
+			StewardKitVersion: "2.0.0",
+			StackManifestHash: strings.Repeat("a", 64),
+			RulesHash:         strings.Repeat("b", 64),
+		}
+		nowFn := func() time.Time { return time.Date(2026, 1, 20, 0, 0, 0, 0, time.UTC) }
+
+		baseSkill := makeRealisticUnslopSkill(
+			"backend", "standard", "high", "go.mod",
+			"Keep handlers stateless.", "Preserve error wrapping.",
+			live.StewardKitVersion, live.StackManifestHash, live.RulesHash, "2026-01-15T00:00:00Z",
+		)
+		dupTier := strings.Replace(
+			baseSkill,
+			"recommended_model_tier: standard\n",
+			"recommended_model_tier: standard\nrecommended_model_tier: flagship\n",
+			1,
+		)
+		dupTierPath := filepath.Join(dir, "dup-tier.md")
+		if err := os.WriteFile(dupTierPath, []byte(dupTier), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		recTier := InspectTailoredSkill(dupTierPath, "backend", live, 30, TailoredStorageRepo, nowFn)
+		if recTier.Freshness != FreshnessInvalid || !strings.Contains(recTier.Reason, "duplicate frontmatter key") {
+			t.Errorf("F8: duplicate recommended_model_tier expected FreshnessInvalid with duplicate key reason, got freshness=%q reason=%q", recTier.Freshness, recTier.Reason)
+		}
+
+		dupEffort := strings.Replace(
+			baseSkill,
+			"recommended_effort: high\n",
+			"recommended_effort: high\nrecommended_effort: medium\n",
+			1,
+		)
+		dupEffortPath := filepath.Join(dir, "dup-effort.md")
+		if err := os.WriteFile(dupEffortPath, []byte(dupEffort), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		recEffort := InspectTailoredSkill(dupEffortPath, "backend", live, 30, TailoredStorageRepo, nowFn)
+		if recEffort.Freshness != FreshnessInvalid || !strings.Contains(recEffort.Reason, "duplicate frontmatter key") {
+			t.Errorf("F8: duplicate recommended_effort expected FreshnessInvalid with duplicate key reason, got freshness=%q reason=%q", recEffort.Freshness, recEffort.Reason)
+		}
+	})
+
+	// F9: MatchSkillsForPresetOrDomains filters implicit "coordinator" out of phases[i].Domains under light and single-agent.
+	t.Run("f9_preset_phases_omit_coordinator_under_light_and_single_agent", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			tomlBody string
+		}{
+			{
+				name:     "light_profile",
+				tomlBody: "[stewardkit]\nschema_version = 1\nprofile = \"light\"\norchestration_mode = \"subagents\"\n",
+			},
+			{
+				name:     "single_agent_mode",
+				tomlBody: "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\norchestration_mode = \"single-agent\"\n",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				repo := t.TempDir()
+				if err := os.WriteFile(filepath.Join(repo, config.ConfigFilename), []byte(tc.tomlBody), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				res, err := MatchSkillsForPresetOrDomains(ctx, repo, PresetOrDomainsMatchOptions{
+					Preset:           "discovery",
+					HomeDir:          t.TempDir(),
+					CacheDirOverride: t.TempDir(),
+				})
+				if err != nil {
+					t.Fatalf("MatchSkillsForPresetOrDomains(%s): %v", tc.name, err)
+				}
+				if len(res.Phases) == 0 {
+					t.Fatalf("expected non-empty phases for discovery preset")
+				}
+				for i, ph := range res.Phases {
+					if slices.Contains(ph.Domains, "coordinator") {
+						t.Errorf("F9 (%s): phases[%d].Domains still contains implicit coordinator: %v", tc.name, i, ph.Domains)
+					}
+				}
+				for _, d := range res.Domains {
+					if d.Domain == "coordinator" {
+						t.Errorf("F9 (%s): Domains unexpectedly contains implicit coordinator", tc.name)
+					}
+				}
+			})
+		}
+	})
+}

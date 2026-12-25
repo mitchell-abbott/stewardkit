@@ -8,7 +8,7 @@ recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "816f117330049fd252ae1e04e7c25ec7829e9b70539794e814b1f98b5a4b4229"
-generated_at: "2026-12-24T07:02:00Z"
+generated_at: "2026-12-25T02:30:00Z"
 ---
 
 # Prompt & Agent Skill Engineering Specialist (`stewardkit`)
@@ -17,7 +17,7 @@ generated_at: "2026-12-24T07:02:00Z"
 
 This specialist governs authoring, refactoring, and reviewing all agent-facing instruction assets, workflow skills, prompt templates, and specialist tailoring briefs in the `stewardkit` repository.
 
-- **Runtime & Build Architecture:** Single static Go `1.24` binary (`go.mod`, `CGO_ENABLED=0`, zero runtime dependency) built with `github.com/spf13/cobra` for CLI commands, `github.com/pelletier/go-toml/v2` for configuration parsing, and Go stdlib (`embed.FS`, `os.Root`, linear-time RE2 `regexp`).
+- **Runtime & Build Architecture:** Single static Go `>= 1.26` (`go 1.26.0`) binary (`go.mod`, `CGO_ENABLED=0`, zero runtime dependency) built with seven vetted pure-Go direct dependencies (`github.com/spf13/cobra`, `github.com/spf13/pflag`, `github.com/pelletier/go-toml/v2`, `mvdan.cc/sh/v3`, `go.yaml.in/yaml/v4`, `github.com/yuin/goldmark`, `github.com/bmatcuk/doublestar/v4`) and Go stdlib (`embed.FS`, `os.Root`, linear-time RE2 `regexp`).
 - **Repository Configuration:** Project Mode, `strict` profile, `orchestration_mode = "auto"`, `require_specialist_skills = true`, `harnesses = "all"`, `antigravity_file = "AGENTS.md"`, `junie_legacy_guidelines = false`, `copilot_apply_to = "**"`, `bar.no_test_figures_in_docs = true`, `bar.require_tests_doc_parity = true`, protected file `docs/intent.md`, default branch `main` (rolling releasable PRs target `release/next` per `AGENTS.md`).
 - **In-Scope Prompt & Instruction Surfaces:**
   - Bundled workflow skills under `skills/steward-*/SKILL.md` (`steward-init`, `steward-orchestrate`, `steward-sweep`, `steward-intent-bar`, `steward-simplify`).

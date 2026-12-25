@@ -912,8 +912,14 @@ func inspectStrictTierEffortFrontmatter(text string) (hasTier, hasEffort bool, e
 			continue
 		}
 		if lowerKey == "recommended_model_tier" {
+			if hasTier {
+				return hasTier, hasEffort, fmt.Sprintf("duplicate frontmatter key %q", sanitizeFact(lowerKey))
+			}
 			hasTier = true
 		} else {
+			if hasEffort {
+				return hasTier, hasEffort, fmt.Sprintf("duplicate frontmatter key %q", sanitizeFact(lowerKey))
+			}
 			hasEffort = true
 		}
 		if kn.Value != lowerKey {

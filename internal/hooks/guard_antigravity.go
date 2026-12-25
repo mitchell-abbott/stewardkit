@@ -227,16 +227,15 @@ func NormalizeHookFormat(raw string) (string, error) {
 }
 
 func isSubagentStopEvent(raw string) bool {
-	switch strings.TrimSpace(raw) {
-	case "subagentStop", "subagent_stop":
-		return true
-	default:
-		return false
-	}
+	trimmed := strings.TrimSpace(raw)
+	return strings.EqualFold(trimmed, "subagentStop") || strings.EqualFold(trimmed, "subagent_stop")
 }
 
 func normalizeGuardEventName(raw string) string {
 	trimmed := strings.TrimSpace(raw)
+	if isSubagentStopEvent(trimmed) {
+		return GuardEventStop
+	}
 	switch trimmed {
 	case "", GuardEventPreToolUse, GuardEventPostToolUse, GuardEventPreCompact, GuardEventSessionStart, GuardEventStop:
 		return trimmed
@@ -882,15 +881,16 @@ func evaluateStopHook(
 			Platform: opts.Platform,
 		}
 		inputSessionID := firstNonEmptyString(input.SessionID, input.ConversationID)
-		if inputSessionID != "" {
-			now := time.Now().UTC()
-			if opts.Now != nil {
-				now = opts.Now().UTC()
-			}
-			if pending, active, rerr := sweepreceipt.ReadCoordinatorAckPending(resolvedRoot, cfg.Mode, now, resolveOpts); rerr == nil && active && pending != nil {
-				if pendingSID := strings.TrimSpace(pending.SessionID); pendingSID != "" && pendingSID != inputSessionID {
-					canClearLatch = false
-				}
+		now := time.Now().UTC()
+		if opts.Now != nil {
+			now = opts.Now().UTC()
+		}
+		pending, active, rerr := sweepreceipt.ReadCoordinatorAckPending(resolvedRoot, cfg.Mode, now, resolveOpts)
+		if rerr != nil {
+			canClearLatch = false
+		} else if active && pending != nil {
+			if pendingSID := strings.TrimSpace(pending.SessionID); pendingSID != "" && pendingSID != inputSessionID {
+				canClearLatch = false
 			}
 		}
 		if canClearLatch {

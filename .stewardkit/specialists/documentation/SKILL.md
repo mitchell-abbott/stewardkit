@@ -8,14 +8,14 @@ recommended_effort: medium
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "816f117330049fd252ae1e04e7c25ec7829e9b70539794e814b1f98b5a4b4229"
-generated_at: "2026-12-24T07:02:00Z"
+generated_at: "2026-12-25T02:30:00Z"
 ---
 
 # Technical Documentation Specialist (`documentation`)
 
 ## Scope & Stack Context
 
-- **Repository Identity & Toolchain**: `stewardkit` is a Go (`>=1.24`) single static binary (`CGO_ENABLED=0`, zero external runtime dependency) built from `go.mod` (`github.com/pelletier/go-toml/v2`, `github.com/spf13/cobra`, and Go stdlib `embed.FS` via `embed.go`, `os.Root`, `time/tzdata`, and linear-time RE2 `regexp`), with CLI entrypoints in `cmd/stewardkit`, packages in `internal/`, and Go maintenance utilities in `tools/`. The repository root is also a dual-native Antigravity (`plugin.json`) and Claude Code (`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`) plugin root.
+- **Repository Identity & Toolchain**: `stewardkit` is a Go (`>=1.26`, `go 1.26.0`) single static binary (`CGO_ENABLED=0`, zero external runtime dependency) built from `go.mod` (seven vetted pure-Go direct dependencies: `github.com/spf13/cobra`, `github.com/spf13/pflag`, `github.com/pelletier/go-toml/v2`, `mvdan.cc/sh/v3`, `go.yaml.in/yaml/v4`, `github.com/yuin/goldmark`, `github.com/bmatcuk/doublestar/v4`, and Go stdlib `embed.FS` via `embed.go`, `os.Root`, `time/tzdata`, and linear-time RE2 `regexp`), with CLI entrypoints in `cmd/stewardkit`, packages in `internal/`, and Go maintenance utilities in `tools/`. The repository root is also a dual-native Antigravity (`plugin.json`) and Claude Code (`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`) plugin root.
 - **Dogfood Policy Context**: `.stewardkit.toml` configures Project Mode on `profile = "strict"`, `orchestration_mode = "auto"`, `require_specialist_skills = true`, `skills_mode = "global"`, `recommended_specialist_catalog = ""`, `bar.no_test_figures_in_docs = true`, `bar.require_tests_doc_parity = true`, `bar.protected_files = ["docs/intent.md"]`, and `bar.exempt_review_files = ["docs/findings.md", "docs/nits"]`.
 - **Documentation Surface Inventory**:
   - `docs/intent.md` (`[stewardkit.docs].intent`): Owner-confirmed product decisions and protected architectural source of truth.

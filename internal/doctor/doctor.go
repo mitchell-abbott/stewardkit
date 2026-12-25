@@ -2428,8 +2428,12 @@ func checkSpecialists(
 		}
 	}
 
+	routingSummary := formatDoctorModelRoutingSummary(cfg)
 	if cfg.RequireSpecialistSkills {
 		detail := "no user-level specialist skills found (required by require_specialist_skills = true; tailor_missing = off)"
+		if routingSummary != "" {
+			detail += "; " + routingSummary
+		}
 		if len(problems) > 0 {
 			detail += "; " + strings.Join(problems, "; ")
 		}
@@ -2457,6 +2461,9 @@ func checkSpecialists(
 			"no user-level specialist skills found; optional recommended default: %s",
 			prescreens.SanitizeSubprocessErrorText(cfg.RecommendedSpecialistCatalog),
 		)
+		if routingSummary != "" {
+			detail += "; " + routingSummary
+		}
 		if len(problems) > 0 {
 			detail += "; " + strings.Join(problems, "; ")
 		}
@@ -2475,10 +2482,14 @@ func checkSpecialists(
 		}
 	}
 
+	detail := "no user-level specialist skills found (specialist catalog recommendation disabled; tailor_missing = off)"
+	if routingSummary != "" {
+		detail += "; " + routingSummary
+	}
 	return checks.CheckResult{
 		Name:   "specialists",
 		Status: checks.StatusPass,
-		Detail: "no user-level specialist skills found (specialist catalog recommendation disabled; tailor_missing = off)",
+		Detail: skills.SanitizeTerminalText(detail),
 	}
 }
 

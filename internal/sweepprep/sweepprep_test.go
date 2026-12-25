@@ -8918,3 +8918,259 @@ func TestSweepPrepRound1OpenFindingsFreezeInlineTierMapAndSingleBaselineHeader(t
 		})
 	})
 }
+
+func TestRenderCoordinatorModelRoutingActionMatrix(t *testing.T) {
+	t.Parallel()
+
+	type tc struct {
+		name           string
+		routing        string
+		profile        string
+		phase          string
+		wantSubstrings []string
+		forbid         []string
+	}
+	cases := []tc{
+		{
+			name:    "off_light",
+			routing: "off",
+			profile: "light",
+			phase:   "routine",
+			forbid:  []string{"- **Coordinator Action:**", "pause and verify"},
+		},
+		{
+			name:    "off_standard_escalated",
+			routing: "off",
+			profile: "standard",
+			phase:   "escalated",
+			forbid:  []string{"- **Coordinator Action:**", "pause and verify"},
+		},
+		{
+			name:    "off_strict_escalated",
+			routing: "off",
+			profile: "strict",
+			phase:   "escalated",
+			forbid:  []string{"- **Coordinator Action:**", "pause and verify"},
+		},
+		{
+			name:           "auto_light",
+			routing:        "auto",
+			profile:        "light",
+			phase:          "routine",
+			wantSubstrings: []string{"- **Coordinator Action:**", "1-line model/effort note only", "never pause under `light` profile"},
+			forbid:         []string{"Switch your active model/effort losslessly", "pausing and verifying"},
+		},
+		{
+			name:           "auto_standard_routine",
+			routing:        "auto",
+			profile:        "standard",
+			phase:          "routine",
+			wantSubstrings: []string{"- **Coordinator Action:**", "Switch your active model/effort losslessly where natively supported", "1-line self-recommendation on routine Turn 0"},
+		},
+		{
+			name:           "auto_standard_escalated",
+			routing:        "auto",
+			profile:        "standard",
+			phase:          "escalated",
+			wantSubstrings: []string{"- **Coordinator Action:** Phase escalated", "switch your active model/effort losslessly where natively supported", "degrade to **pausing and verifying with the user**"},
+		},
+		{
+			name:           "auto_strict_routine",
+			routing:        "auto",
+			profile:        "strict",
+			phase:          "routine",
+			wantSubstrings: []string{"- **Coordinator Action:**", "Switch your active model/effort losslessly where natively supported", "Turn 0 or phase escalation", "degrade to **pausing and verifying with the user**"},
+		},
+		{
+			name:           "advisory_light",
+			routing:        "advisory",
+			profile:        "light",
+			phase:          "routine",
+			wantSubstrings: []string{"- **Coordinator Action:**", "1-line self-recommendation", "never pause under `light` profile"},
+			forbid:         []string{"Switch your active model/effort losslessly"},
+		},
+		{
+			name:           "advisory_standard_routine",
+			routing:        "advisory",
+			profile:        "standard",
+			phase:          "routine",
+			wantSubstrings: []string{"- **Coordinator Action:**", "1-line self-recommendation", "pause and verify with the user on phase escalation"},
+			forbid:         []string{"Switch your active model/effort losslessly"},
+		},
+		{
+			name:           "advisory_standard_escalated",
+			routing:        "advisory",
+			profile:        "standard",
+			phase:          "escalated",
+			wantSubstrings: []string{"- **Coordinator Action:** Phase escalated", "**pause and verify with the user**"},
+			forbid:         []string{"switch your active model/effort losslessly"},
+		},
+		{
+			name:           "advisory_strict_routine",
+			routing:        "advisory",
+			profile:        "strict",
+			phase:          "routine",
+			wantSubstrings: []string{"- **Coordinator Action:**", "**pause and verify with the user**", "Turn 0 and phase escalation"},
+			forbid:         []string{"Switch your active model/effort losslessly"},
+		},
+		{
+			name:           "empty_default_strict",
+			routing:        "",
+			profile:        "strict",
+			phase:          "routine",
+			wantSubstrings: []string{"- **Coordinator Action:**", "**pause and verify with the user**", "Turn 0 and phase escalation"},
+			forbid:         []string{"Switch your active model/effort losslessly"},
+		},
+	}
+
+	for _, c := range cases {
+		c := c
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			sr := &skills.DiffSkillRouting{
+				CoordinatorModelRouting: c.routing,
+				CoordinatorRecommendation: &skills.CoordinatorRecommendation{
+					Phase:  c.phase,
+					Tier:   "flagship",
+					Effort: "high",
+					Reason: "test reason",
+				},
+			}
+
+			bundles := map[string]string{
+				"RenderHandoffBundle": RenderHandoffBundle(HandoffRenderInput{
+					Mode:              "project",
+					Profile:           c.profile,
+					OrchestrationMode: "auto",
+					Branch:            "feat/test",
+					BaseRef:           "main",
+					BaseSHA:           "aaaa1111",
+					HeadSHA:           "bbbb2222",
+					SpecialistRouting: sr,
+				}),
+				"RenderBaselineBundle": RenderBaselineBundle(BaselineRenderInput{
+					Mode:              "project",
+					Profile:           c.profile,
+					OrchestrationMode: "auto",
+					Branch:            "feat/test",
+					HeadSHA:           "bbbb2222",
+					Chunks: []BaselineChunk{
+						{Index: 1, Subsystem: "pkg/a", Files: []string{"pkg/a/a.go"}, TotalBytes: 10, SpecialistRouting: sr},
+					},
+				}),
+				"RenderPreCommitBundle": RenderPreCommitBundle(PreCommitRenderInput{
+					Mode:              "project",
+					Profile:           c.profile,
+					OrchestrationMode: "auto",
+					Branch:            "feat/test",
+					BaseRef:           "main",
+					BaseSHA:           "aaaa1111",
+					HeadSHA:           "bbbb2222",
+					SpecialistRouting: sr,
+				}),
+				"renderSimplifyScopeBundle": renderSimplifyScopeBundle(simplifyScopeRenderInput{
+					Mode:              "project",
+					Profile:           c.profile,
+					OrchestrationMode: "auto",
+					Branch:            "feat/test",
+					HeadSHA:           "bbbb2222",
+					SpecialistRouting: sr,
+				}),
+			}
+
+			for rendererName, md := range bundles {
+				for _, want := range c.wantSubstrings {
+					if !strings.Contains(md, want) {
+						t.Errorf("%s (%s): missing %q", rendererName, c.name, want)
+					}
+				}
+				for _, bad := range c.forbid {
+					if strings.Contains(md, bad) {
+						t.Errorf("%s (%s): unexpectedly contained %q", rendererName, c.name, bad)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestPrepareBaselineSweepSingleVsMultiChunkEscalation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("single_chunk_without_security_trigger_stays_routine", func(t *testing.T) {
+		home := t.TempDir()
+		repo := t.TempDir()
+		cacheDir := t.TempDir()
+
+		runGitTest(t, repo, "init", "-b", "main")
+		runGitTest(t, repo, "config", "user.email", "test@example.com")
+		runGitTest(t, repo, "config", "user.name", "Test User")
+		writeFile(t, filepath.Join(repo, ".stewardkit.toml"), "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\norchestration_mode = \"auto\"\n\n[stewardkit.git]\ndefault_branch = \"main\"\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n")
+		writeFile(t, filepath.Join(repo, "worker.go"), "package main\n\nfunc Work() int { return 1 }\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "init single chunk")
+
+		rep, err := PrepareBaselineSweep(ctx, repo, BaselineOptions{
+			HomeDir:          home,
+			CacheDirOverride: cacheDir,
+			SkipChecks:       true,
+			DiskUsageFn:      ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareBaselineSweep(single chunk): %v", err)
+		}
+		if len(rep.Chunks) != 1 {
+			t.Fatalf("len(Chunks) = %d, want 1", len(rep.Chunks))
+		}
+		sr := rep.Chunks[0].SpecialistRouting
+		if sr == nil || sr.CoordinatorRecommendation == nil {
+			t.Fatalf("expected non-nil CoordinatorRecommendation on single baseline chunk")
+		}
+		rec := sr.CoordinatorRecommendation
+		if rec.Phase != "routine" {
+			t.Errorf("single-chunk baseline Phase = %q, want routine (reason: %q)", rec.Phase, rec.Reason)
+		}
+		if strings.Contains(rec.Reason, "multi-chunk --baseline sweep") {
+			t.Errorf("single-chunk baseline Reason = %q, should not mention multi-chunk --baseline sweep", rec.Reason)
+		}
+	})
+
+	t.Run("multi_chunk_escalates_with_multi_chunk_reason", func(t *testing.T) {
+		home := t.TempDir()
+		repo := t.TempDir()
+		cacheDir := t.TempDir()
+
+		runGitTest(t, repo, "init", "-b", "main")
+		runGitTest(t, repo, "config", "user.email", "test@example.com")
+		runGitTest(t, repo, "config", "user.name", "Test User")
+		writeFile(t, filepath.Join(repo, ".stewardkit.toml"), "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\norchestration_mode = \"auto\"\n\n[stewardkit.git]\ndefault_branch = \"main\"\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n")
+		writeFile(t, filepath.Join(repo, "pkg", "alpha", "worker.go"), "package alpha\n\nfunc WorkA() int { return 1 }\n")
+		writeFile(t, filepath.Join(repo, "pkg", "beta", "worker.go"), "package beta\n\nfunc WorkB() int { return 2 }\n")
+		runGitTest(t, repo, "add", "-A")
+		runGitTest(t, repo, "commit", "-m", "init multi chunk")
+
+		rep, err := PrepareBaselineSweep(ctx, repo, BaselineOptions{
+			HomeDir:          home,
+			CacheDirOverride: cacheDir,
+			SkipChecks:       true,
+			DiskUsageFn:      ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareBaselineSweep(multi chunk): %v", err)
+		}
+		if len(rep.Chunks) < 2 {
+			t.Fatalf("len(Chunks) = %d, want >= 2", len(rep.Chunks))
+		}
+		sr := rep.Chunks[0].SpecialistRouting
+		if sr == nil || sr.CoordinatorRecommendation == nil {
+			t.Fatalf("expected non-nil CoordinatorRecommendation on multi-chunk baseline")
+		}
+		rec := sr.CoordinatorRecommendation
+		if rec.Phase != "escalated" {
+			t.Errorf("multi-chunk baseline Phase = %q, want escalated (reason: %q)", rec.Phase, rec.Reason)
+		}
+		if !strings.Contains(rec.Reason, "multi-chunk --baseline sweep") {
+			t.Errorf("multi-chunk baseline Reason = %q, want mention of multi-chunk --baseline sweep", rec.Reason)
+		}
+	})
+}

@@ -757,7 +757,7 @@ func ValidateTailoredSkillContent(
 
 	// Gate D: Secret-leakage (raw + decoded frontmatter scalars), concrete vendor model name ban,
 	// & live stack-grounding checks.
-	validateNoVendorModelNamesInBody(fmResult.bodyLines, addErr)
+	validateNoVendorModelNamesInBody(fmResult.bodyLines, fmResult.decodedValues, addErr)
 	secretFound := hasEmbeddedSecret(content)
 	if !secretFound {
 		for _, val := range fmResult.decodedValues {
@@ -1566,19 +1566,40 @@ var concreteVendorModelTokens = []string{
 
 func validateNoVendorModelNamesInBody(
 	bodyLines []string,
+	fmValues []string,
 	addErr func(code, section, msg string),
 ) {
-	if len(bodyLines) == 0 {
+	if len(bodyLines) == 0 && len(fmValues) == 0 {
 		return
 	}
-	lowerBody := strings.ToLower(strings.Join(bodyLines, "\n"))
+	lowerBody := ""
+	if len(bodyLines) > 0 {
+		lowerBody = strings.ToLower(strings.Join(bodyLines, "\n"))
+	}
+	lowerFM := make([]string, 0, len(fmValues))
+	for _, v := range fmValues {
+		if strings.TrimSpace(v) != "" {
+			lowerFM = append(lowerFM, strings.ToLower(v))
+		}
+	}
 	for _, tok := range concreteVendorModelTokens {
-		if containsTokenFold(lowerBody, tok) {
+		if lowerBody != "" && containsTokenFold(lowerBody, tok) {
 			addErr(
 				"vendor_model_name",
 				"",
 				fmt.Sprintf("tailored skill Markdown body must not embed concrete vendor model name %q; use abstract tier/effort guidance instead", sanitizeFact(tok)),
 			)
+			continue
+		}
+		for _, val := range lowerFM {
+			if containsTokenFold(val, tok) {
+				addErr(
+					"vendor_model_name",
+					"",
+					fmt.Sprintf("tailored skill frontmatter must not embed concrete vendor model name %q; use abstract tier/effort guidance instead", sanitizeFact(tok)),
+				)
+				break
+			}
 		}
 	}
 }

@@ -11,6 +11,8 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/checkbar"
 	"github.com/mitchell-abbott/stewardkit/internal/config"
+	"github.com/mitchell-abbott/stewardkit/internal/findings"
+	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/simplify"
@@ -92,10 +94,20 @@ func formatDomainTierFloorModelsTag(domain, tier, effort string, tierMapModels m
 	return " [" + inner.String() + "]"
 }
 
-func coordinatorActionGuidanceCLI(profile, phase string) string {
+func coordinatorActionGuidanceCLI(profile, phase, coordModelRouting string) string {
+	normRouting := strings.ToLower(strings.TrimSpace(coordModelRouting))
+	if normRouting == "off" {
+		return ""
+	}
 	normProfile := strings.ToLower(strings.TrimSpace(profile))
 	if normProfile == "" {
 		normProfile = "standard"
+	}
+	if normRouting == "auto" {
+		if normProfile == "light" {
+			return "Coordinator Action: state a concise 1-line self-recommendation (advisory only; never pause in light profile)"
+		}
+		return "Coordinator Action: switch model/effort losslessly where natively supported (otherwise degrade to advisory/pause-and-verify per profile; never pause in light)"
 	}
 	switch normProfile {
 	case "strict":
@@ -114,6 +126,7 @@ func appendCoordinatorGuidanceRows(
 	rows [][3]string,
 	rec *skills.CoordinatorRecommendation,
 	profile string,
+	coordModelRouting string,
 	hasTierMap bool,
 ) [][3]string {
 	if rec == nil {
@@ -124,10 +137,10 @@ func appendCoordinatorGuidanceRows(
 	if models := formatInlineTierMapModelsCLI(redRec.TierMapModels); models != "" {
 		coordDetail += "; models: " + models
 	}
-	rows = append(rows,
-		[3]string{"COORD", redRec.Phase, coordDetail},
-		[3]string{"ACTION", "coordinator", coordinatorActionGuidanceCLI(profile, redRec.Phase)},
-	)
+	rows = append(rows, [3]string{"COORD", redRec.Phase, coordDetail})
+	if action := coordinatorActionGuidanceCLI(profile, redRec.Phase, coordModelRouting); action != "" {
+		rows = append(rows, [3]string{"ACTION", "coordinator", action})
+	}
 	if !hasTierMap && len(redRec.TierMapModels) == 0 {
 		rows = append(rows, [3]string{
 			"INFO",
@@ -143,6 +156,61 @@ func appendCoordinatorGuidanceRows(
 		})
 	}
 	return rows
+}
+
+func cliIsSecurityBarField(raw string) bool {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	if low == "" {
+		return false
+	}
+	if strings.Contains(low, "safety") || strings.Contains(low, "security") {
+		return true
+	}
+	for _, prefix := range []string{"3", "#3", "bar 3", "bar #3", "bar3"} {
+		if low == prefix {
+			return true
+		}
+		if strings.HasPrefix(low, prefix) && len(low) > len(prefix) {
+			next := low[len(prefix)]
+			if next == ' ' || next == ':' || next == '-' || next == '(' || next == '/' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func cliIsSecurityFindingID(raw string) bool {
+	up := strings.ToUpper(strings.TrimSpace(raw))
+	if up == "" {
+		return false
+	}
+	if strings.Contains(up, "SECURITY") {
+		return true
+	}
+	if up == "SEC" || strings.HasPrefix(up, "SEC-") || strings.HasPrefix(up, "SEC_") {
+		return true
+	}
+	if strings.HasPrefix(up, "SEC") && len(up) > 3 && up[3] >= '0' && up[3] <= '9' {
+		return true
+	}
+	return strings.Contains(up, "-SEC-") || strings.Contains(up, "_SEC_") ||
+		strings.HasSuffix(up, "-SEC") || strings.HasSuffix(up, "_SEC")
+}
+
+func cliHasOpenSecurityFinding(items []findings.FindingItem) bool {
+	for _, item := range items {
+		cat := strings.ToLower(strings.TrimSpace(item.Category))
+		if cat != "open" && cat != "followup" {
+			continue
+		}
+		if cliIsSecurityBarField(item.Bar) ||
+			cliIsSecurityFindingID(item.ID) ||
+			strings.Contains(strings.ToLower(strings.TrimSpace(item.Summary)), "security") {
+			return true
+		}
+	}
+	return false
 }
 
 func collectSimplifyCandidateFiles(rep *simplify.SimplifyReport) []string {
@@ -460,6 +528,15 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 			}
 
 			if fromDiff {
+				profile := "standard"
+				coordModelRouting := ""
+				var cfg *config.Config
+				if resolvedCfg, cerr := config.ResolveWithSources(cmd.Context(), repo, config.LoadOptions{HomeDir: homeDir}); cerr == nil && resolvedCfg != nil && resolvedCfg.Config != nil {
+					cfg = resolvedCfg.Config
+					profile = cfg.Profile
+					coordModelRouting = cfg.Specialists.CoordinatorModelRouting
+				}
+
 				opts := skills.MatchFromDiffOptions{
 					Harnesses:            selectedHarnesses,
 					HomeDir:              homeDir,
@@ -471,17 +548,34 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 					KeptSecurityFindings: keptSecurityFindingsFlag,
 				}
 				applyChangedFlag(cmd.Flags(), "base", baseFlag, &opts.BaseRef)
+				if cfg != nil && strings.ToLower(strings.TrimSpace(cfg.Profile)) != "light" {
+					listOpts := findings.ListOptions{
+						StatusFilter: "all",
+						HomeDir:      homeDir,
+					}
+					if brRes, berr := gitutil.RunGit(cmd.Context(), repo, "rev-parse", "--abbrev-ref", "HEAD"); berr == nil && brRes.ExitCode == 0 {
+						if br := strings.TrimSpace(brRes.Stdout); br != "" && br != "HEAD" {
+							listOpts.Branch = &br
+						}
+					}
+					if listRes, lerr := findings.ListFindings(cmd.Context(), repo, listOpts); lerr == nil && listRes != nil {
+						opts.OpenFindings = listRes.OpenCount
+						if !cmd.Flags().Changed("kept-security-findings") && cliHasOpenSecurityFinding(listRes.Items) {
+							opts.KeptSecurityFindings = true
+						}
+					}
+				}
 				changedPaths, routing, inventory, err := skills.MatchSkillsFromDiff(cmd.Context(), repo, opts)
 				if err != nil {
 					return a.emitError("skills match", err, common.asJSON)
 				}
-
-				profile := "standard"
-				if resolvedCfg, cerr := config.ResolveWithSources(cmd.Context(), repo, config.LoadOptions{HomeDir: homeDir}); cerr == nil && resolvedCfg != nil && resolvedCfg.Config != nil {
-					profile = resolvedCfg.Config.Profile
+				if routing.CoordinatorModelRouting != "" {
+					coordModelRouting = routing.CoordinatorModelRouting
+				}
+				if cfg != nil {
 					augmentDiffRoutingWithSimplify(
 						repo,
-						resolvedCfg.Config,
+						cfg,
 						changedPaths,
 						&routing,
 						inventory,
@@ -509,7 +603,7 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 				}
 
 				rows := make([][3]string, 0, len(routing.Domains)+len(inventory.Warnings)+8)
-				rows = appendCoordinatorGuidanceRows(rows, routing.CoordinatorRecommendation, profile, len(routing.TierMap) > 0)
+				rows = appendCoordinatorGuidanceRows(rows, routing.CoordinatorRecommendation, profile, coordModelRouting, len(routing.TierMap) > 0)
 				if len(routing.Domains) == 0 {
 					rows = append(rows, [3]string{"INFO", "from-diff", "no reviewable changed files found"})
 				} else {
@@ -696,7 +790,7 @@ func (a *App) renderPresetMatchTable(res skills.PresetMatchResult, profile strin
 			sanitizeTerminalText(red.PresetDescription),
 		})
 	}
-	rows = appendCoordinatorGuidanceRows(rows, red.CoordinatorRecommendation, profile, len(red.TierMap) > 0)
+	rows = appendCoordinatorGuidanceRows(rows, red.CoordinatorRecommendation, profile, red.CoordinatorModelRouting, len(red.TierMap) > 0)
 	for _, ph := range red.Phases {
 		rows = append(rows, [3]string{
 			"PHASE",

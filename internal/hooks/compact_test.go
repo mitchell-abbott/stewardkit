@@ -963,6 +963,9 @@ flagship = "opus"
 		if !strings.Contains(resMasked.AdditionalContext, "user_config_masked") {
 			t.Errorf("expected user_config_masked warning in AdditionalContext:\n%s", resMasked.AdditionalContext)
 		}
+		if strings.Contains(resMasked.ReminderMarkdown, mHome) || strings.Contains(resMasked.AdditionalContext, mHome) {
+			t.Errorf("user_config_masked warning (config.Load path) must not leak raw HOME path %q:\n%s", mHome, resMasked.ReminderMarkdown)
+		}
 		if strings.Contains(resMasked.ReminderMarkdown, "Optional Tier Map Hint") {
 			t.Errorf("expected Optional Tier Map Hint suppressed when user config is masked:\n%s", resMasked.ReminderMarkdown)
 		}
@@ -979,6 +982,37 @@ flagship = "opus"
 		}
 		if !strings.Contains(resPrivTmp.ReminderMarkdown, "user_config_masked") {
 			t.Errorf("expected user_config_masked for /private/tmp XDG_CONFIG_HOME:\n%s", resPrivTmp.ReminderMarkdown)
+		}
+		if strings.Contains(resPrivTmp.ReminderMarkdown, mHome) || strings.Contains(resPrivTmp.AdditionalContext, mHome) {
+			t.Errorf("user_config_masked warning (/private/tmp path) must not leak raw HOME path %q:\n%s", mHome, resPrivTmp.ReminderMarkdown)
+		}
+
+		// 1c. Pre-loaded opts.Config fallback path in collectCompactUserConfigWarnings also
+		//     emits user_config_masked without leaking the raw HOME path.
+		cleanCfg, err := config.Load(ctx, mRepo, config.LoadOptions{HomeDir: mHome, Env: map[string]string{"HOME": mHome}})
+		if err != nil {
+			t.Fatalf("config.Load(clean): %v", err)
+		}
+		resFallback, err := BuildCompactReminder(ctx, mRepo, CompactReminderOptions{
+			Event:    GuardEventSessionStart,
+			HomeDir:  mHome,
+			Env:      map[string]string{"HOME": mHome, "XDG_CONFIG_HOME": maskedXDG},
+			Platform: "linux",
+			Config:   cleanCfg,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder(fallback masked): %v", err)
+		}
+		if !strings.Contains(resFallback.ReminderMarkdown, "**WARNING (User Config):**") ||
+			!strings.Contains(resFallback.ReminderMarkdown, "user_config_masked") ||
+			!strings.Contains(resFallback.ReminderMarkdown, "while HOME is set") {
+			t.Errorf("expected fallback user_config_masked warning in ReminderMarkdown:\n%s", resFallback.ReminderMarkdown)
+		}
+		if !strings.Contains(resFallback.AdditionalContext, "user_config_masked") {
+			t.Errorf("expected fallback user_config_masked warning in AdditionalContext:\n%s", resFallback.AdditionalContext)
+		}
+		if strings.Contains(resFallback.ReminderMarkdown, mHome) || strings.Contains(resFallback.AdditionalContext, mHome) {
+			t.Errorf("user_config_masked warning (collectCompactUserConfigWarnings fallback) must not leak raw HOME path %q:\n%s", mHome, resFallback.ReminderMarkdown)
 		}
 
 		// 2. Explicit user_config_inaccessible warning on cfg.ConfigWarnings is surfaced prominently.
@@ -1157,19 +1191,21 @@ func TestBuildCompactReminder_CoordinatorAckLatchC2(t *testing.T) {
 			t.Fatalf("subagent SessionStart must not arm latch, got active=%v err=%v", active, err)
 		}
 
-		// Antigravity non-lead conversationId must not arm latch when STEWARDKIT_LEAD_CONVERSATION_ID is set.
+		// Antigravity non-lead conversationId (including empty conversationId) must not arm latch when STEWARDKIT_LEAD_CONVERSATION_ID is set.
 		agyEnv := map[string]string{"HOME": home, "STEWARDKIT_LEAD_CONVERSATION_ID": "conv-lead-1"}
-		if _, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
-			Event:          GuardEventSessionStart,
-			Format:         HookFormatAntigravity,
-			ConversationID: "conv-worker-2",
-			HomeDir:        home,
-			Env:            agyEnv,
-		}); err != nil {
-			t.Fatalf("BuildCompactReminder(antigravity worker): %v", err)
-		}
-		if _, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, config.ModeProject, now, config.ResolveOptions{HomeDir: home, Env: agyEnv}); err != nil || active {
-			t.Fatalf("Antigravity non-lead SessionStart must not arm latch, got active=%v err=%v", active, err)
+		for _, convID := range []string{"conv-worker-2", ""} {
+			if _, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+				Event:          GuardEventSessionStart,
+				Format:         HookFormatAntigravity,
+				ConversationID: convID,
+				HomeDir:        home,
+				Env:            agyEnv,
+			}); err != nil {
+				t.Fatalf("BuildCompactReminder(antigravity convID=%q): %v", convID, err)
+			}
+			if _, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, config.ModeProject, now, config.ResolveOptions{HomeDir: home, Env: agyEnv}); err != nil || active {
+				t.Fatalf("Antigravity non-lead SessionStart (convID=%q) must not arm latch, got active=%v err=%v", convID, active, err)
+			}
 		}
 	})
 
@@ -1193,6 +1229,205 @@ func TestBuildCompactReminder_CoordinatorAckLatchC2(t *testing.T) {
 		}
 		if active {
 			t.Errorf("expected no coordinator ack latch for non-git directory")
+		}
+	})
+}
+
+func TestCompactReminder_CoordinatorModelRoutingActionMatrix(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	cases := []struct {
+		routing    string
+		profile    string
+		wantOmit   bool
+		wantSubstr []string
+		forbid     []string
+	}{
+		{
+			routing:  "off",
+			profile:  "light",
+			wantOmit: true,
+		},
+		{
+			routing:  "off",
+			profile:  "standard",
+			wantOmit: true,
+		},
+		{
+			routing:  "off",
+			profile:  "strict",
+			wantOmit: true,
+		},
+		{
+			routing:    "auto",
+			profile:    "light",
+			wantSubstr: []string{"- **Coordinator Action:**", "State a concise 1-line model/effort note only (never pause)."},
+			forbid:     []string{"Switch your active model/effort losslessly"},
+		},
+		{
+			routing: "auto",
+			profile: "standard",
+			wantSubstr: []string{
+				"- **Coordinator Action:**",
+				"Switch your active model/effort losslessly where natively supported by the harness",
+				"on phase escalation",
+				"when native lossless self-switching is unavailable",
+			},
+		},
+		{
+			routing: "auto",
+			profile: "strict",
+			wantSubstr: []string{
+				"- **Coordinator Action:**",
+				"Switch your active model/effort losslessly where natively supported by the harness",
+				"on Turn 0 or phase escalation",
+				"when native lossless self-switching is unavailable",
+			},
+		},
+		{
+			routing:    "advisory",
+			profile:    "light",
+			wantSubstr: []string{"- **Coordinator Action:**", "State a concise 1-line model/effort note only (never pause)."},
+		},
+		{
+			routing: "advisory",
+			profile: "standard",
+			wantSubstr: []string{
+				"- **Coordinator Action:**",
+				"Pause and verify with the user",
+				"on phase escalation; state a concise 1-line model/effort note on routine Turn 0",
+			},
+			forbid: []string{"Switch your active model/effort losslessly"},
+		},
+		{
+			routing: "advisory",
+			profile: "strict",
+			wantSubstr: []string{
+				"- **Coordinator Action:**",
+				"Pause and verify with the user",
+				"on Turn 0 or phase escalation",
+			},
+			forbid: []string{"Switch your active model/effort losslessly"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.routing+"_"+tc.profile, func(t *testing.T) {
+			toml := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "`+tc.profile+`"`, 1) +
+				"\n[stewardkit.specialists]\ncoordinator_model_routing = \"" + tc.routing + "\"\n"
+			repo, home, env := initTestGitRepo(t, toml)
+			res, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+				Event:   GuardEventSessionStart,
+				HomeDir: home,
+				Env:     env,
+			})
+			if err != nil {
+				t.Fatalf("BuildCompactReminder(%s/%s): %v", tc.routing, tc.profile, err)
+			}
+			hasAction := strings.Contains(res.ReminderMarkdown, "**Coordinator Action:**")
+			if tc.wantOmit {
+				if hasAction {
+					t.Errorf("%s/%s: expected Coordinator Action to be omitted:\n%s", tc.routing, tc.profile, res.ReminderMarkdown)
+				}
+				return
+			}
+			for _, want := range tc.wantSubstr {
+				if !strings.Contains(res.ReminderMarkdown, want) {
+					t.Errorf("%s/%s: ReminderMarkdown missing %q:\n%s", tc.routing, tc.profile, want, res.ReminderMarkdown)
+				}
+			}
+			for _, bad := range tc.forbid {
+				if strings.Contains(res.ReminderMarkdown, bad) {
+					t.Errorf("%s/%s: ReminderMarkdown unexpectedly contained %q:\n%s", tc.routing, tc.profile, bad, res.ReminderMarkdown)
+				}
+			}
+		})
+	}
+}
+
+func TestBuildCompactReminder_KeptSecurityFindingsEscalation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("standard_profile_failed_security_audit_receipt_escalates", func(t *testing.T) {
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		runTestGit(t, repo, "checkout", "-b", "feat/f11-sec-receipt")
+		writeTestFile(t, filepath.Join(repo, "app.go"), "package app\n", 0o644)
+		runTestGit(t, repo, "add", "app.go")
+		runTestGit(t, repo, "commit", "-m", "feat: add app")
+
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		headSHA := runTestGit(t, repo, "rev-parse", "HEAD")
+		treeHash, zeroChange, err := sweepreceipt.ComputeNonExemptTreeHash(ctx, repo, "main", headSHA, cfg)
+		if err != nil || zeroChange {
+			t.Fatalf("ComputeNonExemptTreeHash = (%q, %v, %v)", treeHash, zeroChange, err)
+		}
+		if _, err := sweepreceipt.RecordPendingReceipt(
+			repo,
+			"main",
+			headSHA,
+			treeHash,
+			false,
+			[]string{sweepreceipt.PassCodeReview, sweepreceipt.PassSecurityAudit},
+			cfg,
+			config.ResolveOptions{HomeDir: home, Env: env},
+		); err != nil {
+			t.Fatalf("RecordPendingReceipt: %v", err)
+		}
+		if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+			Pass:          sweepreceipt.PassSecurityAudit,
+			AgentID:       "security-audit-1",
+			LoadedSkill:   "security-audit",
+			ModelTier:     "frontier",
+			Effort:        "xhigh",
+			Findings:      1,
+			SeverityTally: "0/1/0/0",
+			BaseRef:       "main",
+			HomeDir:       home,
+			Env:           env,
+		}); err != nil {
+			t.Fatalf("StampPass(security-audit): %v", err)
+		}
+
+		res, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+			Event:   GuardEventPreCompact,
+			BaseRef: "main",
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder: %v", err)
+		}
+		if res.OpenFindingsCount != 0 {
+			t.Fatalf("expected OpenFindingsCount == 0, got %d", res.OpenFindingsCount)
+		}
+		if res.CoordinatorRecommendation == nil || res.CoordinatorRecommendation.Phase != "escalated" {
+			t.Fatalf("expected escalated coordinator recommendation on failed security-audit pass under standard profile, got %+v", res.CoordinatorRecommendation)
+		}
+	})
+
+	t.Run("standard_profile_open_security_finding_in_ledger_escalates", func(t *testing.T) {
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+		runTestGit(t, repo, "checkout", "-b", "feat/f11-sec-ledger")
+		writeTestFile(t, filepath.Join(repo, "docs", "findings.md"), "# Findings & Sweep Log\n\n## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n| `SEC-1` | Keep | Bar #3 (High) | Follow-up | Bypass in auth check |\n", 0o644)
+
+		res, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+			Event:   GuardEventPreCompact,
+			BaseRef: "main",
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder: %v", err)
+		}
+		if res.OpenFindingsCount != 0 {
+			t.Fatalf("expected OpenFindingsCount == 0 for followup-only security finding, got %d", res.OpenFindingsCount)
+		}
+		if res.CoordinatorRecommendation == nil || res.CoordinatorRecommendation.Phase != "escalated" {
+			t.Fatalf("expected escalated coordinator recommendation on followup security finding in ledger, got %+v", res.CoordinatorRecommendation)
 		}
 	})
 }

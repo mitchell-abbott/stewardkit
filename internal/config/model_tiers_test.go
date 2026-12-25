@@ -1109,6 +1109,12 @@ func TestHygieneAllowAgentAllowOncePolicyAndPrecedence(t *testing.T) {
 		for _, w := range resProj.Config.ConfigWarnings {
 			if strings.Contains(w, "user_config_masked:") {
 				foundMasked = true
+				if strings.Contains(w, home) {
+					t.Errorf("F10: user_config_masked warning must not echo raw HOME path %q: %q", home, w)
+				}
+				if !strings.Contains(w, "while HOME is set") {
+					t.Errorf("F10: expected concise 'while HOME is set' in user_config_masked warning: %q", w)
+				}
 				break
 			}
 		}
@@ -1171,8 +1177,8 @@ func TestHygieneAllowAgentAllowOncePolicyAndPrecedence(t *testing.T) {
 			}
 			if resLocked != nil && resLocked.Config != nil {
 				for _, w := range resLocked.Config.ConfigWarnings {
-					if strings.Contains(w, secretInPath) {
-						t.Errorf("ResolveWithSources(permission-denied) ConfigWarnings leaked raw secret token: %q", w)
+					if strings.Contains(w, secretInPath) || strings.Contains(w, lockedParent) {
+						t.Errorf("ResolveWithSources(permission-denied) ConfigWarnings leaked raw path or secret token: %q", w)
 					}
 				}
 			}

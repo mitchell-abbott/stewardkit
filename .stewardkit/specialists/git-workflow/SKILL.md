@@ -8,7 +8,7 @@ recommended_effort: low
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "816f117330049fd252ae1e04e7c25ec7829e9b70539794e814b1f98b5a4b4229"
-generated_at: "2026-12-24T07:02:00Z"
+generated_at: "2026-12-25T02:30:00Z"
 promoted_from: "cache:6b6f47094b338803/git-workflow"
 promoted_at: "2026-12-16T01:46:39Z"
 ---
@@ -19,7 +19,7 @@ promoted_at: "2026-12-16T01:46:39Z"
 
 This specialist executes all git branching, staging, committing, pushing, pull request lifecycle, CI gate verification, squash delivery, and post-merge branch cleanup for the `stewardkit` repository (`github.com/mitchell-abbott/stewardkit`).
 
-- **Repository Stack & Packaging:** Go `>= 1.24` (`go.mod`, dependencies `github.com/spf13/cobra` and `github.com/pelletier/go-toml/v2`) built as a single static binary (`CGO_ENABLED=0`, `embed.go`, `cmd/stewardkit/`, `internal/`, `tools/`) alongside a dual-native Antigravity (`plugin.json`) and Claude Code (`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`) plugin root and synced multi-harness instruction shims (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `.github/copilot-instructions.md`).
+- **Repository Stack & Packaging:** Go `>= 1.26` (`go.mod` declares `go 1.26.0`; vetted pure-Go direct dependencies: `github.com/spf13/cobra`, `github.com/spf13/pflag`, `github.com/pelletier/go-toml/v2`, `mvdan.cc/sh/v3`, `go.yaml.in/yaml/v4`, `github.com/yuin/goldmark`, `github.com/bmatcuk/doublestar/v4`) built as a single static binary (`CGO_ENABLED=0`, `embed.go`, `cmd/stewardkit/`, `internal/`, `tools/`) alongside a dual-native Antigravity (`plugin.json`) and Claude Code (`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`) plugin root and synced multi-harness instruction shims (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `.github/copilot-instructions.md`).
 - **Active StewardKit Policy (`.stewardkit.toml`):** Project Mode with `profile = "strict"`, `orchestration_mode = "auto"`, `require_specialist_skills = true`, and `skills_mode = "global"`.
   - `[stewardkit.git]`: `default_branch = "main"`, `delivery_mode = "pull-request"`, `merge_strategy = "squash"`, `push_policy = "on-delivery"` (default; overridable personally via the 12-key `.stewardkit.local.toml` allowlist (including `hygiene.allow_agent_allow_once`) or user `config.toml`, whereas `default_branch`, `delivery_mode`, `merge_strategy`, and `blocked_staged_globs` remain strictly locked out of `.stewardkit.local.toml` and ignored from user `config.toml` in Project Mode, and personal/local-only `specialists.tier_map` and `hygiene.allow_agent_allow_once` are forbidden in shared `.stewardkit.toml`), `blocked_staged_globs = [".env", ".env.*", "!.env.example", ".stewardkit.local.toml", "*.db", "*.sqlite", "*.sqlite3", "*.pem", "*.key"]`.
   - `[stewardkit.bar]`: `protected_files = ["docs/intent.md"]`, `exempt_review_files = ["docs/findings.md", "docs/nits"]`, `no_test_figures_in_docs = true`, `require_tests_doc_parity = true`.

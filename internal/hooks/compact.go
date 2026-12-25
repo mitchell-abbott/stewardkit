@@ -91,9 +91,8 @@ func collectCompactUserConfigWarnings(cfg *config.Config, opts CompactReminderOp
 				cfgPath := filepath.Join(xdg, "stewardkit", "config.toml")
 				if _, err := os.Lstat(cfgPath); os.IsNotExist(err) {
 					out = append(out, fmt.Sprintf(
-						"user_config_masked: XDG_CONFIG_HOME=%q points to a temporary directory without stewardkit/config.toml while HOME=%q is set; personal specialists.tier_map and user policy may be hidden — unset XDG_CONFIG_HOME or run with host config access instead of delegating models from memory.",
+						"user_config_masked: XDG_CONFIG_HOME=%q points to a temporary directory without stewardkit/config.toml while HOME is set; personal specialists.tier_map and user policy may be hidden — unset XDG_CONFIG_HOME or run with host config access instead of delegating models from memory.",
 						prescreens.RedactSecretsInText(xdg),
-						prescreens.RedactSecretsInText(home),
 					))
 				}
 			}
@@ -147,7 +146,7 @@ func syncCoordinatorAckLatch(
 	}
 	if format == HookFormatAntigravity {
 		leadConvID := strings.TrimSpace(lookupEnv(opts.Env, "STEWARDKIT_LEAD_CONVERSATION_ID"))
-		if leadConvID != "" && strings.TrimSpace(opts.ConversationID) != "" && strings.TrimSpace(opts.ConversationID) != leadConvID {
+		if leadConvID != "" && strings.TrimSpace(opts.ConversationID) != leadConvID {
 			return
 		}
 	}
@@ -300,7 +299,19 @@ func formatCompactReminderMarkdown(res *CompactReminderResult, userConfigWarning
 				}
 			}
 		}
-		if !strings.EqualFold(safeCMR, "off") {
+		switch strings.ToLower(strings.TrimSpace(safeCMR)) {
+		case "off":
+			// Omit Coordinator Action completely when coordinator_model_routing = "off".
+		case "auto":
+			switch strings.ToLower(strings.TrimSpace(res.Profile)) {
+			case "light":
+				b.WriteString("- **Coordinator Action:** State a concise 1-line model/effort note only (never pause).\n")
+			case "standard":
+				b.WriteString("- **Coordinator Action:** Switch your active model/effort losslessly where natively supported by the harness (stating the reason) on phase escalation; when native lossless self-switching is unavailable, degrade to pausing and verifying with the user on phase escalation and stating a concise 1-line model/effort note on routine Turn 0.\n")
+			default:
+				b.WriteString("- **Coordinator Action:** Switch your active model/effort losslessly where natively supported by the harness (stating the reason) whenever your active model/effort does not match on Turn 0 or phase escalation; when native lossless self-switching is unavailable, degrade to pausing and verifying with the user (stating current vs. suggested tier/effort, configured `tier_map` models if set, and why).\n")
+			}
+		default: // "advisory"
 			switch strings.ToLower(strings.TrimSpace(res.Profile)) {
 			case "light":
 				b.WriteString("- **Coordinator Action:** State a concise 1-line model/effort note only (never pause).\n")
@@ -421,6 +432,80 @@ func buildCompactPreResolvedGit(
 	}
 }
 
+func compactIsSecurityBarField(raw string) bool {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	if low == "" {
+		return false
+	}
+	if strings.Contains(low, "safety") || strings.Contains(low, "security") {
+		return true
+	}
+	for _, prefix := range []string{"3", "#3", "bar 3", "bar #3", "bar3"} {
+		if low == prefix {
+			return true
+		}
+		if strings.HasPrefix(low, prefix) && len(low) > len(prefix) {
+			next := low[len(prefix)]
+			if next == ' ' || next == ':' || next == '-' || next == '(' || next == '/' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func compactIsSecurityFindingID(raw string) bool {
+	up := strings.ToUpper(strings.TrimSpace(raw))
+	if up == "" {
+		return false
+	}
+	if strings.Contains(up, "SECURITY") {
+		return true
+	}
+	if up == "SEC" || strings.HasPrefix(up, "SEC-") || strings.HasPrefix(up, "SEC_") {
+		return true
+	}
+	if strings.HasPrefix(up, "SEC") && len(up) > 3 && up[3] >= '0' && up[3] <= '9' {
+		return true
+	}
+	return strings.Contains(up, "-SEC-") || strings.Contains(up, "_SEC_") ||
+		strings.HasSuffix(up, "-SEC") || strings.HasSuffix(up, "_SEC")
+}
+
+func compactHasOpenSecurityFinding(items []findings.FindingItem) bool {
+	for _, item := range items {
+		cat := strings.ToLower(strings.TrimSpace(item.Category))
+		if cat != "open" && cat != "followup" {
+			continue
+		}
+		if compactIsSecurityBarField(item.Bar) ||
+			compactIsSecurityFindingID(item.ID) ||
+			strings.Contains(strings.ToLower(strings.TrimSpace(item.Summary)), "security") {
+			return true
+		}
+	}
+	return false
+}
+
+func compactReceiptHasKeptSecurityFindings(rec *sweepreceipt.SweepReceipt) bool {
+	if rec == nil {
+		return false
+	}
+	for _, st := range rec.Stamps {
+		if st.Pass != sweepreceipt.PassSecurityAudit {
+			continue
+		}
+		if st.Findings > 0 {
+			return true
+		}
+		tally := strings.TrimSpace(st.SeverityTally)
+		if tally != "" && tally != "0/0/0/0" {
+			return true
+		}
+	}
+	return false
+}
+
 // BuildCompactReminder assembles a concise post-compaction / session-start
 // workflow reminder (Hard Ban #4) containing live repository policy, git state,
 // sweep freeze/receipt status, open findings count, and mandatory re-read paths.
@@ -513,6 +598,7 @@ func BuildCompactReminder(
 
 	receiptStatus := ReceiptStatusMissing
 	securitySensitive := cfg.Bar.EffectiveSecurityAuditMode() == "always"
+	keptSecurityFindings := false
 	if preGit := buildCompactPreResolvedGit(ctx, storeRepo, gitTop, fullSHA, opts.BaseRef, cfg); preGit != nil {
 		if vRes, verr := sweepreceipt.VerifyReceipt(ctx, storeRepo, sweepreceipt.VerifyOptions{
 			BaseRef:        preGit.BaseRef,
@@ -524,6 +610,14 @@ func BuildCompactReminder(
 		}); verr == nil && vRes != nil {
 			if slices.Contains(vRes.RequiredReviewPasses, sweepreceipt.PassSecurityAudit) {
 				securitySensitive = true
+			}
+			if slices.Contains(vRes.FailedPasses, sweepreceipt.PassSecurityAudit) {
+				keptSecurityFindings = true
+			}
+			if !keptSecurityFindings && strings.TrimSpace(vRes.NonExemptTreeHash) != "" {
+				if rec, found, rerr := sweepreceipt.ReadReceipt(storeRepo, cfg.Mode, vRes.NonExemptTreeHash, resolveOpts); rerr == nil && found && compactReceiptHasKeptSecurityFindings(rec) {
+					keptSecurityFindings = true
+				}
 			}
 			switch {
 			case vRes.ZeroChangeExit:
@@ -543,7 +637,7 @@ func BuildCompactReminder(
 		if (cfg.Mode == config.ModeProject && cfg.Docs.Findings != "") ||
 			(cfg.Mode == config.ModeGlobal && cfg.Projectless.StateMode == "external") {
 			listOpts := findings.ListOptions{
-				StatusFilter: "open",
+				StatusFilter: "all",
 				HomeDir:      opts.HomeDir,
 			}
 			if branch != "" {
@@ -552,6 +646,9 @@ func BuildCompactReminder(
 			}
 			if listRes, lerr := findings.ListFindings(ctx, storeRepo, listOpts); lerr == nil && listRes != nil {
 				openFindingsCount = listRes.OpenCount
+				if !keptSecurityFindings && compactHasOpenSecurityFinding(listRes.Items) {
+					keptSecurityFindings = true
+				}
 			}
 		}
 	}
@@ -585,6 +682,7 @@ func BuildCompactReminder(
 		OpenFindings:          openFindingsCount,
 		SecurityAuditRequired: securitySensitive,
 		StrictProfile:         strings.EqualFold(strings.TrimSpace(cfg.Profile), "strict"),
+		KeptSecurityFindings:  keptSecurityFindings,
 	}, filteredTierMap, filterHarnesses)
 
 	syncCoordinatorAckLatch(ctx, storeRepo, gitTop != "", cfg, opts, event, coordRec)

@@ -1572,7 +1572,7 @@ func checkCoordinatorAckPending(
 	}
 	if input.antigravityFormat {
 		leadConvID := strings.TrimSpace(lookupEnv(opts.Env, "STEWARDKIT_LEAD_CONVERSATION_ID"))
-		if leadConvID != "" && strings.TrimSpace(input.ConversationID) != "" && strings.TrimSpace(input.ConversationID) != leadConvID {
+		if leadConvID != "" && strings.TrimSpace(input.ConversationID) != leadConvID {
 			return nil
 		}
 	}
@@ -4151,6 +4151,22 @@ func checkPreToolUseSubagentSpawn(
 	if err == nil && dec != nil && dec.Decision == GuardDecisionAllow {
 		for _, tel := range observedSpawns {
 			recordObservedSubagentSpawn(ctx, resolvedRoot, cfg, opts, tel)
+			bindingLine := formatVerifiedSpawnBinding(tel)
+			if bindingLine != "" {
+				alreadyPresent := false
+				for _, existing := range advisoryLines {
+					if existing == bindingLine || strings.Contains(existing, bindingLine) {
+						alreadyPresent = true
+						break
+					}
+				}
+				if !alreadyPresent {
+					appendAdvisory(bindingLine)
+				}
+			}
+		}
+		if len(advisoryLines) > 0 {
+			return allowGuardDecision(cfg.Mode, event, dec.Reason, strings.Join(advisoryLines, "\n"), dec.AllowOnceConsumed), nil
 		}
 	}
 	return dec, err

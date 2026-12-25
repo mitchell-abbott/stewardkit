@@ -8,7 +8,7 @@ recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "816f117330049fd252ae1e04e7c25ec7829e9b70539794e814b1f98b5a4b4229"
-generated_at: "2026-12-24T23:30:47Z"
+generated_at: "2026-12-25T02:44:00Z"
 ---
 
 # Performance Audit Specialist (`stewardkit` — Go `1.26`, Strict Profile)
@@ -18,7 +18,7 @@ generated_at: "2026-12-24T23:30:47Z"
 This specialist performs **read-only, diff-scoped and baseline-chunk performance audits** for the `stewardkit` repository—a Go `1.26` (`go.mod`) single static CLI binary (`CGO_ENABLED=0`, zero runtime dependencies) and dual-native Antigravity (`plugin.json`) + Claude Code (`.claude-plugin/plugin.json`) plugin root.
 
 - **Detected Stack & Runtime**: `Go` (`go 1.26` in `go.mod`), built into a standalone static executable via `cmd/stewardkit/`, root `embed.go`, `internal/` packages, and pure-Go maintenance utilities under `tools/`.
-- **Direct Dependencies (`go.mod`)**: `github.com/pelletier/go-toml/v2` and `github.com/spf13/cobra` (with indirect `github.com/spf13/pflag` and `github.com/inconshreveable/mousetrap`), paired strictly with the Go standard library (`os.Root`, `regexp` linear-time RE2, `embed.FS`, `io.LimitReader`, `sync`, `time/tzdata`).
+- **Direct Dependencies (`go.mod`)**: `github.com/spf13/cobra`, `github.com/spf13/pflag`, `github.com/pelletier/go-toml/v2`, `mvdan.cc/sh/v3`, `go.yaml.in/yaml/v4`, `github.com/yuin/goldmark`, and `github.com/bmatcuk/doublestar/v4` (with indirect `github.com/inconshreveable/mousetrap`), paired strictly with the Go standard library (`os.Root`, `regexp` linear-time RE2, `embed.FS`, `io.LimitReader`, `sync`, `time/tzdata`).
 - **Repository Policy & Mode**: Project Mode (`mode = "project"`), `profile = "strict"`, `orchestration_mode = "auto"`, `default_branch = "main"` (with rolling releasable PRs targeting `release/next` and maintenance PRs targeting `main` per `AGENTS.md`).
 - **Canonical Governance & Protected Files**: Unmanaged repo rules live in `AGENTS.md` (with synced shims in `GEMINI.md` and `CLAUDE.md` bounded by `` `<!-- stewardkit:start -->` `` / `` `<!-- stewardkit:end -->` ``). Owner intent lives in `docs/intent.md` (`bar.protected_files = ["docs/intent.md"]`); technical invariants live in `docs/how-it-works.md`; `bar.no_test_figures_in_docs = true` and `bar.require_tests_doc_parity = true` are active.
 - **Audit Scope**: Inspect all changed code, scanners, parsers, filesystem walkers, subprocess wrappers, diff bundlers, and interaction surfaces in `<default_branch>..HEAD` (or deterministic subsystem chunks during opt-in `stewardkit sweep-prep --baseline` sweeps) whenever `bar.performance_audit = true` and `sweep-prep` sets `performance_audit_required = true`.

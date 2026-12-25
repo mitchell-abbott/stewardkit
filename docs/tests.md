@@ -107,6 +107,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestSweepPrepBaselineRejectsForceVerifierAndForceReleaseAudit`: Verifies `sweep-prep --baseline` rejects `--force-verifier-audit` and `--force-release-audit` fail-closed across both `--json` and human output with actionable conflict error messages.
 - `TestUserConfigSetTierRedactsSecretsInHumanAndJSONOutput`: Verifies `user-config set-tier` redacts high-confidence credential tokens from both human table output and `--json` payloads before emission.
 - `TestCompactReminderFormatFallbackInlineTierMapSimplifyAndFallbackReasonCLI`: Verifies `hooks compact-reminder --format` `tier_map` filtering, `skills match --preset` inline `tier_map` and coordinator action rendering, `skills match --from-diff` `SimplifySensitive` `refactoring` routing, and `sweep-stamp` `--fallback-reason` enforcement and receipt persistence under `strict` profile with configured `tier_map`.
+- `TestSkillsMatchCoordinatorModelRoutingModesAndFindingsEscalationCLI`: Verifies `skills match` honors `coordinator_model_routing` (`advisory`, `auto`, and `off`) across `--preset` and `--from-diff` human and JSON outputs, and confirms `--from-diff` escalates `coordinator_recommendation` from open or security findings in `docs/findings.md` under `standard` profile.
 
 ### internal/cli/orchestration_mode_contract_test.go
 
@@ -250,6 +251,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestCheckNitsHygieneMalformedRows`: Verifies that `doctor`'s `nits_hygiene` check emits advisory warnings naming affected category files and line numbers when active nits tables contain malformed or truncated rows.
 - `TestCheckGlobalInstallDetectsStaleContentDrift`: Verifies that `checkGlobalInstall` passes on fresh copied or symlinked global harness installations, falls back to embedded `KitAssets` when checking consumer repositories without a local kit root, scans all complete dual-root harness directories, and emits an advisory warning listing sorted drifted files (`plugin.json`, `rules/AGENTS.md`, and managed skill files) with refresh guidance when copied global assets diverge.
 - `TestDoctorModelRoutingAndLegacySpecialistAdvisory`: Verifies `doctor`'s `specialists` check surfaces configured routing policy and harness tier-map summaries alongside a non-blocking advisory warning when legacy tailored specialists omit `recommended_model_tier` or `recommended_effort`, and confirms running `SyncRepoSpecialistsMetadata` backfills those fields and clears the warning.
+- `TestDoctorSpecialistsTailorMissingOffIncludesModelRoutingSummary`: Verifies `doctor`'s `specialists` check preserves configured `model_routing`, `coordinator_model_routing`, and `tier_map` summary tokens in its detail output when `tailor_missing = "off"` across fail, warn, and pass branches.
 
 ### internal/findings/findings_test.go
 
@@ -364,6 +366,8 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestBatch2AHarnessSessionStartAndMatchers`: Verifies Turn-zero `SessionStart` empty matchers and `--harness` flags across `claude`, `factory`, and other harness lifecycle hook specs, plus subagent spawn tool coverage in `gemini` and `kiro` tool hook matchers.
 - `TestBatch2ACompactReminderProfileActionsAndHints`: Verifies profile-calibrated `Coordinator Action` guidance, Turn-zero Hard Ban reminder wording, conditional `tier_map` and coordinator skill onboarding hints, and `Coordinator Tier Map Models` rendering when `tier_map` is configured.
 - `TestBuildCompactReminder_CoordinatorAckLatchC2`: Verifies `BuildCompactReminder` writes the external coordinator acknowledgment latch whenever pause-and-verify is required under the active profile (`strict` always, `standard` on escalated phases only) and skips latch creation under `light`, `off`, `single-agent`, excluded, or non-git modes.
+- `TestCompactReminder_CoordinatorModelRoutingActionMatrix`: Verifies `BuildCompactReminder` renders profile-calibrated `Coordinator Action` guidance for `coordinator_model_routing` across `off`, `auto`, and `advisory` under `light`, `standard`, and `strict` profiles, omitting the action line when `off`.
+- `TestBuildCompactReminder_KeptSecurityFindingsEscalation`: Verifies `BuildCompactReminder` escalates `coordinator_recommendation` under `standard` profile when a pending sweep receipt has a failed `security-audit` pass or when `docs/findings.md` holds a kept security finding even without open non-security count.
 
 ### internal/hooks/git_run_test.go
 
@@ -532,6 +536,7 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestResolveCoordinatorBindingReadOnlyFailClosedAndValidation`: Verifies `ResolveCoordinatorBindingReadOnly` and `probeExistingDomainReadOnly` fail closed without falling back to installed or cached coordinator skills on Gate E-poisoned, wrong-domain, below-floor, or symlinked repo coordinator files, while binding valid fresh cached coordinators and rejecting poisoned or TTL-expired cache entries.
 - `TestMatchSkillsForPresetLightProfileOmitsImplicitCoordinatorPause`: Verifies `MatchSkillsForPresetOrDomains` under the `light` profile omits implicit preset `coordinator` tailoring and pause requirements across `tailor_missing = "prompt"` and `tailor_missing = "off"` with `require_specialist_skills = true`, avoids bootstrapping `specialist-author`, and still populates read-only `CoordinatorRecommendation`.
 - `TestItem5CoordinatorEscalationSurfacesSubtreesAndStackDeps`: Verifies coordinator escalation to `flagship`/`high` on `compliance-review`, `incident-response`, `architect`, and `security-audit`, expanded release and verifier surface detectors, multi-subtree `architect` inference in single-language repos, and monorepo/AI-ML/data-engineering stack domain inference.
+- `TestAuditFixesVendorFrontmatterDuplicateTierAndPresetPhaseCoordinator`: Verifies Gate D rejects concrete vendor model names in YAML frontmatter with `vendor_model_name`, `InspectTailoredSkill` rejects duplicate `recommended_model_tier` and `recommended_effort` keys as `FreshnessInvalid`, and `MatchSkillsForPresetOrDomains` omits implicit `coordinator` from preset phases under `light` profile and `single-agent` mode.
 
 ### internal/skills/skills_test.go
 
@@ -645,6 +650,8 @@ Every Go unit, integration, and contract test in `stewardkit` paired with the ap
 - `TestPrepareSweepVerifierReleaseTierMapAndHarnessFilter`: Verifies `PrepareSweep` triggers `verifier` and `release-manager` required passes and Markdown sections on matching CLI and release diffs, renders coordinator recommendations, model/effort routing columns, stamp commands, and `--harness`-filtered `tier_map` tables, fails closed on unknown harnesses, and suppresses audit triggers and routing on zero-change exits.
 - `TestRenderCoordinatorCitationDynamicBacktickFence`: Verifies `renderCoordinatorRecommendationLines` uses dynamic CommonMark inline-code backtick fencing for both tailored and installed coordinator bindings whose names or paths contain embedded backticks.
 - `TestSweepPrepRound1OpenFindingsFreezeInlineTierMapAndSingleBaselineHeader`: Verifies initial-round `PrepareSweep` coordinator escalation on open findings and active sweep freeze, inline `tier_map` and `Min Floor` table rendering, profile-calibrated `Coordinator Action` output with optional onboarding hints, and single top-level Coordinator Binding and Tier Map headers in `RenderBaselineBundle`.
+- `TestRenderCoordinatorModelRoutingActionMatrix`: Verifies `RenderHandoffBundle`, `RenderBaselineBundle`, `RenderPreCommitBundle`, and `renderSimplifyScopeBundle` render consistent profile- and phase-calibrated `Coordinator Action` wording across `off`, `auto`, `advisory`, and default empty `coordinator_model_routing` settings.
+- `TestPrepareBaselineSweepSingleVsMultiChunkEscalation`: Verifies `PrepareBaselineSweep` keeps single-chunk baselines without security triggers in `routine` coordinator phase while escalating multi-chunk baselines with a multi-chunk reason under `standard` profile.
 
 ### internal/sweepreceipt/freeze_test.go
 

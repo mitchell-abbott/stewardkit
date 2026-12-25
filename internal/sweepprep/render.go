@@ -301,21 +301,38 @@ func formatInlineTierMapModelsMD(tierMapModels map[string][]string) string {
 	return strings.Join(parts, "; ")
 }
 
-func coordinatorActionGuidanceMD(profile, phase string) string {
+func coordinatorActionGuidanceMD(profile, phase, coordModelRouting string) string {
 	normProfile := strings.ToLower(strings.TrimSpace(profile))
 	if normProfile == "" {
 		normProfile = "standard"
 	}
-	switch normProfile {
-	case "strict":
-		return "If your active model/effort does not match the recommended tier/effort above, **pause and verify with the user** (stating current vs. recommended tier/effort and reason) before proceeding on both Turn 0 and phase escalation."
-	case "light":
-		return "State a concise 1-line self-recommendation noting current vs. recommended tier/effort (advisory only; never pause under `light` profile)."
-	default:
-		if strings.EqualFold(strings.TrimSpace(phase), "escalated") {
-			return "Phase escalated — if your active model/effort does not match the recommended tier/effort above, **pause and verify with the user** (stating current vs. recommended tier/effort and reason) before proceeding."
+	switch strings.ToLower(strings.TrimSpace(coordModelRouting)) {
+	case "off":
+		return ""
+	case "auto":
+		switch normProfile {
+		case "light":
+			return "State a concise 1-line model/effort note only (advisory only; never pause under `light` profile)."
+		case "strict":
+			return "Switch your active model/effort losslessly where natively supported by the harness (stating the reason) whenever your active model/effort does not match the recommended tier/effort above on Turn 0 or phase escalation; when native lossless self-switching is unavailable, degrade to **pausing and verifying with the user** (stating current vs. recommended tier/effort and reason) before proceeding."
+		default:
+			if strings.EqualFold(strings.TrimSpace(phase), "escalated") {
+				return "Phase escalated — switch your active model/effort losslessly where natively supported by the harness (stating the reason) when your active model/effort does not match the recommended tier/effort above; when native lossless self-switching is unavailable, degrade to **pausing and verifying with the user** (stating current vs. recommended tier/effort and reason) before proceeding."
+			}
+			return "Switch your active model/effort losslessly where natively supported by the harness (stating the reason) when helpful; when native lossless self-switching is unavailable, degrade to stating a concise 1-line self-recommendation on routine Turn 0 (and pausing and verifying with the user on phase escalation)."
 		}
-		return "State a concise 1-line self-recommendation noting current vs. recommended tier/effort on routine Turn 0 (pause and verify with the user on phase escalation)."
+	default:
+		switch normProfile {
+		case "strict":
+			return "If your active model/effort does not match the recommended tier/effort above, **pause and verify with the user** (stating current vs. recommended tier/effort and reason) before proceeding on both Turn 0 and phase escalation."
+		case "light":
+			return "State a concise 1-line self-recommendation noting current vs. recommended tier/effort (advisory only; never pause under `light` profile)."
+		default:
+			if strings.EqualFold(strings.TrimSpace(phase), "escalated") {
+				return "Phase escalated — if your active model/effort does not match the recommended tier/effort above, **pause and verify with the user** (stating current vs. recommended tier/effort and reason) before proceeding."
+			}
+			return "State a concise 1-line self-recommendation noting current vs. recommended tier/effort on routine Turn 0 (pause and verify with the user on phase escalation)."
+		}
 	}
 }
 
@@ -358,7 +375,9 @@ func renderCoordinatorRecommendationLines(sr *skills.DiffSkillRouting, profile s
 	if modelsText := formatInlineTierMapModelsMD(rec.TierMapModels); modelsText != "" {
 		out = append(out, fmt.Sprintf("- **Configured Coordinator Models (`tier_map`):** %s", modelsText))
 	}
-	out = append(out, fmt.Sprintf("- **Coordinator Action:** %s", coordinatorActionGuidanceMD(profile, rec.Phase)))
+	if actionGuidance := coordinatorActionGuidanceMD(profile, rec.Phase, sr.CoordinatorModelRouting); actionGuidance != "" {
+		out = append(out, fmt.Sprintf("- **Coordinator Action:** %s", actionGuidance))
+	}
 	if len(rec.TierMapModels) == 0 && len(sr.TierMap) == 0 {
 		out = append(out, "- **Optional Model Mapping:** `specialists.tier_map` is not configured (optional); map abstract tiers to your preferred harness models anytime via `stewardkit user-config set-tier --harness <id> --tier <tier> --model <model>`.")
 	}

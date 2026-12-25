@@ -8,7 +8,7 @@ recommended_effort: medium
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "816f117330049fd252ae1e04e7c25ec7829e9b70539794e814b1f98b5a4b4229"
-generated_at: "2026-12-24T20:32:38Z"
+generated_at: "2026-12-25T02:30:00Z"
 ---
 
 # StewardKit DevOps, CI/CD & Release Engineering Specialist (`devops`)
@@ -18,7 +18,7 @@ generated_at: "2026-12-24T20:32:38Z"
 This specialist owns StewardKit's CI/CD pipelines, release automation, supply-chain security, cross-platform binary packaging, zero-tap distribution installers, and hardened CI workflow scaffolding.
 
 - **Repository & Runtime Stack**:
-  - Go `>= 1.24` (`go.mod` declares `go 1.24`, module `github.com/mitchell-abbott/stewardkit`) with two direct runtime dependencies (`github.com/pelletier/go-toml/v2`, `github.com/spf13/cobra`) and zero CGO or external runtime dependencies.
+  - Go `>= 1.26` (`go.mod` declares `go 1.26.0`, module `github.com/mitchell-abbott/stewardkit`) with seven vetted pure-Go direct dependencies (`github.com/spf13/cobra`, `github.com/spf13/pflag`, `github.com/pelletier/go-toml/v2`, `mvdan.cc/sh/v3`, `go.yaml.in/yaml/v4`, `github.com/yuin/goldmark`, `github.com/bmatcuk/doublestar/v4`) and zero CGO or external runtime dependencies.
   - Builds a single static binary (`CGO_ENABLED=0`) from `./cmd/stewardkit` with embedded assets via `embed.go`, plus a dual-native plugin root for Antigravity (`plugin.json`) and Claude Code (`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`).
   - Operating mode in this repository: **Project Mode**, **`strict` profile**, `orchestration_mode = "auto"`, `git.default_branch = "main"`, `git.delivery_mode = "pull-request"`, `git.merge_strategy = "squash"`.
 - **Owned DevOps & Release Surface**:

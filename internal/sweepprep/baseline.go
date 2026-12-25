@@ -815,7 +815,7 @@ func enrichBaselineChunksAndAudits(
 				IncludeTriage:        false,
 				IncludeCoordinator:   cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
 				CoordinatorSignals: skills.CoordinatorEscalationSignals{
-					IsBaseline:            true,
+					IsBaseline:            len(rawChunks) > 1,
 					SecurityAuditRequired: chunkSecRequired,
 					StrictProfile:         cfg.Profile == "strict",
 				},

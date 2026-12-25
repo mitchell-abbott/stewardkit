@@ -1671,6 +1671,11 @@ func MatchSkillsForDomains(
 		len(tailorRequired),
 	)
 
+	coordModelRouting := ""
+	if opts.Config != nil {
+		coordModelRouting = strings.TrimSpace(opts.Config.Specialists.CoordinatorModelRouting)
+	}
+
 	return DiffSkillRouting{
 		Domains:                      domainMatches,
 		UnmatchedDomains:             unmatched,
@@ -1684,6 +1689,7 @@ func MatchSkillsForDomains(
 		MinMatchScore:                policy.minMatchScore,
 		TailorRequiredDomains:        tailorRequired,
 		CoordinatorRecommendation:    coordRec,
+		CoordinatorModelRouting:      coordModelRouting,
 		TierMap:                      filteredTierMap,
 	}, nil
 }

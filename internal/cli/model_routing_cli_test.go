@@ -782,3 +782,167 @@ func TestCompactReminderFormatFallbackInlineTierMapSimplifyAndFallbackReasonCLI(
 		}
 	})
 }
+
+func TestSkillsMatchCoordinatorModelRoutingModesAndFindingsEscalationCLI(t *testing.T) {
+	t.Parallel()
+
+	// F1: coordinator_model_routing = "advisory" | "auto" | "off" on skills match --preset and --from-diff.
+	t.Run("f1_coordinator_model_routing_modes", func(t *testing.T) {
+		for _, tc := range []struct {
+			mode           string
+			wantActionSub  string
+			omitActionLine bool
+		}{
+			{mode: "advisory", wantActionSub: "pause and verify"},
+			{mode: "auto", wantActionSub: "switch model/effort losslessly where natively supported"},
+			{mode: "off", omitActionLine: true},
+		} {
+			t.Run(tc.mode, func(t *testing.T) {
+				repo := t.TempDir()
+				home := t.TempDir()
+				cacheDir := t.TempDir()
+
+				writeFixtureFile(t, repo, "go.mod", "module example.com/coordmode\n\ngo 1.24.0\n")
+				writeFixtureFile(t, repo, "docs/intent.md", "# Intent\n")
+				writeFixtureFile(t, repo, ".stewardkit.toml", "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\norchestration_mode = \"subagents\"\nharnesses = [\"claude\"]\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n\n[stewardkit.specialists]\ncoordinator_model_routing = \""+tc.mode+"\"\n")
+				writeFixtureFile(t, repo, "app.go", "package app\n")
+				initGitFixture(t, repo, "main")
+				runGitFixture(t, repo, "add", "-A")
+				runGitFixture(t, repo, "commit", "-m", "init")
+				runGitFixture(t, repo, "checkout", "-b", "feat/coord-mode")
+				writeFixtureFile(t, repo, "app.go", "package app\nfunc Hi() string { return \"hi\" }\n")
+				runGitFixture(t, repo, "add", "app.go")
+				runGitFixture(t, repo, "commit", "-m", "feat: hi")
+
+				// 1. --preset human + JSON
+				code, presetHuman, presetErr := runCLI(t, nil, "skills", "match", "--preset", "arena", "--repo", repo, "--cache-dir", cacheDir, "--home", home)
+				if code != 0 && code != cli.ExitCodePauseRequired {
+					t.Fatalf("preset human (%s) failed (%d): out=%s err=%s", tc.mode, code, presetHuman, presetErr)
+				}
+				if tc.omitActionLine {
+					if strings.Contains(presetHuman, "ACTION") || strings.Contains(presetHuman, "Coordinator Action:") {
+						t.Errorf("F1 (%s) preset human should omit ACTION coordinator row:\n%s", tc.mode, presetHuman)
+					}
+				} else if !strings.Contains(presetHuman, tc.wantActionSub) {
+					t.Errorf("F1 (%s) preset human missing %q:\n%s", tc.mode, tc.wantActionSub, presetHuman)
+				}
+
+				code, presetJSON, presetJErr := runCLI(t, nil, "skills", "match", "--preset", "arena", "--repo", repo, "--cache-dir", cacheDir, "--home", home, "--json")
+				if code != 0 && code != cli.ExitCodePauseRequired {
+					t.Fatalf("preset json (%s) failed (%d): out=%s err=%s", tc.mode, code, presetJSON, presetJErr)
+				}
+				if !strings.Contains(presetJSON, `"coordinator_model_routing": "`+tc.mode+`"`) {
+					t.Errorf("F1 (%s) preset JSON missing coordinator_model_routing:\n%s", tc.mode, presetJSON)
+				}
+
+				// 2. --from-diff human + JSON
+				code, diffHuman, diffErr := runCLI(t, nil, "skills", "match", "--from-diff", "--base", "main", "--repo", repo, "--cache-dir", cacheDir, "--home", home)
+				if code != 0 && code != cli.ExitCodePauseRequired {
+					t.Fatalf("from-diff human (%s) failed (%d): out=%s err=%s", tc.mode, code, diffHuman, diffErr)
+				}
+				if tc.omitActionLine {
+					if strings.Contains(diffHuman, "ACTION") || strings.Contains(diffHuman, "Coordinator Action:") {
+						t.Errorf("F1 (%s) from-diff human should omit ACTION coordinator row:\n%s", tc.mode, diffHuman)
+					}
+				} else if !strings.Contains(diffHuman, tc.wantActionSub) {
+					t.Errorf("F1 (%s) from-diff human missing %q:\n%s", tc.mode, tc.wantActionSub, diffHuman)
+				}
+
+				code, diffJSON, diffJErr := runCLI(t, nil, "skills", "match", "--from-diff", "--base", "main", "--repo", repo, "--cache-dir", cacheDir, "--home", home, "--json")
+				if code != 0 && code != cli.ExitCodePauseRequired {
+					t.Fatalf("from-diff json (%s) failed (%d): out=%s err=%s", tc.mode, code, diffJSON, diffJErr)
+				}
+				if !strings.Contains(diffJSON, `"coordinator_model_routing": "`+tc.mode+`"`) {
+					t.Errorf("F1 (%s) from-diff JSON missing coordinator_model_routing:\n%s", tc.mode, diffJSON)
+				}
+			})
+		}
+	})
+
+	// F5: skills match --from-diff --prev-sha <sha> queries docs/findings.md and escalates under standard profile.
+	t.Run("f5_from_diff_queries_open_findings_for_escalation", func(t *testing.T) {
+		repo := t.TempDir()
+		home := t.TempDir()
+		cacheDir := t.TempDir()
+
+		writeFixtureFile(t, repo, "go.mod", "module example.com/f5demo\n\ngo 1.24.0\n")
+		writeFixtureFile(t, repo, "docs/intent.md", "# Intent\n")
+		writeFixtureFile(t, repo, ".stewardkit.toml", "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\norchestration_mode = \"subagents\"\nharnesses = [\"claude\"]\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n")
+		writeFixtureFile(t, repo, "app.go", "package app\n")
+		initGitFixture(t, repo, "main")
+		runGitFixture(t, repo, "add", "-A")
+		runGitFixture(t, repo, "commit", "-m", "init")
+
+		runGitFixture(t, repo, "checkout", "-b", "feat/f5-findings")
+		writeFixtureFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
+		runGitFixture(t, repo, "add", "app.go")
+		runGitFixture(t, repo, "commit", "-m", "feat: run")
+
+		// Seed docs/findings.md with an open finding in the canonical ledger table format.
+		findingsMD := "# Findings & Sweep Log\n\n## Active Branch Steps & Kept Findings\n\n" +
+			"| ID | Triage | Bar | Status | Summary |\n" +
+			"| --- | --- | --- | --- | --- |\n" +
+			"| `F-1` | Keep | Bar #1 | Open | Off-by-one in app.go |\n"
+		writeFixtureFile(t, repo, "docs/findings.md", findingsMD)
+
+		code, matchJSON, matchErr := runCLI(t, nil,
+			"skills", "match",
+			"--from-diff",
+			"--base", "main",
+			"--prev-sha", "abc1234",
+			"--repo", repo,
+			"--cache-dir", cacheDir,
+			"--home", home,
+			"--json",
+		)
+		if code != 0 && code != cli.ExitCodePauseRequired {
+			t.Fatalf("F5 skills match --from-diff failed (%d): out=%s err=%s", code, matchJSON, matchErr)
+		}
+		var payload struct {
+			CoordinatorRecommendation *struct {
+				Phase  string `json:"phase"`
+				Tier   string `json:"tier"`
+				Effort string `json:"effort"`
+				Reason string `json:"reason"`
+			} `json:"coordinator_recommendation"`
+		}
+		if err := json.Unmarshal([]byte(matchJSON), &payload); err != nil {
+			t.Fatalf("F5 unmarshal JSON: %v\n%s", err, matchJSON)
+		}
+		if payload.CoordinatorRecommendation == nil || payload.CoordinatorRecommendation.Phase != "escalated" {
+			t.Fatalf("F5: expected escalated coordinator_recommendation from open findings in docs/findings.md, got %+v", payload.CoordinatorRecommendation)
+		}
+
+		// Also verify security finding in docs/findings.md sets KeptSecurityFindings automatically even without --prev-sha.
+		secFindingsMD := "# Findings & Sweep Log\n\n## Active Branch Steps & Kept Findings\n\n" +
+			"| ID | Triage | Bar | Status | Summary |\n" +
+			"| --- | --- | --- | --- | --- |\n" +
+			"| `SEC-1` | Keep | Bar #3 (High) | Open | Missing root confinement |\n"
+		writeFixtureFile(t, repo, "docs/findings.md", secFindingsMD)
+
+		code, secJSON, secErr := runCLI(t, nil,
+			"skills", "match",
+			"--from-diff",
+			"--base", "main",
+			"--repo", repo,
+			"--cache-dir", cacheDir,
+			"--home", home,
+			"--json",
+		)
+		if code != 0 && code != cli.ExitCodePauseRequired {
+			t.Fatalf("F5 security skills match --from-diff failed (%d): out=%s err=%s", code, secJSON, secErr)
+		}
+		var secPayload struct {
+			CoordinatorRecommendation *struct {
+				Phase  string `json:"phase"`
+				Reason string `json:"reason"`
+			} `json:"coordinator_recommendation"`
+		}
+		if err := json.Unmarshal([]byte(secJSON), &secPayload); err != nil {
+			t.Fatalf("F5 security unmarshal JSON: %v\n%s", err, secJSON)
+		}
+		if secPayload.CoordinatorRecommendation == nil || secPayload.CoordinatorRecommendation.Phase != "escalated" || !strings.Contains(secPayload.CoordinatorRecommendation.Reason, "security") {
+			t.Fatalf("F5: expected security-escalated coordinator_recommendation from open security finding, got %+v", secPayload.CoordinatorRecommendation)
+		}
+	})
+}

@@ -3958,3 +3958,110 @@ flagship = "opus"
 		t.Errorf("expected PASS without missing model meta advisory after sync-metadata, got OK=%v spec=%+v", repAfter.OK, specAfter)
 	}
 }
+
+func TestDoctorSpecialistsTailorMissingOffIncludesModelRoutingSummary(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name                    string
+		requireSpecialistSkills bool
+		catalog                 string
+		allowMissing            bool
+		wantStatus              string
+	}{
+		{
+			name:                    "require_skills_fail",
+			requireSpecialistSkills: true,
+			catalog:                 "example/catalog",
+			allowMissing:            false,
+			wantStatus:              checks.StatusFail,
+		},
+		{
+			name:                    "require_skills_allowed_warn",
+			requireSpecialistSkills: true,
+			catalog:                 "example/catalog",
+			allowMissing:            true,
+			wantStatus:              checks.StatusWarn,
+		},
+		{
+			name:                    "recommended_catalog_warn",
+			requireSpecialistSkills: false,
+			catalog:                 "example/catalog",
+			allowMissing:            false,
+			wantStatus:              checks.StatusWarn,
+		},
+		{
+			name:                    "catalog_disabled_pass",
+			requireSpecialistSkills: false,
+			catalog:                 "",
+			allowMissing:            false,
+			wantStatus:              checks.StatusPass,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmp, kit, home, env := setupDoctorClaudeHomeWithXDG(t)
+			repo := filepath.Join(tmp, "repo")
+			if err := os.MkdirAll(repo, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			mustWriteFile(t, filepath.Join(repo, "AGENTS.md"), "# Rules\n")
+			tomlBody := fmt.Sprintf(`[stewardkit]
+schema_version = 1
+profile = "standard"
+harnesses = ["claude"]
+require_specialist_skills = %v
+recommended_specialist_catalog = %q
+
+[stewardkit.bar]
+require_tests_doc_parity = false
+
+[stewardkit.hygiene]
+min_free_disk_gb = 0
+
+[stewardkit.specialists]
+tailor_missing = "off"
+`, tc.requireSpecialistSkills, tc.catalog)
+			mustWriteFile(t, filepath.Join(repo, ".stewardkit.toml"), tomlBody)
+			if _, err := installer.SyncRepo(context.Background(), repo, installer.SyncOptions{}); err != nil {
+				t.Fatalf("SyncRepo: %v", err)
+			}
+			initGitRepo(t, repo, "feat/doctor-tailor-off", "main")
+			mustWriteFile(t, filepath.Join(repo, ".stewardkit.local.toml"), `[stewardkit.specialists]
+model_routing = "recommended"
+coordinator_model_routing = "auto"
+
+[stewardkit.specialists.tier_map.claude]
+flagship = "opus"
+`)
+
+			now := time.Now().UTC().Truncate(time.Second)
+			rep, err := RunDoctor(context.Background(), repo, DoctorOptions{
+				HomeDir:                 home,
+				KitRoot:                 kit,
+				DiskUsageFn:             ampleDisk,
+				CacheDirOverride:        filepath.Join(tmp, "cache"),
+				AllowMissingSpecialists: tc.allowMissing,
+				Now:                     &now,
+				Env:                     env,
+			})
+			if err != nil {
+				t.Fatalf("RunDoctor: %v", err)
+			}
+			spec := findCheck(t, rep.Checks, "specialists")
+			if spec.Status != tc.wantStatus {
+				t.Fatalf("specialists status = %q, want %q (detail=%q)", spec.Status, tc.wantStatus, spec.Detail)
+			}
+			for _, want := range []string{
+				"model_routing=recommended",
+				"coordinator_model_routing=auto",
+				"tier_map=[claude]",
+			} {
+				if !strings.Contains(spec.Detail, want) {
+					t.Errorf("F6 (%s): specialists detail missing %q: %q", tc.name, want, spec.Detail)
+				}
+			}
+		})
+	}
+}

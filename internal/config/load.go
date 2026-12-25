@@ -598,11 +598,7 @@ func inspectUserConfigPathWithDiagnostic(ucFile string) (bool, string, string, e
 		if errors.Is(resolveErr, os.ErrPermission) && !errors.Is(resolveErr, fsutil.ErrSymlinkLoop) {
 			if _, lerr := os.Lstat(ucFile); errors.Is(lerr, os.ErrNotExist) {
 				if _, perr := os.Lstat(rawParent); errors.Is(perr, os.ErrNotExist) {
-					warn := fmt.Sprintf(
-						"user_config_inaccessible: unable to inspect %s (%s); personal settings such as specialists.tier_map may be hidden by sandbox permissions",
-						prescreens.RedactSecretsInText(ucFile),
-						prescreens.RedactSecretsInText(resolveErr.Error()),
-					)
+					warn := "user_config_inaccessible: unable to inspect user config path (permission denied); personal settings such as specialists.tier_map may be hidden by sandbox permissions"
 					return false, "", warn, nil
 				}
 			}
@@ -643,12 +639,7 @@ func inspectUserConfigPathWithDiagnostic(ucFile string) (bool, string, string, e
 			// Sandboxed macOS environments (Seatbelt) can return EPERM when walking
 			// above an absent stewardkit/ dir onto a protected ancestor like ~/.config.
 			if cur != immediateParent && errors.Is(lerr, os.ErrPermission) {
-				warn := fmt.Sprintf(
-					"user_config_inaccessible: unable to inspect ancestor %s for %s (%s); personal settings such as specialists.tier_map may be hidden by sandbox permissions",
-					prescreens.RedactSecretsInText(cur),
-					prescreens.RedactSecretsInText(ucFile),
-					prescreens.RedactSecretsInText(lerr.Error()),
-				)
+				warn := "user_config_inaccessible: unable to inspect user config ancestor directory (permission denied); personal settings such as specialists.tier_map may be hidden by sandbox permissions"
 				return false, "", warn, nil
 			}
 			return false, "", "", wrapConfigError(
@@ -730,10 +721,9 @@ func detectMaskedUserConfigWarning(opts ResolveOptions) string {
 		return ""
 	}
 	return fmt.Sprintf(
-		"user_config_masked: XDG_CONFIG_HOME (%s) points to a temporary directory containing no stewardkit/%s while home directory (%s) is set; personal settings such as specialists.tier_map may be hidden",
+		"user_config_masked: XDG_CONFIG_HOME (%s) points to a temporary directory containing no stewardkit/%s while HOME is set; personal settings such as specialists.tier_map may be hidden",
 		prescreens.RedactSecretsInText(base),
 		UserConfigFilename,
-		prescreens.RedactSecretsInText(homePath),
 	)
 }
 

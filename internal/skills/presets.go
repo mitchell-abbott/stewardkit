@@ -1296,6 +1296,7 @@ type PresetMatchResult struct {
 	HarnessesScanned             []string                         `json:"harnesses_scanned"`
 	Warnings                     []string                         `json:"warnings"`
 	CoordinatorRecommendation    *CoordinatorRecommendation       `json:"coordinator_recommendation,omitempty"`
+	CoordinatorModelRouting      string                           `json:"coordinator_model_routing,omitempty"`
 	Domains                      []DomainSkillMatchJSON           `json:"domains"`
 	UnmatchedDomains             []string                         `json:"unmatched_domains"`
 	RequireSpecialistSkills      bool                             `json:"require_specialist_skills"`
@@ -1342,6 +1343,7 @@ func (r PresetMatchResult) RedactedCopy() PresetMatchResult {
 		HarnessesScanned:             prescreens.RedactStringSlice(r.HarnessesScanned),
 		Warnings:                     prescreens.RedactStringSlice(r.Warnings),
 		CoordinatorRecommendation:    coord,
+		CoordinatorModelRouting:      prescreens.RedactSecretsInText(r.CoordinatorModelRouting),
 		Domains:                      domains,
 		UnmatchedDomains:             prescreens.RedactStringSlice(r.UnmatchedDomains),
 		RequireSpecialistSkills:      r.RequireSpecialistSkills,
@@ -1608,6 +1610,18 @@ func MatchSkillsForPresetOrDomains(
 	// tailor_required_domains, bootstraps specialist-author, or triggers a pause,
 	// while MatchSkillsForDomains still resolves CoordinatorRecommendation read-only.
 	omitImplicitCoordinator := (cfg.Profile == "light" || cfg.OrchestrationMode == "single-agent") && !slices.Contains(explicitDomains, "coordinator")
+	if omitImplicitCoordinator {
+		for i := range phases {
+			filtered := make([]string, 0, len(phases[i].Domains))
+			for _, d := range phases[i].Domains {
+				if d == "coordinator" {
+					continue
+				}
+				filtered = append(filtered, d)
+			}
+			phases[i].Domains = filtered
+		}
+	}
 	inferred := make([]InferredDomain, 0, len(crewDomains))
 	for _, dom := range crewDomains {
 		if dom == "coordinator" && omitImplicitCoordinator {
@@ -1676,6 +1690,7 @@ func MatchSkillsForPresetOrDomains(
 		HarnessesScanned:             nonNilStrings(inventory.HarnessesScanned),
 		Warnings:                     redactRoutingStrings(warnings),
 		CoordinatorRecommendation:    rj.CoordinatorRecommendation,
+		CoordinatorModelRouting:      strings.TrimSpace(cfg.Specialists.CoordinatorModelRouting),
 		Domains:                      rj.Domains,
 		UnmatchedDomains:             rj.UnmatchedDomains,
 		RequireSpecialistSkills:      rj.RequireSpecialistSkills,
