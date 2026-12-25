@@ -207,6 +207,7 @@ var (
 		"release-manager":    true,
 		"researcher":         true,
 		"architect":          true,
+		"auditor":            true,
 		"product-owner":      true,
 		"business-analyst":   true,
 		"compliance-privacy": true,
@@ -215,9 +216,9 @@ var (
 		"data-analyst":       true,
 	}
 
-	// HardBlockerRequiredDomains lists the 12 canonical engineering, lead, planning,
-	// review, authoring, debugging, and verification domains whose Markdown bodies
-	// MUST mirror every `(Hard Blocker)` heading declared in AGENTS.md.
+	// HardBlockerRequiredDomains lists the 13 canonical engineering, lead, planning,
+	// review, authoring, debugging, auditing, and verification domains whose Markdown
+	// bodies MUST mirror every `(Hard Blocker)` heading declared in AGENTS.md.
 	HardBlockerRequiredDomains = map[string]bool{
 		"backend":           true,
 		"systems-cli":       true,
@@ -231,6 +232,7 @@ var (
 		"triage":            true,
 		"refactoring":       true,
 		"testing":           true,
+		"auditor":           true,
 	}
 
 	// Required and canonical optional metadata keys that must be lowercase and unique in frontmatter.

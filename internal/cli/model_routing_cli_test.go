@@ -291,7 +291,7 @@ func TestSkillsBlueprintsPresetMatchSweepStampAndCompactReminderCLI(t *testing.T
 		t.Fatalf("user-config set-tier antigravity: %s", errOut)
 	}
 
-	// 1. skills blueprints --json returns all 37 canonical blueprints.
+	// 1. skills blueprints --json returns all 38 canonical blueprints.
 	code, bpJSON, errOut := runCLI(t, nil, "skills", "blueprints", "--repo", repo, "--cache-dir", cacheDir, "--home", home, "--json")
 	if code != 0 {
 		t.Fatalf("skills blueprints --json failed (%d): out=%s err=%s", code, bpJSON, errOut)
@@ -300,16 +300,111 @@ func TestSkillsBlueprintsPresetMatchSweepStampAndCompactReminderCLI(t *testing.T
 		OK         bool `json:"ok"`
 		Count      int  `json:"count"`
 		Blueprints []struct {
-			Domain string `json:"domain"`
-			Kind   string `json:"kind"`
-			Status string `json:"status"`
+			Domain               string `json:"domain"`
+			Kind                 string `json:"kind"`
+			Role                 string `json:"role"`
+			WriteAuthority       string `json:"write_authority"`
+			RecommendedModelTier string `json:"recommended_model_tier"`
+			RecommendedEffort    string `json:"recommended_effort"`
+			MinModelTier         string `json:"min_model_tier"`
+			MinEffort            string `json:"min_effort"`
+			Status               string `json:"status"`
 		} `json:"blueprints"`
 	}
 	if err := json.Unmarshal([]byte(bpJSON), &bpResp); err != nil {
 		t.Fatalf("unmarshal skills blueprints: %v\n%s", err, bpJSON)
 	}
-	if !bpResp.OK || bpResp.Count != 37 || len(bpResp.Blueprints) != 37 {
-		t.Errorf("skills blueprints count = %d (len=%d), want 37", bpResp.Count, len(bpResp.Blueprints))
+	if !bpResp.OK || bpResp.Count != 38 || len(bpResp.Blueprints) != 38 {
+		t.Errorf("skills blueprints count = %d (len=%d), want 38", bpResp.Count, len(bpResp.Blueprints))
+	}
+
+	// --kind role returns exact 15 role domains including auditor with tier/authority contract.
+	code, roleJSON, _ := runCLI(t, nil, "skills", "blueprints", "--repo", repo, "--kind", "role", "--cache-dir", cacheDir, "--home", home, "--json")
+	if code != 0 {
+		t.Fatalf("skills blueprints --kind role failed (%d): %s", code, roleJSON)
+	}
+	var roleResp struct {
+		OK         bool `json:"ok"`
+		Count      int  `json:"count"`
+		Blueprints []struct {
+			Domain               string `json:"domain"`
+			Kind                 string `json:"kind"`
+			Role                 string `json:"role"`
+			WriteAuthority       string `json:"write_authority"`
+			RecommendedModelTier string `json:"recommended_model_tier"`
+			RecommendedEffort    string `json:"recommended_effort"`
+			MinModelTier         string `json:"min_model_tier"`
+			MinEffort            string `json:"min_effort"`
+		} `json:"blueprints"`
+	}
+	if err := json.Unmarshal([]byte(roleJSON), &roleResp); err != nil {
+		t.Fatalf("unmarshal skills blueprints --kind role: %v\n%s", err, roleJSON)
+	}
+	if !roleResp.OK || roleResp.Count != 15 || len(roleResp.Blueprints) != 15 {
+		t.Errorf("skills blueprints --kind role count = %d (len=%d), want 15", roleResp.Count, len(roleResp.Blueprints))
+	}
+	foundAuditor := false
+	for _, b := range roleResp.Blueprints {
+		if b.Domain == "auditor" {
+			foundAuditor = true
+			if b.Kind != "role" || b.Role != "delegate" || b.WriteAuthority != "scratchpad-propose" ||
+				b.RecommendedModelTier != "frontier" || b.RecommendedEffort != "high" ||
+				b.MinModelTier != "flagship" || b.MinEffort != "high" {
+				t.Errorf("auditor blueprint metadata mismatch: %+v", b)
+			}
+		}
+	}
+	if !foundAuditor {
+		t.Errorf("skills blueprints --kind role missing auditor: %s", roleJSON)
+	}
+
+	// Explicit --domain auditor escalates coordinator recommendation and reports frontier/high baseline.
+	code, audMatchJSON, audMatchErr := runCLI(t, nil,
+		"skills", "match",
+		"--domain", "auditor",
+		"--harness", "antigravity",
+		"--repo", repo,
+		"--cache-dir", cacheDir,
+		"--home", home,
+		"--json",
+	)
+	if code != 0 {
+		t.Fatalf("skills match --domain auditor failed (%d): out=%s err=%s", code, audMatchJSON, audMatchErr)
+	}
+	var audMatch struct {
+		OK                        bool `json:"ok"`
+		CoordinatorRecommendation struct {
+			Phase  string `json:"phase"`
+			Tier   string `json:"tier"`
+			Effort string `json:"effort"`
+		} `json:"coordinator_recommendation"`
+		Domains []struct {
+			Domain               string `json:"domain"`
+			Role                 string `json:"role"`
+			WriteAuthority       string `json:"write_authority"`
+			RecommendedModelTier string `json:"recommended_model_tier"`
+			RecommendedEffort    string `json:"recommended_effort"`
+		} `json:"domains"`
+	}
+	if err := json.Unmarshal([]byte(audMatchJSON), &audMatch); err != nil {
+		t.Fatalf("unmarshal skills match --domain auditor: %v\n%s", err, audMatchJSON)
+	}
+	if !audMatch.OK || audMatch.CoordinatorRecommendation.Phase != "escalated" ||
+		audMatch.CoordinatorRecommendation.Tier != "flagship" || audMatch.CoordinatorRecommendation.Effort != "high" {
+		t.Errorf("skills match --domain auditor coordinator_recommendation = %+v, want escalated flagship/high", audMatch.CoordinatorRecommendation)
+	}
+	foundAudMatch := false
+	for _, d := range audMatch.Domains {
+		if d.Domain == "auditor" {
+			foundAudMatch = true
+			if d.Role != "delegate" || d.WriteAuthority != "scratchpad-propose" ||
+				d.RecommendedModelTier != "frontier" || d.RecommendedEffort != "high" {
+				t.Errorf("skills match --domain auditor tier metadata mismatch: %+v", d)
+			}
+		}
+	}
+	if !foundAudMatch {
+		t.Errorf("skills match --domain auditor missing auditor domain: %s", audMatchJSON)
 	}
 
 	// --kind sdlc returns exact 8 SDLC domains.

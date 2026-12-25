@@ -1032,7 +1032,7 @@ type ListBlueprintsOptions struct {
 	Now              *time.Time
 }
 
-// ListBlueprints lists all 37 canonical blueprints (optionally filtered by kind
+// ListBlueprints lists all 38 canonical blueprints (optionally filtered by kind
 // `role`|`stack`|`sdlc`) along with live 5-state repository resolution status
 // (`repo` | `installed` | `cache` | `invalid` | `blueprint_only`).
 // Fails closed on unknown kind, nonexistent repository directory, and ModeExcluded.
@@ -1366,7 +1366,7 @@ func (r PresetMatchResult) MarshalJSON() ([]byte, error) {
 }
 
 // NormalizeRequestedDomains validates, deduplicates (preserving order), and
-// bounds explicit `--domain` slugs (rejecting empty/blank tokens and > 37 items).
+// bounds explicit `--domain` slugs (rejecting empty/blank tokens and > 38 items).
 func NormalizeRequestedDomains(rawDomains []string) ([]string, error) {
 	if len(rawDomains) == 0 {
 		return []string{}, nil
@@ -1638,11 +1638,12 @@ func MatchSkillsForPresetOrDomains(
 	isHighStakesPreset := hasPreset && (preset.Name == "compliance-review" || preset.Name == "incident-response")
 	hasExplicitArchitect := slices.Contains(explicitDomains, "architect")
 	hasExplicitSecurity := slices.Contains(explicitDomains, "security-audit")
+	hasExplicitAuditor := slices.Contains(explicitDomains, "auditor")
 	routing, err := MatchSkillsForDomains(inferred, inventory, MatchFromPathsOptions{
 		IncludeCoordinator: cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
 		CoordinatorSignals: CoordinatorEscalationSignals{
 			IsPlanning:         isPlanningPreset || hasExplicitArchitect,
-			HighStakesWorkflow: isHighStakesPreset || hasExplicitSecurity,
+			HighStakesWorkflow: isHighStakesPreset || hasExplicitSecurity || hasExplicitAuditor,
 			StrictProfile:      cfg.Profile == "strict",
 		},
 		Harnesses:        opts.Harnesses,

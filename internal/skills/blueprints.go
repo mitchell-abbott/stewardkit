@@ -27,10 +27,10 @@ var RequiredTailoredSections = []string{
 	"Workflow & Bar Guardrails",
 }
 
-// CanonicalDomains lists all 37 built-in specialist domains:
-// 14 workflow roles + 15 technical stack/craft domains + 8 non-coding SDLC domains.
+// CanonicalDomains lists all 38 built-in specialist domains:
+// 15 workflow roles + 15 technical stack/craft domains + 8 non-coding SDLC domains.
 var CanonicalDomains = []string{
-	// 14 Workflow Roles
+	// 15 Workflow Roles
 	"coordinator",
 	"code-review",
 	"security-audit",
@@ -45,6 +45,7 @@ var CanonicalDomains = []string{
 	"researcher",
 	"documentation",
 	"git-workflow",
+	"auditor",
 	// 15 Stack / Craft Domains
 	"systems-cli",
 	"ai-ml",
@@ -838,7 +839,7 @@ func DefaultModelRecommendation(domain string) (tier, effort string) {
 	return bp.RecommendedModelTier, bp.RecommendedEffort
 }
 
-// IsCanonicalDomain reports whether domain is one of StewardKit's 37 built-in canonical domains.
+// IsCanonicalDomain reports whether domain is one of StewardKit's 38 built-in canonical domains.
 func IsCanonicalDomain(domain string) bool {
 	norm := strings.ToLower(strings.TrimSpace(domain))
 	_, ok := canonicalBlueprints[norm]
