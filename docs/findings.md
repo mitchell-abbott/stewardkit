@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `feat/sdlc-specialists-routing-playbooks` | Dec 23, 2026, 8:33 PM CST | Completed (Dec 24, 2026, 7:32 PM CST) | PR #524 spec audit & C1-C5 deterministic closures cleared 7/7 frozen sweep (0 kept findings, 0/0/0/0 security & performance audits) |
+| `feat/sdlc-specialists-routing-playbooks` | Dec 23, 2026, 8:33 PM CST | Completed (Dec 24, 2026, 9:58 PM CST) | Closed all 14 v2 spec audit gaps (F1-F14, Option 1 for F12), Round 1 sweep findings (CR-1..CR-3, SEC-1, SEC-2, SIMP-1), and Round 2 PERF-1; final 7-pass frozen sweep clean (0/0/0/0) at 11a0198. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -40,7 +40,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
-| `feat/sdlc-specialists-routing-playbooks` | Dec 23, 2026, 8:33 PM CST | Dec 24, 2026, 7:32 PM CST | — | PR #524 spec audit & C1-C5 deterministic closures cleared 7/7 frozen sweep (0 kept findings, 0/0/0/0 security & performance audits) |
+| `feat/sdlc-specialists-routing-playbooks` | Dec 23, 2026, 8:33 PM CST | Dec 24, 2026, 9:58 PM CST | — | Closed all 14 v2 spec audit gaps (F1-F14, Option 1 for F12), Round 1 sweep findings (CR-1..CR-3, SEC-1, SEC-2, SIMP-1), and Round 2 PERF-1; final 7-pass frozen sweep clean (0/0/0/0) at 11a0198. |
 | `fix/pre-v200-release-hardening` | Dec 23, 2026, 3:09 PM CST | Dec 23, 2026, 5:41 PM CST | — | Pre-v2.0.0 security hardening, resolved-nits archive, and zero-PR-until-clean release audit rule closure — Step (3) branch-scoped sweep and Step (4) full-release-scope (main..HEAD) independent security audit cleared 0 Critical \| 0 High \| 0 Medium \| 0 Low. |
 | `fix/windows-allow-once-lock-retry` | Dec 23, 2026, 1:21 PM CST | Dec 23, 2026, 1:30 PM CST | — | Round 2 clean sweep (0/0/0/0) for fix/windows-allow-once-lock-retry |
 | `feat/subagent-domain-mismatch-guard` | Dec 23, 2026, 10:00 AM CST | Dec 23, 2026, 10:48 AM CST | — | Round 4 clean sweep (0/0/0/0/0) for feat/subagent-domain-mismatch-guard |
