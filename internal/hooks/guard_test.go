@@ -11191,5 +11191,77 @@ security-audit = ["custom-sec-xhigh"]
 		if last.TreeHash != treeHash {
 			t.Errorf("expected TreeHash %q from active_freeze.json, got %q", treeHash, last.TreeHash)
 		}
+
+		// R2-CR-1 e2e: after allow-once permits a below-floor spawn recorded in spawn_log.json,
+		// concrete spoofing fails closed with a non-impossible hint, fallback without reason fails
+		// closed under strict+tier_map, and --model-tier fallback --effort fallback --fallback-reason
+		// succeeds end-to-end in StampPass and VerifyReceipt.
+		if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+			Pass:          sweepreceipt.PassCodeReview,
+			AgentID:       "code-review-1",
+			LoadedSkill:   "stewardkit-tailored-code-review (.stewardkit/specialists/code-review/SKILL.md) [tailored]",
+			ModelTier:     "flagship",
+			Effort:        "high",
+			Findings:      0,
+			SeverityTally: "0/0/0/0",
+			BaseRef:       "main",
+			HomeDir:       home,
+			Env:           env,
+		}); err == nil ||
+			!strings.Contains(err.Error(), "contradicts observed spawn model") ||
+			!strings.Contains(err.Error(), "re-run pass at >= standard/medium or stamp --model-tier fallback") ||
+			strings.Contains(err.Error(), "re-stamp with --model-tier lightweight") {
+			t.Fatalf("expected concrete spoof over allow-once below-floor spawn to fail with non-impossible hint, got err=%v", err)
+		}
+		if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+			Pass:          sweepreceipt.PassCodeReview,
+			AgentID:       "code-review-1",
+			LoadedSkill:   "stewardkit-tailored-code-review (.stewardkit/specialists/code-review/SKILL.md) [tailored]",
+			ModelTier:     "fallback",
+			Effort:        "fallback",
+			Findings:      0,
+			SeverityTally: "0/0/0/0",
+			BaseRef:       "main",
+			HomeDir:       home,
+			Env:           env,
+		}); err == nil || !strings.Contains(err.Error(), "without --fallback-reason") {
+			t.Fatalf("expected fallback without --fallback-reason to fail closed under strict+tier_map, got err=%v", err)
+		}
+		if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+			Pass:           sweepreceipt.PassCodeReview,
+			AgentID:        "code-review-1",
+			LoadedSkill:    "stewardkit-tailored-code-review (.stewardkit/specialists/code-review/SKILL.md) [tailored]",
+			ModelTier:      "fallback",
+			Effort:         "fallback",
+			FallbackReason: "quota",
+			Findings:       0,
+			SeverityTally:  "0/0/0/0",
+			BaseRef:        "main",
+			HomeDir:        home,
+			Env:            env,
+		}); err != nil {
+			t.Fatalf("expected fallback with --fallback-reason after allow-once below-floor spawn to succeed, got err=%v", err)
+		}
+		if _, err := sweepreceipt.StampPass(ctx, repo, sweepreceipt.StampOptions{
+			Pass:          sweepreceipt.PassTriage,
+			AgentID:       "triage-1",
+			LoadedSkill:   "triage",
+			ModelTier:     "flagship",
+			Effort:        "high",
+			Findings:      0,
+			SeverityTally: "0/0/0/0",
+			BaseRef:       "main",
+			HomeDir:       home,
+			Env:           env,
+		}); err != nil {
+			t.Fatalf("StampPass(triage): %v", err)
+		}
+		if vres, err := sweepreceipt.VerifyReceipt(ctx, repo, sweepreceipt.VerifyOptions{
+			BaseRef: "main",
+			HomeDir: home,
+			Env:     env,
+		}); err != nil || !vres.OK {
+			t.Fatalf("VerifyReceipt(after allow-once below-floor fallback stamp) = (%+v, %v), want OK", vres, err)
+		}
 	})
 }

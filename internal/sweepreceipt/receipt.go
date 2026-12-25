@@ -637,9 +637,10 @@ func StampPass(ctx context.Context, repoRoot string, opts StampOptions) (*StampR
 		return nil, err
 	}
 	if spawnIssues := evaluateObservedSpawnMatch(pass, PassStamp{
-		Pass:      pass,
-		ModelTier: modelTier,
-		Effort:    effort,
+		Pass:           pass,
+		ModelTier:      modelTier,
+		Effort:         effort,
+		FallbackReason: fallbackReason,
 	}, treeHash, recCreatedAt, observedSpawns, cfg); len(spawnIssues) > 0 {
 		return nil, newReceiptError("%s", strings.Join(spawnIssues, "; "))
 	}
@@ -1489,26 +1490,44 @@ func evaluateObservedSpawnMatch(pass string, st PassStamp, treeHash string, recC
 	stampTier := strings.ToLower(strings.TrimSpace(st.ModelTier))
 	stampEffort := strings.ToLower(strings.TrimSpace(st.Effort))
 
+	minTier, minEffort := skills.DomainMinFloor(passFloorDomain(pass))
+
 	var issues []string
-	if obsTier != "" && config.IsValidModelTier(obsTier) && stampTier != "" && stampTier != obsTier &&
+	if obsTier != "" && config.IsValidModelTier(obsTier) && config.IsValidModelTier(stampTier) && stampTier != obsTier &&
 		!observedModelMatchesConfiguredTier(obs.Model, stampTier, pass, cfg) {
+		tierHint := fmt.Sprintf("re-stamp with --model-tier %s", obsTier)
+		if !config.ModelTierMeetsFloor(obsTier, minTier) {
+			tierHint = fmt.Sprintf(
+				`re-run pass at >= %s/%s or stamp --model-tier fallback --effort fallback --fallback-reason "<reason>"`,
+				minTier,
+				minEffort,
+			)
+		}
 		issues = append(issues, fmt.Sprintf(
-			"pass %s stamped --model-tier %q contradicts observed spawn model %q (resolved tier %q); re-stamp with --model-tier %s",
+			"pass %s stamped --model-tier %q contradicts observed spawn model %q (resolved tier %q); %s",
 			pass,
 			prescreens.RedactSecretsInText(stampTier),
 			safeObsModel,
 			prescreens.RedactSecretsInText(obsTier),
-			obsTier,
+			tierHint,
 		))
 	}
-	if obsEffort != "" && config.IsValidEffortLevel(obsEffort) && stampEffort != "" && stampEffort != obsEffort {
+	if obsEffort != "" && config.IsValidEffortLevel(obsEffort) && config.IsValidEffortLevel(stampEffort) && stampEffort != obsEffort {
+		effortHint := fmt.Sprintf("re-stamp with --effort %s", obsEffort)
+		if !config.EffortMeetsFloor(obsEffort, minEffort) {
+			effortHint = fmt.Sprintf(
+				`re-run pass at >= %s/%s or stamp --model-tier fallback --effort fallback --fallback-reason "<reason>"`,
+				minTier,
+				minEffort,
+			)
+		}
 		issues = append(issues, fmt.Sprintf(
-			"pass %s stamped --effort %q contradicts observed spawn model %q (resolved effort %q); re-stamp with --effort %s",
+			"pass %s stamped --effort %q contradicts observed spawn model %q (resolved effort %q); %s",
 			pass,
 			prescreens.RedactSecretsInText(stampEffort),
 			safeObsModel,
 			prescreens.RedactSecretsInText(obsEffort),
-			obsEffort,
+			effortHint,
 		))
 	}
 	return issues
