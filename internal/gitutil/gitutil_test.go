@@ -1343,6 +1343,35 @@ func TestBlockedStagedGlobEdgeCases(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("I7C_6_MatchDir_extensions_and_negation", func(t *testing.T) {
+		t.Parallel()
+		dirCases := []struct {
+			name     string
+			dir      string
+			patterns []string
+			want     bool
+		}{
+			{"py_glob_matches_dir", "gen", []string{"gen/*.py"}, true},
+			{"ts_doublestar_matches_dir", "web/components", []string{"**/*.ts"}, true},
+			{"yml_glob_matches_dir", "cfg/prod", []string{"cfg/**/*.yml"}, true},
+			{"extensionless_glob_matches_dir", "secrets", []string{"secrets/"}, true},
+			{"unrelated_dir_false", "docs", []string{"gen/*.py"}, false},
+			{"negation_cancels_py_glob", "gen", []string{"gen/*.py", "!gen/*.py"}, false},
+			{"partial_negation_keeps_go_glob_blocked", "internal/testparsers", []string{"internal/testparsers/*.go", "!internal/testparsers/*_test.go"}, true},
+			{"char_class_ext_does_not_panic", "src", []string{"src/*.[ch]"}, false},
+			{"empty_dir_false", "", []string{"**/*.ts"}, false},
+		}
+		for _, tc := range dirCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				m := CompileBlockedStagedGlobs(tc.patterns)
+				if got := m.MatchDir(tc.dir); got != tc.want {
+					t.Fatalf("MatchDir(%q) with %v = %v, want %v", tc.dir, tc.patterns, got, tc.want)
+				}
+			})
+		}
+	})
 }
 
 func TestBlockedStagedGlobUnclosedBracketStressLinear(t *testing.T) {

@@ -583,6 +583,7 @@ func (l observedSpawnLog) MarshalJSON() ([]byte, error) {
 type CoordinatorAckPending struct {
 	SchemaVersion int    `json:"schema_version"`
 	SessionID     string `json:"session_id,omitempty"`
+	Format        string `json:"format,omitempty"`
 	Event         string `json:"event"`
 	Phase         string `json:"phase"`
 	Tier          string `json:"tier"`
@@ -600,6 +601,7 @@ func (p *CoordinatorAckPending) RedactedCopy() CoordinatorAckPending {
 	return CoordinatorAckPending{
 		SchemaVersion: p.SchemaVersion,
 		SessionID:     prescreens.RedactSecretsInText(p.SessionID),
+		Format:        prescreens.RedactSecretsInText(p.Format),
 		Event:         prescreens.RedactSecretsInText(p.Event),
 		Phase:         prescreens.RedactSecretsInText(p.Phase),
 		Tier:          prescreens.RedactSecretsInText(p.Tier),

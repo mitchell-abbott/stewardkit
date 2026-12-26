@@ -1671,6 +1671,36 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			t.Errorf("binary patch falsely triggered: %+v", hits)
 		}
 
+		// I7C-7: Cross-language snake_case/camelCase strict supersets and negative controls.
+		for _, tc := range []struct {
+			path string
+			line string
+			want bool
+		}{
+			{"app/paths.py", "ensure_contained_path(root, target)", true},
+			{"app/io.py", "open_in_root(base, rel)", true},
+			{"app/fs.py", "check_symlinks(target)", true},
+			{"app/util.py", "validate_rel_path(rel)", true},
+			{"app/git.py", "validate_git_ref(ref)", true},
+			{"app/proc.py", "resolve_safe_executable(name)", true},
+			{"app/mode.py", "is_excluded_mode(cfg)", true},
+			{"app/log.py", "redact_credentials(msg)", true},
+			{"app/paths.py", "# ensure_contained_path(root, target)", false},
+			{"docs/security.md", "Always call ensure_contained_path and redact_credentials.", false},
+		} {
+			hits := DetectSecuritySurfaces(nil, buildDelDiff(tc.path, tc.line), "")
+			got := false
+			for _, h := range hits {
+				if h.Category == "removed_safety_guard" {
+					got = true
+					break
+				}
+			}
+			if got != tc.want {
+				t.Errorf("I7C-7 (%s %q): removed_safety_guard=%v, want %v (hits=%+v)", tc.path, tc.line, got, tc.want, hits)
+			}
+		}
+
 		// 5. SEC-3: Renaming a code file to .md while deleting a safety guard still fires
 		// removed_safety_guard attributed to the source .go path.
 		renameToMDDiff := strings.Join([]string{

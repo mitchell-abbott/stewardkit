@@ -8,7 +8,7 @@ recommended_effort: low
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
-generated_at: "2026-12-25T02:30:00Z"
+generated_at: "2026-12-26T02:10:00Z"
 promoted_from: "cache:6b6f47094b338803/git-workflow"
 promoted_at: "2026-12-16T01:46:39Z"
 ---
@@ -120,6 +120,7 @@ Run every command below as a standalone invocation (no shell chaining or `$(...)
 - **Hard Ban #1 (Delegation Integrity):** When subagents are active (`subagents`, or `auto` with subagents), the Lead never edits repository files or runs mutating git/PR commands directly — this specialist owns all git/PR mutations. Under `single-agent` fallback, never fabricate delegation.
 - **Hard Ban #2 (No Un-Swept Post-Sweep Pushes & No Pre-CI Merges):** Never push any post-sweep code or test edit (even 1 line) without a fresh re-sweep (`stewardkit sweep-prep --prev-sha <prior-head>` + fresh read-only re-review + triage) clearing to 0 kept findings. Zero-code/test rounds touching only `bar.exempt_review_files` (`docs/findings.md`, `docs/nits/**`) do not trigger a re-sweep. Never merge PRs before required CI/status checks pass and `stewardkit check-bar` + `stewardkit sweep-verify` report `ok: true`.
 - **Hard Ban #3 (Independent Triage & Round 2+ Fix Verification):** Never commit or push Round 2+ fixes (when `profile != "light"`) before independent triage and pre-commit Fix-Verification Triage (`stewardkit sweep-prep --pre-commit`) verify full-class resolution and zero regressions.
-- **Hard Ban #4 (Post-Compaction Verification):** Re-verify `.stewardkit.toml`, active branch base (`release/next` vs `main`), and sweep status after context compaction or before opening a new feature branch.
+- **Hard Ban #4 (Turn-0, New-Branch, & Post-Compaction Verification):** Re-read `steward-orchestrate`, `steward-sweep`, and the active `coordinator` `SKILL.md` and re-verify `.stewardkit.toml`, active branch base (`release/next` vs `main`), and sweep status on Turn 0, after context compaction, or before opening a new feature branch.
+- **Hard Ban #5 (Whole-Class Sibling Sweep):** Never patch or report a single hunk site of a multi-site failure class; require a package/surface-wide `Sibling-Class Coverage Table` and fail closed in Round 2+ pre-commit fix-verify (`--siblings-checked <N>`).
 - **Pre-Release Zero-PR-Until-Clean Gate:** Before starting a pre-release security audit, confirm **0 open unmerged PRs targeting `release/next`**. NEVER push or open any pre-release hardening PR until BOTH Step (3) (`release/next..HEAD` regular branch-scoped PR sweep) AND Step (4) (fresh full-release-scope `main..HEAD` independent security re-audit) return **all 0s** (`0 Critical | 0 High | 0 Medium | 0 Low`) locally on the single hardening branch.
 - **Protected Files, Config Parity & Bar Rules:** Never edit or stage `bar.protected_files` (`docs/intent.md`) without explicit owner approval, never narrow workflow rules, never weaken safety guards, never force-push, and never stage files matching `git.blocked_staged_globs`. Ensure `stewardkit sync --check` passes whenever `.stewardkit.toml` or synced shims change, keep `bar.no_test_figures_in_docs = true` clean in Markdown docs, and never modify `.stewardkit/specialists/` during a frozen read-only sweep.

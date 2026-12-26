@@ -45,7 +45,7 @@ const (
 	maxSubagentSkillFrontmatterReadBytes = 32 << 10 // 32 KiB
 	maxSubagentCommandTokens             = 32
 	maxSubagentMatchedMutatingCommands   = 16
-	subagentBlockedNewDirProbeFile       = "__stewardkit_probe__.go"
+	subagentDirProbeFile                 = "__stewardkit_probe__"
 
 	missingSubagentCitationContext = "Specialist citation missing: subagent reply omitted 'Loaded skill: <name> (<path>)' (or '[tailored]'). Treat uncited replies as incomplete per steward-orchestrate and re-run bound to a matched specialist SKILL.md."
 )
@@ -103,6 +103,13 @@ var (
 	// programming language registries (testparsers.AllLanguageAdapters and
 	// perfspecs.LanguagePerfSpecList) for WriteAuthorityDocsOnly enforcement.
 	canonicalCodeSourceExts map[string]bool
+
+	subagentBareManifestNames = map[string]bool{
+		"go.mod":     true,
+		"go.sum":     true,
+		"makefile":   true,
+		"dockerfile": true,
+	}
 
 	subagentSupplementConfigExts = []string{
 		".json", ".yaml", ".yml", ".toml", ".xml", ".md", ".markdown",
@@ -1672,6 +1679,7 @@ func checkCoordinatorAckPending(
 	_ context.Context,
 	resolvedRoot string,
 	cfg *config.Config,
+	effectiveFormat string,
 	input GuardInput,
 	opts GuardOptions,
 ) *requiredAllowOnce {
@@ -1688,6 +1696,10 @@ func checkCoordinatorAckPending(
 		return nil
 	}
 	if strings.TrimSpace(input.AgentType) != "" {
+		return nil
+	}
+	normFmt := strings.ToLower(strings.TrimSpace(effectiveFormat))
+	if normFmt != "" && !IsLeadStopCapableFormat(normFmt) {
 		return nil
 	}
 	if input.antigravityFormat && isAntigravityNonLeadWorker(opts.Env, input.ConversationID, false) {
@@ -1719,6 +1731,9 @@ func checkCoordinatorAckPending(
 		}
 	}
 	if !active || pending == nil {
+		return nil
+	}
+	if pendingFmt := strings.ToLower(strings.TrimSpace(pending.Format)); pendingFmt != "" && normFmt != "" && pendingFmt != normFmt {
 		return nil
 	}
 	inputSessionID := firstNonEmptyString(input.SessionID, input.ConversationID)
@@ -3612,6 +3627,15 @@ func resolveAbsToRepoRelCached(
 	return containmentRelativePath(resolvedRoot, rebased, platform)
 }
 
+func isSubagentBareManifestToken(raw string) bool {
+	cand := cleanPromptPathToken(raw)
+	if cand == "" || strings.ContainsAny(cand, `/\*?`+"\x00") {
+		return false
+	}
+	norm := strings.ToLower(strings.TrimRight(cand, ". "))
+	return subagentBareManifestNames[norm]
+}
+
 func normalizeSubagentCandidatePath(
 	raw, resolvedRoot, effectiveCwd string,
 	opts GuardOptions,
@@ -3657,12 +3681,14 @@ func normalizeSubagentCandidatePath(
 			if winPlat {
 				extCand = normalizeWinNTFSRelSegments(cand)
 			}
-			if strings.IndexByte(extCand, '.') < 0 {
-				return "", false, false
-			}
-			ext := strings.ToLower(path.Ext(extCand))
-			if !subagentKnownSourceExts[ext] {
-				return "", false, false
+			if !subagentBareManifestNames[strings.ToLower(extCand)] {
+				if strings.IndexByte(extCand, '.') < 0 {
+					return "", false, false
+				}
+				ext := strings.ToLower(path.Ext(extCand))
+				if !subagentKnownSourceExts[ext] {
+					return "", false, false
+				}
 			}
 		}
 		slashed := cand
@@ -3784,7 +3810,7 @@ func iterSubagentPromptTokens(prompts []string, fn func(raw string) bool) (scanB
 			break
 		}
 		for field := range strings.FieldsSeq(text) {
-			if !strings.ContainsAny(field, `/\.:`) {
+			if !strings.ContainsAny(field, `/\.:`) && !isSubagentBareManifestToken(field) {
 				continue
 			}
 			if idx := strings.Index(field, "]("); idx >= 0 && idx+2 < len(field) {
@@ -3819,7 +3845,7 @@ func extractSubagentPromptRepoPaths(prompts []string, resolvedRoot, effectiveCwd
 	seenCapExceeded := false
 	var paths []subagentExtractedRepoPath
 	capped := iterSubagentPromptTokens(prompts, func(raw string) bool {
-		if raw == "" || !strings.ContainsAny(raw, `/\.:`) {
+		if raw == "" || (!strings.ContainsAny(raw, `/\.:`) && !isSubagentBareManifestToken(raw)) {
 			return true
 		}
 		if seenRaw[raw] {
@@ -3890,7 +3916,7 @@ func matchSubagentBlockedNewPaths(prompts []string, resolvedRoot, effectiveCwd s
 		if stopped() {
 			return false
 		}
-		if raw == "" || !strings.ContainsAny(raw, `/\.:`) {
+		if raw == "" || (!strings.ContainsAny(raw, `/\.:`) && !isSubagentBareManifestToken(raw)) {
 			return true
 		}
 		if seenRaw[raw] {
@@ -3904,10 +3930,8 @@ func matchSubagentBlockedNewPaths(prompts []string, resolvedRoot, effectiveCwd s
 			return true
 		}
 		display := rel
-		probe := rel
 		if isDir {
 			display = rel + "/"
-			probe = rel + "/" + subagentBlockedNewDirProbeFile
 		}
 		normKey := display
 		if caseInsensitive {
@@ -3919,7 +3943,13 @@ func matchSubagentBlockedNewPaths(prompts []string, resolvedRoot, effectiveCwd s
 		if len(seenNorm) < maxSubagentSeenTokens {
 			seenNorm[normKey] = true
 		}
-		if !matchesBlockedGlobForPlatform(matcher, probe, opts.Platform) {
+		matched := false
+		if isDir {
+			matched = matchesBlockedGlobDirForPlatform(matcher, rel, opts.Platform)
+		} else {
+			matched = matchesBlockedGlobForPlatform(matcher, rel, opts.Platform)
+		}
+		if !matched {
 			return true
 		}
 		if inspections >= maxSubagentBlockedNewInspections {
@@ -4169,7 +4199,7 @@ func checkPreToolUseSubagentSpawn(
 	}
 
 	if activeSubagentEval {
-		if coordAck := checkCoordinatorAckPending(ctx, resolvedRoot, cfg, input, opts); coordAck != nil {
+		if coordAck := checkCoordinatorAckPending(ctx, resolvedRoot, cfg, effectiveFormat, input, opts); coordAck != nil {
 			required = append(required, *coordAck)
 		}
 	}
@@ -4733,6 +4763,10 @@ func matchesBlockedGlobForPlatform(matcher *gitutil.BlockedGlobMatcher, cand, pl
 	return matcher.Match(cand) || (isWinPlatform(platform) && matcher.Match(normalizeWinNTFSRelSegments(cand)))
 }
 
+func matchesBlockedGlobDirForPlatform(matcher *gitutil.BlockedGlobMatcher, dirRel, platform string) bool {
+	return matcher.MatchDir(dirRel) || (isWinPlatform(platform) && matcher.MatchDir(normalizeWinNTFSRelSegments(dirRel)))
+}
+
 func checkConfigAntiTamperTargets(
 	targets []string,
 	resolvedRoot, effectiveCwd, tildeHome string,
@@ -5265,12 +5299,12 @@ func evaluateArchitectSpecScope(
 		if matchesBlockedGlobForPlatform(m, p.rel, opts.Platform) {
 			return true
 		}
-		return p.isDir && matchesBlockedGlobForPlatform(m, p.rel+"/"+subagentBlockedNewDirProbeFile, opts.Platform)
+		return p.isDir && matchesBlockedGlobDirForPlatform(m, p.rel, opts.Platform)
 	}
 	secPaths := make([]string, 0, len(paths))
 	for _, p := range paths {
 		if p.isDir {
-			secPaths = append(secPaths, p.rel+"/"+subagentBlockedNewDirProbeFile)
+			secPaths = append(secPaths, p.rel+"/"+subagentDirProbeFile)
 		} else {
 			secPaths = append(secPaths, p.rel)
 		}

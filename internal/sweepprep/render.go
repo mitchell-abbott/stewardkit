@@ -1888,7 +1888,7 @@ func renderPreCommitSiblingGateSection(in PreCommitRenderInput) []string {
 func renderPreCommitSpecContractDriftSection(in PreCommitRenderInput) []string {
 	driftPaths := in.ContractDriftPaths
 	if driftPaths == nil {
-		driftPaths = collectSpecContractDriftPaths(in.ReviewableFiles, nil)
+		driftPaths = collectSpecContractDriftPaths(in.ReviewableFiles, nil, false)
 	}
 	if len(driftPaths) == 0 {
 		return nil

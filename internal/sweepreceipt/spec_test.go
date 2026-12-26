@@ -1880,4 +1880,40 @@ func TestArchitectSpecRound2Regressions(t *testing.T) {
 			t.Fatalf("expected ANSI-only --reason on v2 to fail closed, got %v", err)
 		}
 	})
+
+	t.Run("I7C_6_spec_validate_directory_globs_extensions_and_negation", func(t *testing.T) {
+		t.Parallel()
+		repoRoot, _, _ := makeSpecTestRepo(t)
+		minTier, minEffort := skills.DomainMinFloor("architect")
+
+		cases := []struct {
+			name        string
+			dirPath     string
+			blockedNew  []string
+			wantCheckin bool
+		}{
+			{"py_dir_glob_triggers_checkin", "gen/", []string{"gen/*.py"}, true},
+			{"ts_dir_glob_triggers_checkin", "web/components/", []string{"**/*.ts"}, true},
+			{"yml_dir_glob_triggers_checkin", "cfg/prod/", []string{"cfg/**/*.yml"}, true},
+			{"negated_py_dir_glob_allows", "gen/", []string{"gen/*.py", "!gen/*.py"}, false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				cfg, err := config.DefaultConfigForProfile("strict")
+				if err != nil {
+					t.Fatalf("DefaultConfigForProfile: %v", err)
+				}
+				cfg.Bar.BlockedNewGlobs = tc.blockedNew
+				md := validArchitectSpecMarkdown("- Edit `"+tc.dirPath+"`\n- New packages / subsystems: None\n", "")
+				res, err := ValidateArchitectSpec(repoRoot, cfg, md, ValidateSpecOptions{ModelTier: minTier, Effort: minEffort})
+				if err != nil || !res.OK {
+					t.Fatalf("ValidateArchitectSpec failed: res=%+v err=%v", res, err)
+				}
+				if res.OwnerCheckinRequired != tc.wantCheckin {
+					t.Errorf("OwnerCheckinRequired = %v (reasons=%v), want %v", res.OwnerCheckinRequired, res.OwnerCheckinReasons, tc.wantCheckin)
+				}
+			})
+		}
+	})
 }

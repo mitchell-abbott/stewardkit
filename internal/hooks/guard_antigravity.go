@@ -889,6 +889,11 @@ func evaluateStopHook(
 			if pendingSID := strings.TrimSpace(pending.SessionID); pendingSID != "" && pendingSID != inputSessionID {
 				canClearLatch = false
 			}
+			pendingFmt := strings.ToLower(strings.TrimSpace(pending.Format))
+			normEffFmt := strings.ToLower(strings.TrimSpace(effectiveFormat))
+			if pendingFmt != "" && normEffFmt != "" && pendingFmt != normEffFmt {
+				canClearLatch = false
+			}
 		}
 		if canClearLatch {
 			_ = sweepreceipt.ClearCoordinatorAckPending(resolvedRoot, cfg.Mode, resolveOpts)

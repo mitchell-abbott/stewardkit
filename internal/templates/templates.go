@@ -194,7 +194,7 @@ func RenderTestsScaffold(cfg *config.Config) string {
 		"Update this file in the same change whenever a test is added, renamed, or removed.\n" +
 		"When `[stewardkit.bar].no_test_figures_in_docs` is `true`, keep concrete test figures inside unit tests—never in Markdown.\n\n" +
 		"## 1 Core Behavior\n\n" +
-		"<!-- Add `### <test_root>/test_example.py` sections and `- test_name: Behavior protected.` bullets here. -->\n"
+		"<!-- Add `### <test_root>/example_test.<ext>` sections and `- test_name: Behavior protected.` bullets here. -->\n"
 }
 
 // RenderFindingsScaffold renders the starter scaffold for the configured

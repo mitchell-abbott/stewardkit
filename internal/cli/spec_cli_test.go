@@ -867,4 +867,57 @@ func TestSpecCLIRound2Regressions(t *testing.T) {
 			t.Errorf("expected human user-config show to print specialists.architect_handoff=always:\n%s", ucShowOut)
 		}
 	})
+
+	t.Run("i7c_4_global_mode_subdir_and_excluded_subdir", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		home := t.TempDir()
+		setupSpecGitRepo(t, repo, "feat/global-subdir", false)
+		subDir := filepath.Join(repo, "services", "api")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		specPath := filepath.Join(t.TempDir(), "spec.md")
+		if err := os.WriteFile(specPath, []byte(testValidArchitectSpec), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Save from nested subdir, then show/validate/clear from repo root (must resolve same git root!).
+		code, saveOut, saveErr := runCLI(t, nil, "spec", "save", subDir, "--file", specPath, "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("spec save from global subdir failed (%d): out=%s err=%s", code, saveOut, saveErr)
+		}
+		code, showOut, showErr := runCLI(t, nil, "spec", "show", repo, "--home", home, "--json")
+		if code != 0 || !strings.Contains(showOut, `"exists": true`) {
+			t.Fatalf("spec show from repo root did not find subdir-saved spec (%d): out=%s err=%s", code, showOut, showErr)
+		}
+		code, valOut, valErr := runCLI(t, nil, "spec", "validate", subDir, "--branch", "feat/global-subdir", "--home", home, "--json")
+		if code != 0 || !strings.Contains(valOut, `"ok": true`) {
+			t.Fatalf("spec validate from global subdir failed (%d): out=%s err=%s", code, valOut, valErr)
+		}
+		code, clrOut, clrErr := runCLI(t, nil, "spec", "clear", subDir, "--home", home, "--json")
+		if code != 0 || !strings.Contains(clrOut, `"removed_count": 2`) {
+			t.Fatalf("spec clear from global subdir failed (%d): out=%s err=%s", code, clrOut, clrErr)
+		}
+
+		// Excluded subdir inside a Global Mode git repo MUST fail closed (exit 1) before FindGitRootPureFS.
+		exclSub := filepath.Join(repo, "excluded-sub")
+		if err := os.MkdirAll(exclSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ucOpts := config.DefaultUserConfigInitOptions()
+		ucOpts.ExcludePaths = []string{exclSub}
+		if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+			t.Fatal(err)
+		}
+		code, exclOut, exclErr := runCLI(t, nil, "spec", "show", exclSub, "--home", home, "--json")
+		if code != 1 || !strings.Contains(exclOut+exclErr, "excluded") {
+			t.Fatalf("expected excluded subdir to fail closed (exit 1), got (%d): out=%s err=%s", code, exclOut, exclErr)
+		}
+	})
 }

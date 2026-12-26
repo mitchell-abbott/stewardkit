@@ -145,14 +145,7 @@ func requiresLoadedSkill(cfg *config.Config) bool {
 	if strings.ToLower(strings.TrimSpace(cfg.OrchestrationMode)) == "single-agent" {
 		return false
 	}
-	switch effectiveStampProfile(cfg) {
-	case "strict":
-		return cfg.Mode == config.ModeProject || cfg.RequireSpecialistSkills
-	case "standard":
-		return cfg.RequireSpecialistSkills
-	default:
-		return false
-	}
+	return cfg.RequireSpecialistSkills
 }
 
 func isBundledStewardSkillRef(raw string) bool {
@@ -178,7 +171,7 @@ func evaluateStampLoadedSkill(pass string, st PassStamp, cfg *config.Config) str
 	loaded := strings.TrimSpace(st.LoadedSkill)
 	if loaded == "" {
 		return fmt.Sprintf(
-			"pass %s requires a non-empty --loaded-skill specialist reference under profile=%s (orchestration_mode=%s)",
+			"pass %s requires a non-empty --loaded-skill specialist reference when require_specialist_skills=true (profile=%s, orchestration_mode=%s)",
 			pass,
 			effectiveStampProfile(cfg),
 			cfg.OrchestrationMode,
@@ -1664,6 +1657,7 @@ func WriteCoordinatorAckPending(repoRoot, mode string, pending CoordinatorAckPen
 	pending = pending.RedactedCopy()
 	pending.SchemaVersion = CurrentSchemaVersion
 	pending.SessionID = truncateUTF8Runes(strings.TrimSpace(pending.SessionID), maxTelemetryFieldRunes)
+	pending.Format = truncateUTF8Runes(strings.ToLower(strings.TrimSpace(pending.Format)), maxTelemetryFieldRunes)
 	pending.Event = truncateUTF8Runes(strings.TrimSpace(pending.Event), maxTelemetryFieldRunes)
 	pending.Phase = truncateUTF8Runes(strings.TrimSpace(pending.Phase), maxTelemetryFieldRunes)
 	pending.Tier = truncateUTF8Runes(strings.TrimSpace(pending.Tier), maxTelemetryFieldRunes)

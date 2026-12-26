@@ -3911,6 +3911,25 @@ func TestPrepareSweepPreCommitRenderConfigMatrixAndColonGrepRedaction(t *testing
 		}
 	})
 
+	t.Run("I7C_8_case_insensitive_contract_drift_matching", func(t *testing.T) {
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		cfg.Mode = config.ModeProject
+		files := []ChangedFile{
+			{Path: "agents.md", Status: "M"},
+			{Path: "DOCS/INTENT.MD", Status: "M"},
+			{Path: "custom/skill.md", Status: "M"},
+			{Path: "src/app.go", Status: "M"},
+		}
+		got := collectSpecContractDriftPaths(files, cfg, true)
+		want := []string{"DOCS/INTENT.MD", "agents.md", "custom/skill.md"}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("collectSpecContractDriftPaths(caseInsensitive=true) = %v, want %v", got, want)
+		}
+	})
+
 	t.Run("complete_secret_redaction_query_prior_findings_and_check_details", func(t *testing.T) {
 		home, repo := initProjectRepo(t, t.TempDir(), nil)
 		grepSecret := "ghp_" + strings.Repeat("G1r2E3p4Q5", 4)
@@ -8644,7 +8663,7 @@ func TestSweepPrepRound1OpenFindingsFreezeInlineTierMapAndSingleBaselineHeader(t
 			Branch:             "feat/contract-check",
 			BaseRef:            "main",
 			ReviewableFiles:    reviewable,
-			ContractDriftPaths: collectSpecContractDriftPaths(reviewable, cfg),
+			ContractDriftPaths: collectSpecContractDriftPaths(reviewable, cfg, false),
 			DiffStat:           " 7 files changed",
 			DiffText:           "diff --git a/AGENTS.md b/AGENTS.md\n",
 		})

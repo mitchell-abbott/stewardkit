@@ -65,6 +65,11 @@ func resolveSpecRepoContext(
 	if cfg.Mode == config.ModeExcluded {
 		return "", "", nil, "", fmt.Errorf("directory is excluded by user config (projectless.exclude_paths)")
 	}
+	if cfg.Mode == config.ModeGlobal {
+		if gitRoot := gitutil.FindGitRootPureFS(repo); gitRoot != "" {
+			repo = gitRoot
+		}
+	}
 	if requireBranch {
 		branch, err = resolveSpecBranch(ctx, repo, branchFlag)
 		if err != nil {

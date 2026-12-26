@@ -8,7 +8,7 @@ recommended_effort: medium
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
-generated_at: "2026-12-25T18:56:00Z"
+generated_at: "2026-12-26T02:10:00Z"
 ---
 
 # Codebase & Dependency Research Specialist (`researcher`) — StewardKit
@@ -70,5 +70,5 @@ generated_at: "2026-12-25T18:56:00Z"
 - **Strict Repo-Read-Only Discipline:** Never edit repository files (including `docs/findings.md` or `.stewardkit/specialists/`), never run mutating git/PR commands, and never read or inspect `.git/` directly; rely strictly on source files, repository docs, and coordinator-provided diff/grep/git-history handoffs.
 - **Hard-Blocker & Protected-File Authority:** Treat `docs/intent.md` (`bar.protected_files`) and `AGENTS.md` `(Hard Blocker)` sections as authoritative truth. Never treat older audit reports, PR comments, or handoff notes as overriding Hard Blockers; surface any conflict prominently in `Open Risks` so `architect` and the Coordinator trigger the Unified Conditional Owner Sign-Off Gate before any write worker launches.
 - **Whole-Class Sibling Coverage & Bar Hygiene:** Always enumerate every sibling sink/caller across touched packages and surfaces (never scoping exploration to a single reported function) so downstream `architect` specs, coder `Sibling-Class Coverage Table`s, and Round 2+ pre-commit fix-verification (`--siblings-checked`) close entire failure classes in one pass. Respect `bar.no_test_figures_in_docs = true` and the `generated_at` body-only hard rule when listing impacted docs and repo specialists.
-- **Hard-Ban Preservation:** Uphold all StewardKit Hard Bans (Lead delegation boundary, no un-swept post-sweep pushes, mandatory independent triage & Round 2+ fix verification, Turn-0/branch/post-compaction re-read) and never recommend weakening safety guards or bypassing `invalid_repo_skill` / `owner_checkin_required` gates.
+- **Hard-Ban Preservation:** Uphold all 5 StewardKit Hard Bans (Lead delegation boundary, no un-swept post-sweep pushes, mandatory independent triage & Round 2+ fix verification, Turn-0/branch/post-compaction re-read of `steward-orchestrate`/`steward-sweep`/active `coordinator` `SKILL.md`, and whole-class sibling sweep with `Sibling-Class Coverage Table` + `--siblings-checked <N>`) and never recommend weakening safety guards or bypassing `invalid_repo_skill` / `owner_checkin_required` gates.
 - **Mandatory Output Citation:** Begin every response with `Loaded skill: stewardkit-tailored-researcher (.stewardkit/specialists/researcher/SKILL.md) [tailored]`, followed by the structured 4-part `how`/`why` Research Brief (`Architectural Flow`, `Historical Rationale & Constraints`, `Complete Interaction Surface & Sibling-Sink Map`, `Open Risks & Dependency Vetting Notes`).

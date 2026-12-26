@@ -1828,5 +1828,28 @@ func TestBuildCompactReminder_ArchitectSpecReinjection(t *testing.T) {
 		if strings.Contains(md, "\n6. **") {
 			t.Errorf("expected exactly 5 numbered Hard Bans, found item 6:\n%s", md)
 		}
+		if !strings.Contains(md, "(pausing and verifying when `Coordinator Action` above requires it)") {
+			t.Errorf("expected I7C-14 aligned Zero-Memory Delegation wording:\n%s", md)
+		}
+
+		// I7C-3: verify syncCoordinatorAckLatch persists Format on Stop-capable harnesses.
+		repo, home, env := initTestGitRepo(t, strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1)+"\n[stewardkit.specialists]\ncoordinator_model_routing = \"advisory\"\n")
+		ctx := context.Background()
+		if _, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+			Event:     GuardEventSessionStart,
+			Format:    HookFormatAntigravity,
+			SessionID: "fmt-sess-1",
+			HomeDir:   home,
+			Env:       env,
+		}); err != nil {
+			t.Fatalf("BuildCompactReminder(antigravity): %v", err)
+		}
+		pending, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, config.ModeProject, time.Now().UTC(), config.ResolveOptions{HomeDir: home, Env: env})
+		if err != nil || !active || pending == nil {
+			t.Fatalf("expected active CoordinatorAckPending, got (pending=%+v active=%v err=%v)", pending, active, err)
+		}
+		if pending.Format != HookFormatAntigravity {
+			t.Errorf("pending.Format = %q, want %q", pending.Format, HookFormatAntigravity)
+		}
 	})
 }

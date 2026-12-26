@@ -8,7 +8,7 @@ recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
-generated_at: "2026-12-26T01:36:00Z"
+generated_at: "2026-12-26T02:10:00Z"
 ---
 
 # Prompt & Agent Skill Engineering Specialist (`stewardkit`)
@@ -40,7 +40,7 @@ This specialist governs authoring, refactoring, and reviewing all agent-facing i
 
 3. **Standing Global Rules (`rules/AGENTS.md`):**
    - Never add YAML frontmatter to `rules/AGENTS.md`; harnesses load it directly as always-on standing Markdown instructions.
-   - Keep the **4 Always-Active Hard Bans** prominent near the top so they survive context compaction: (1) lead never edits repo files or mutates git/PRs when subagents are active, (2) zero un-swept post-sweep pushes, (3) mandatory independent triage plus Round 2+ pre-commit fix-verification triage, and (4) mandatory post-compaction and new-branch re-read of `steward-orchestrate` and `steward-sweep`.
+   - Keep the **5 Always-Active Hard Bans** prominent near the top so they survive context compaction: (1) lead never edits repo files or mutates git/PRs when subagents are active, (2) zero un-swept post-sweep pushes, (3) mandatory independent triage plus Round 2+ pre-commit fix-verification triage, (4) mandatory Turn-0, post-compaction, and new-branch re-read of `steward-orchestrate`, `steward-sweep`, and the active `coordinator` `SKILL.md`, and (5) whole-class sibling sweep with `Sibling-Class Coverage Table` and fail-closed Round 2+ pre-commit fix-verify (`--siblings-checked <N>`).
    - Explicitly distinguish Project Mode (`.stewardkit.toml` present, 12-key personal/machine user/local override allowlist: `orchestration_mode`, `recommended_specialist_catalog`, `git.push_policy`, `docs.timezone`, `docs.clock_format`, `hygiene.min_free_disk_gb`, `hygiene.disk_check_path`, `hygiene.allow_overnight_loops`, `hygiene.allow_agent_allow_once`, `specialists.model_routing`, `specialists.coordinator_model_routing`, `specialists.tier_map`, while `git.default_branch`, `git.delivery_mode`, `git.merge_strategy`, `git.blocked_staged_globs`, and the 7 locked `specialists.*` keys (`tailor_missing`, `storage`, `repo_dir`, `min_match_score`, `ttl_days`, `installed_stale_days`, `architect_handoff`) remain strictly locked out of `.stewardkit.local.toml` and ignored from user `config.toml` in Project Mode, and personal/local-only `specialists.tier_map` and `hygiene.allow_agent_allow_once` are rejected with `ConfigError` in shared `.stewardkit.toml`) from Global Mode (zero repo footprint, never creating kit files in-repo, silent when `mode = "excluded"`).
 
 4. **Managed Rules Block & Multi-Harness Sync (`internal/templates/templates.go`, `internal/harnesses/harnesses.go`):**

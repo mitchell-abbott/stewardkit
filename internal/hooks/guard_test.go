@@ -6918,6 +6918,77 @@ func TestGuardBlockedNewGlobsPreToolUse(t *testing.T) {
 			t.Fatalf("I7-6 empty conversationId send_message = (%+v, %v), want deny/blocked_new_globs", dec, err)
 		}
 	})
+
+	// I7C-5 & I7C-6: closed bare manifest allowlist + extension-aware directory glob matching.
+	t.Run("I7C_5_BareManifestNamesAndI7C_6_DirGlobExtensions", func(t *testing.T) {
+		cfgTOML := strings.Replace(
+			strings.Replace(minimalProjectTOML, `harnesses = ["claude"]`, "harnesses = [\"claude\"]\nrequire_specialist_skills = true", 1),
+			`protected_files = ["docs/intent.md"]`,
+			`protected_files = ["docs/intent.md"]`+"\n"+`blocked_new_globs = ["go.mod", "go.sum", "Makefile", "Dockerfile", "gen/*.py", "ui/**/*.ts", "cfg/*.yml", "negdir/*.py", "!negdir/*.py"]`,
+			1,
+		) + "\n[stewardkit.specialists]\narchitect_handoff = \"off\"\n"
+		r, h, e := initTestGitRepo(t, cfgTOML)
+		writeTestFile(t, filepath.Join(r, ".stewardkit", "specialists", "backend", "SKILL.md"), makeValidGuardSpecialistSkill("backend", "", "", ""), 0o644)
+		pOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: h, Env: e}
+		bound := "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: backend. "
+
+		// Positive bare manifest names.
+		for _, tok := range []string{"go.mod", "go.sum", "Makefile", "Dockerfile", "`Makefile`", "`Dockerfile`"} {
+			dec, err := EvaluateGuard(ctx, r, mustJSON(t, GuardInput{
+				HookEventName: GuardEventPreToolUse,
+				ToolName:      "Agent",
+				ToolInput:     map[string]any{"prompt": bound + "Create " + tok + " now."},
+			}), pOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "blocked_new_globs" {
+				t.Errorf("I7C-5 bare manifest %q = (%+v, %v), want deny/blocked_new_globs", tok, dec, err)
+			}
+		}
+
+		// Negative prose tokens (values.sum, x.mod, ordinary English).
+		for _, tok := range []string{"values.sum", "x.mod", "ordinary English words"} {
+			dec, err := EvaluateGuard(ctx, r, mustJSON(t, GuardInput{
+				HookEventName: GuardEventPreToolUse,
+				ToolName:      "Agent",
+				ToolInput:     map[string]any{"prompt": bound + "Check " + tok + " carefully."},
+			}), pOpts)
+			if err != nil || dec.Decision != GuardDecisionAllow {
+				t.Errorf("I7C-5 negative prose %q = (%+v, %v), want allow", tok, dec, err)
+			}
+		}
+
+		// I7C-6: directory globs with .py / .ts / .yml extensions vs negated negdir/*.py.
+		for _, dir := range []string{"gen/", "ui/", "cfg/"} {
+			dec, err := EvaluateGuard(ctx, r, mustJSON(t, GuardInput{
+				HookEventName: GuardEventPreToolUse,
+				ToolName:      "Agent",
+				ToolInput:     map[string]any{"prompt": bound + "Create files under " + dir + "."},
+			}), pOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "blocked_new_globs" {
+				t.Errorf("I7C-6 dir glob %q = (%+v, %v), want deny/blocked_new_globs", dir, dec, err)
+			}
+		}
+		if decNeg, err := EvaluateGuard(ctx, r, mustJSON(t, GuardInput{
+			HookEventName: GuardEventPreToolUse,
+			ToolName:      "Agent",
+			ToolInput:     map[string]any{"prompt": bound + "Create files under negdir/."},
+		}), pOpts); err != nil || decNeg.Decision != GuardDecisionAllow {
+			t.Errorf("I7C-6 negated dir glob negdir/ = (%+v, %v), want allow", decNeg, err)
+		}
+
+		// I7C-5 (a): Windows NTFS trailing-dot/space bare manifest tokens.
+		winOpts := pOpts
+		winOpts.Platform = "windows"
+		for _, tok := range []string{"Makefile.", "go.mod.", "Dockerfile ", "`go.sum.`"} {
+			dec, err := EvaluateGuard(ctx, r, mustJSON(t, GuardInput{
+				HookEventName: GuardEventPreToolUse,
+				ToolName:      "Agent",
+				ToolInput:     map[string]any{"prompt": bound + "Create " + tok + " now."},
+			}), winOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "blocked_new_globs" {
+				t.Errorf("I7C-5 windows NTFS bare manifest %q = (%+v, %v), want deny/blocked_new_globs", tok, dec, err)
+			}
+		}
+	})
 }
 
 func TestGuardSubagentDomainMismatch(t *testing.T) {
@@ -11907,6 +11978,77 @@ func TestEvaluateGuard_CoordinatorAckLatchLifecycleC2(t *testing.T) {
 			t.Fatalf("expected allow when coordinator_model_routing=%s with active latch, got (%+v, %v)", routing, decR, err)
 		}
 	}
+
+	// 7. I7C-3: non-Stop harnesses (claude, gemini, kiro, hermes, cline) never block on an active latch,
+	// and a format-mismatched Stop-capable harness neither blocks nor clears another harness's latch.
+	t.Run("I7C_3_CrossHarnessFormatScoping", func(t *testing.T) {
+		if err := sweepreceipt.WriteCoordinatorAckPending(repo, config.ModeProject, sweepreceipt.CoordinatorAckPending{
+			SessionID: "agy-sess-1",
+			Format:    HookFormatAntigravity,
+			Event:     GuardEventSessionStart,
+			Phase:     "escalated",
+			Tier:      "flagship",
+			Effort:    "high",
+			Reason:    "i7c3 test",
+		}, config.ResolveOptions{HomeDir: home, Env: env}); err != nil {
+			t.Fatalf("WriteCoordinatorAckPending(antigravity): %v", err)
+		}
+		for _, nonStopFmt := range []string{HookFormatClaude, HookFormatGemini, HookFormatKiro, HookFormatHermes, HookFormatCline} {
+			nsOpts := opts
+			nsOpts.Format = nonStopFmt
+			if dec, err := EvaluateGuard(ctx, repo, spawnPayload, nsOpts); err != nil || dec.Decision != GuardDecisionAllow {
+				t.Errorf("I7C-3 non-Stop format %q blocked by latch: (%+v, %v)", nonStopFmt, dec, err)
+			}
+		}
+		// Mismatched Stop-capable format (codex) neither blocks nor clears antigravity's latch.
+		codexOpts := opts
+		codexOpts.Format = HookFormatCodex
+		if dec, err := EvaluateGuard(ctx, repo, spawnPayload, codexOpts); err != nil || dec.Decision != GuardDecisionAllow {
+			t.Errorf("I7C-3 mismatched codex PreToolUse blocked by antigravity latch: (%+v, %v)", dec, err)
+		}
+		stopOpts := opts
+		stopOpts.Event = GuardEventStop
+		stopOpts.Format = HookFormatCodex
+		if dec, err := EvaluateGuard(ctx, repo, mustJSON(GuardInput{HookEventName: GuardEventStop, SessionID: "agy-sess-1", Cwd: repo}), stopOpts); err != nil || dec.Decision != GuardDecisionAllow {
+			t.Errorf("I7C-3 mismatched codex Stop error: (%+v, %v)", dec, err)
+		}
+		if pending, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, config.ModeProject, time.Now().UTC(), config.ResolveOptions{HomeDir: home, Env: env}); err != nil || !active || pending == nil || pending.Format != HookFormatAntigravity {
+			t.Fatalf("I7C-3 mismatched codex Stop cleared antigravity latch: (pending=%+v active=%v err=%v)", pending, active, err)
+		}
+
+		// Legacy empty Format == "" backward compatibility: blocks & clears on Stop-capable cursor,
+		// while never blocking non-Stop claude.
+		if err := sweepreceipt.WriteCoordinatorAckPending(repo, config.ModeProject, sweepreceipt.CoordinatorAckPending{
+			SessionID: "lead-sess-1",
+			Format:    "",
+			Event:     GuardEventSessionStart,
+			Phase:     "escalated",
+			Tier:      "flagship",
+			Effort:    "high",
+			Reason:    "i7c3 legacy empty format",
+		}, config.ResolveOptions{HomeDir: home, Env: env}); err != nil {
+			t.Fatalf("WriteCoordinatorAckPending(legacy): %v", err)
+		}
+		legacyClaudeOpts := opts
+		legacyClaudeOpts.Format = HookFormatClaude
+		if dec, err := EvaluateGuard(ctx, repo, spawnPayload, legacyClaudeOpts); err != nil || dec.Decision != GuardDecisionAllow {
+			t.Errorf("I7C-3 legacy empty Format blocked non-Stop claude: (%+v, %v)", dec, err)
+		}
+		legacyCursorOpts := opts
+		legacyCursorOpts.Format = HookFormatCursor
+		if dec, err := EvaluateGuard(ctx, repo, spawnPayload, legacyCursorOpts); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "coordinator_pause_required" {
+			t.Errorf("I7C-3 legacy empty Format on Stop-capable cursor = (%+v, %v), want deny/coordinator_pause_required", dec, err)
+		}
+		legacyCursorStop := opts
+		legacyCursorStop.Event = GuardEventStop
+		legacyCursorStop.Format = HookFormatCursor
+		if dec, err := EvaluateGuard(ctx, repo, mustJSON(GuardInput{HookEventName: GuardEventStop, SessionID: "lead-sess-1", Cwd: repo}), legacyCursorStop); err != nil || dec.Decision != GuardDecisionAllow {
+			t.Errorf("I7C-3 legacy empty Format cursor Stop error: (%+v, %v)", dec, err)
+		}
+		if pending, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, config.ModeProject, time.Now().UTC(), config.ResolveOptions{HomeDir: home, Env: env}); err != nil || active || pending != nil {
+			t.Errorf("I7C-3 legacy empty Format cursor Stop did not clear latch: (pending=%+v active=%v err=%v)", pending, active, err)
+		}
+	})
 }
 
 func TestEvaluateGuard_ObservedSpawnTelemetryEndToEndC5(t *testing.T) {
@@ -13613,6 +13755,78 @@ security_audit_paths = ["internal/crypto/**"]
 				},
 			}), gOpts); err != nil || decMsg.Decision != GuardDecisionAllow {
 				t.Fatalf("Lead send_message bound to auditor without spec = (%+v, %v), want allow", decMsg, err)
+			}
+		})
+
+		t.Run("i7c_5_bare_manifests_and_i7c_6_dir_globs_in_architect_spec_scope", func(t *testing.T) {
+			i7cTOML := strings.Replace(
+				strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1),
+				`protected_files = ["docs/intent.md"]`,
+				`protected_files = ["docs/intent.md"]`+"\n"+`blocked_new_globs = ["gen/*.py", "ui/**/*.ts", "cfg/*.yml", "negdir/*.py", "!negdir/*.py", "internal/testparsers/*.go", "!internal/testparsers/*_test.go"]`,
+				1,
+			) + "\n[stewardkit.specialists]\narchitect_handoff = \"auto\"\n"
+			r, h, e := initTestGitRepo(t, i7cTOML)
+			runTestGit(t, r, "checkout", "-b", "feat/i7c5-i7c6-scope")
+			writeTestFile(t, filepath.Join(r, ".stewardkit", "specialists", "backend", "SKILL.md"),
+				makeValidGuardSpecialistSkill("backend", "stewardkit-tailored-backend", "standard", "medium"), 0o644)
+			gOpts := GuardOptions{Event: GuardEventPreToolUse, Format: HookFormatClaude, HomeDir: h, Env: e}
+			bound := "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md) [tailored]. "
+
+			// I7C-5 (b): bare manifest names trigger architect_spec_missing; prose tokens stay allowed.
+			for _, tok := range []string{"go.mod", "go.sum", "Makefile", "Dockerfile"} {
+				dec, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+					Cwd:      r,
+					ToolName: "Agent",
+					ToolInput: map[string]any{
+						"model":  "standard",
+						"prompt": bound + "Update " + tok + " now.",
+					},
+				}), gOpts)
+				if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "architect_spec_missing" {
+					t.Errorf("I7C-5 architect_spec_missing bare manifest %q = (%+v, %v), want deny/architect_spec_missing", tok, dec, err)
+				}
+			}
+			for _, tok := range []string{"values.sum", "x.mod", "ordinary English prose"} {
+				dec, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+					Cwd:      r,
+					ToolName: "Agent",
+					ToolInput: map[string]any{
+						"model":  "standard",
+						"prompt": bound + "Check " + tok + " carefully.",
+					},
+				}), gOpts)
+				if err != nil || dec.Decision != GuardDecisionAllow {
+					t.Errorf("I7C-5 negative prose %q = (%+v, %v), want allow", tok, dec, err)
+				}
+			}
+
+			// I7C-6 (a): non-Go directory globs and ordered '!' negations via evaluateArchitectSpecScope.
+			for _, dir := range []string{"gen/", "ui/", "cfg/", "internal/testparsers/"} {
+				dec, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+					Cwd:      r,
+					ToolName: "Agent",
+					ToolInput: map[string]any{
+						"model":  "standard",
+						"prompt": bound + "Inspect " + dir + " files.",
+					},
+				}), gOpts)
+				if err != nil || dec.Decision != GuardDecisionDeny || (dec.Rule != "architect_spec_missing" && dec.Rule != "blocked_new_globs") {
+					t.Errorf("I7C-6 scope dir glob %q = (%+v, %v), want deny/architect_spec_missing", dir, dec, err)
+				}
+			}
+			// Negated directory glob negdir/ and non-security directory pkg/plain/ must stay allowed (I7C-6 a & b).
+			for _, dir := range []string{"negdir/", "pkg/plain/"} {
+				dec, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+					Cwd:      r,
+					ToolName: "Agent",
+					ToolInput: map[string]any{
+						"model":  "standard",
+						"prompt": bound + "Inspect " + dir + " files.",
+					},
+				}), gOpts)
+				if err != nil || dec.Decision != GuardDecisionAllow {
+					t.Errorf("I7C-6 scope dir %q = (%+v, %v), want allow (no false security surface or negated block)", dir, dec, err)
+				}
 			}
 		})
 	})

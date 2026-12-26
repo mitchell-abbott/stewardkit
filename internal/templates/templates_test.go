@@ -310,8 +310,8 @@ func TestAllStarterDocScaffolds(t *testing.T) {
 	if testsDoc != templates.RenderTestsScaffold(baseCfg) || testsDoc != templates.RenderTestsScaffold(nil) {
 		t.Error("RenderTestsScaffold should be invariant across configs")
 	}
-	if len(testsDoc) != 525 || sha256Hex(testsDoc) != "99bdb9a3e12b6cc707e50cfdb8f527cfd1000b184ec941aa9cae2c0bb89fbea2" {
-		t.Errorf("tests scaffold drifted from v0.9.0: len=%d sha256=%s", len(testsDoc), sha256Hex(testsDoc))
+	if len(testsDoc) != 528 || sha256Hex(testsDoc) != "284b5389f4e6aaa3afcac44af48f3985b65f4e38de895b72e1d4590bafce6fe4" {
+		t.Errorf("tests scaffold drifted from expected parity: len=%d sha256=%s", len(testsDoc), sha256Hex(testsDoc))
 	}
 
 	findingsDoc := templates.RenderFindingsScaffold(customCfg)

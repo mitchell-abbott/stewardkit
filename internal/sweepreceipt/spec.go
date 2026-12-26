@@ -561,7 +561,7 @@ func ReadSpecFileBounded(filePath string) (string, error) {
 
 // ValidateArchitectSpec deterministically validates rawMarkdown against the
 // 6-section Architect Spec contract, secret scanner, repo policy globs,
-// new internal/ package detection, open decisions, and architect model floor.
+// new package/subsystem detection, open decisions, and architect model floor.
 func ValidateArchitectSpec(
 	repoRoot string,
 	cfg *config.Config,
@@ -659,13 +659,13 @@ func ValidateArchitectSpec(
 					safePath,
 				))
 			}
-			if blockedNewMatcher != nil && (blockedNewMatcher.Match(p) || (entry.isDir && blockedNewMatcher.Match(p+"/__probe__"))) {
+			if blockedNewMatcher != nil && (blockedNewMatcher.Match(p) || (entry.isDir && blockedNewMatcher.MatchDir(p))) {
 				res.OwnerCheckinReasons = append(res.OwnerCheckinReasons, fmt.Sprintf(
 					"proposed path %q matches bar.blocked_new_globs",
 					safePath,
 				))
 			}
-			if ratchetMatcher != nil && (ratchetMatcher.Match(p) || (entry.isDir && ratchetMatcher.Match(p+"/__probe__"))) {
+			if ratchetMatcher != nil && (ratchetMatcher.Match(p) || (entry.isDir && ratchetMatcher.MatchDir(p))) {
 				res.OwnerCheckinReasons = append(res.OwnerCheckinReasons, fmt.Sprintf(
 					"proposed path %q matches bar.ratchet_no_growth_globs",
 					safePath,

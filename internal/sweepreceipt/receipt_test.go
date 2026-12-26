@@ -1232,6 +1232,30 @@ func TestSweepReceiptModeExcludedAndJSONHardening(t *testing.T) {
 				t.Errorf("%s: expected REDACTED marker in %s", tpe.Name(), secStr)
 			}
 		}
+
+		// I7C-3: CoordinatorAckPending.Format persists normalized and redacts secrets.
+		repoAck, homeAck, _ := initTestRepo(t, "strict", "subagents")
+		ackOpts := config.ResolveOptions{HomeDir: homeAck}
+		now := time.Now().UTC()
+		if err := WriteCoordinatorAckPending(repoAck, config.ModeProject, CoordinatorAckPending{
+			Format:    "  AntiGravity  ",
+			Event:     "SessionStart",
+			Phase:     "routine",
+			Tier:      "standard",
+			Effort:    "medium",
+			Reason:    "turn 0",
+			CreatedAt: now.Format(time.RFC3339),
+		}, ackOpts); err != nil {
+			t.Fatalf("WriteCoordinatorAckPending: %v", err)
+		}
+		gotAck, active, err := ReadCoordinatorAckPending(repoAck, config.ModeProject, now.Add(time.Second), ackOpts)
+		if err != nil || !active || gotAck == nil || gotAck.Format != "antigravity" {
+			t.Fatalf("ReadCoordinatorAckPending = (%+v, %v, %v), want format=antigravity", gotAck, active, err)
+		}
+		redAck := (&CoordinatorAckPending{Format: "fmt-" + secretToken}).RedactedCopy()
+		if strings.Contains(redAck.Format, secretToken) || !strings.Contains(redAck.Format, "REDACTED") {
+			t.Errorf("CoordinatorAckPending.RedactedCopy failed to redact Format: %q", redAck.Format)
+		}
 	})
 
 	t.Run("symlink_oversize_and_home_isolation_hardening", func(t *testing.T) {
@@ -4467,6 +4491,56 @@ func TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3(t *testing.T) 
 		}
 		if got[2].Domain != "architect" || got[2].Source != "inherit_exempt" || got[2].ModelCapable == nil || *got[2].ModelCapable {
 			t.Errorf("unexpected entry[2]: %+v", got[2])
+		}
+	})
+
+	t.Run("I7C_2_requires_loaded_skill_strictly_tracks_require_specialist_skills", func(t *testing.T) {
+		ctx := context.Background()
+		cases := []struct {
+			name        string
+			profile     string
+			mode        string
+			requireBind bool
+			wantErr     bool
+		}{
+			{"strict_false_allows_empty", "strict", config.ModeProject, false, false},
+			{"light_true_requires_skill", "light", config.ModeProject, true, true},
+			{"global_true_requires_skill", "standard", config.ModeGlobal, true, true},
+			{"global_false_allows_empty", "strict", config.ModeGlobal, false, false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				repo, home, cfg := initTestRepo(t, tc.profile, "auto")
+				cfg.Mode = tc.mode
+				cfg.RequireSpecialistSkills = tc.requireBind
+				writeTestFile(t, filepath.Join(repo, "src", "app.go"), "package app\nfunc V() int { return 1 }\n")
+				runGit(t, repo, "add", ".")
+				runGit(t, repo, "commit", "-m", "change")
+				head := runGit(t, repo, "rev-parse", "HEAD")
+				treeHash, _, err := ComputeNonExemptTreeHash(ctx, repo, "main", head, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := RecordPendingReceipt(repo, "main", head, treeHash, false, []string{PassCodeReview}, cfg, config.ResolveOptions{HomeDir: home}); err != nil {
+					t.Fatal(err)
+				}
+				_, err = StampPass(ctx, repo, StampOptions{
+					BaseRef:   "main",
+					Pass:      PassCodeReview,
+					AgentID:   "rev-1",
+					ModelTier: config.ModelTierFlagship,
+					Effort:    config.EffortHigh,
+					HomeDir:   home,
+					Config:    cfg,
+				})
+				if tc.wantErr {
+					if err == nil || !strings.Contains(err.Error(), "require_specialist_skills=true") {
+						t.Fatalf("expected require_specialist_skills=true error, got %v", err)
+					}
+				} else if err != nil {
+					t.Fatalf("expected empty --loaded-skill to succeed when require_specialist_skills=false, got %v", err)
+				}
+			})
 		}
 	})
 }

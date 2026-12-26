@@ -50,8 +50,8 @@ type specContractMatcher struct {
 	protectedGlobs  []string
 }
 
-func newSpecContractMatcher(cfg *config.Config) specContractMatcher {
-	ci := runtime.GOOS == "windows"
+func newSpecContractMatcher(cfg *config.Config, caseInsensitive bool) specContractMatcher {
+	ci := caseInsensitive || runtime.GOOS == "windows"
 	rawRules := harnesses.AllRepoRuleCandidates()
 	rules := make([]string, 0, len(rawRules))
 	for _, cand := range rawRules {
@@ -120,12 +120,12 @@ func (m specContractMatcher) matches(relPath string) bool {
 	return false
 }
 
-func isSpecOrSkillContractPath(relPath string, cfg *config.Config) bool {
-	return newSpecContractMatcher(cfg).matches(relPath)
+func isSpecOrSkillContractPath(relPath string, cfg *config.Config, caseInsensitive bool) bool {
+	return newSpecContractMatcher(cfg, caseInsensitive).matches(relPath)
 }
 
-func collectSpecContractDriftPaths(files []ChangedFile, cfg *config.Config) []string {
-	matcher := newSpecContractMatcher(cfg)
+func collectSpecContractDriftPaths(files []ChangedFile, cfg *config.Config, caseInsensitive bool) []string {
+	matcher := newSpecContractMatcher(cfg, caseInsensitive)
 	seen := make(map[string]bool)
 	out := make([]string, 0)
 	for _, cf := range files {
@@ -1586,7 +1586,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		PriorFindings:            priorFindings,
 		PriorFindingsError:       priorFindingsErrNote,
 		SiblingSurface:           siblingSurface,
-		ContractDriftPaths:       collectSpecContractDriftPaths(files.reviewableFiles, cfg),
+		ContractDriftPaths:       collectSpecContractDriftPaths(files.reviewableFiles, cfg, caseInsensitive),
 		ArchitectSpec:            archSpec,
 		ConfigWarnings:           cfg.ConfigWarnings,
 	}, true)

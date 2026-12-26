@@ -1940,5 +1940,42 @@ func TestAuditFixesVendorFrontmatterDuplicateTierAndPresetPhaseCoordinator(t *te
 		if pktBefore.Fingerprint.RulesHash == pktAfter.Fingerprint.RulesHash {
 			t.Errorf("I7B-18: expected RulesHash to change after adding .github/copilot-instructions.md")
 		}
+
+		// I7C-1: Separator-normalized vendor model token matching (body + frontmatter + negative controls).
+		for _, tc := range []struct {
+			name    string
+			body    []string
+			fm      []string
+			wantErr bool
+		}{
+			{"body_gpt_hyphen", []string{"Use gpt-5 for coding."}, nil, true},
+			{"body_gpt_underscore", []string{"Use gpt_5 for coding."}, nil, true},
+			{"body_gpt_space", []string{"Use gpt 5 for coding."}, nil, true},
+			{"body_gpt4_underscore", []string{"Use gpt_4 here."}, nil, true},
+			{"body_o3_pro_underscore", []string{"Prefer o3_pro."}, nil, true},
+			{"body_o3_pro_space", []string{"Prefer o3 pro."}, nil, true},
+			{"body_claude_mythos_hyphen", []string{"Switch to claude-mythos."}, nil, true},
+			{"body_claude_mythos_underscore", []string{"Switch to claude_mythos."}, nil, true},
+			{"body_claude_mythos_space", []string{"Switch to Claude Mythos."}, nil, true},
+			{"fm_claude_mythos_underscore", nil, []string{"Tailored for claude_mythos"}, true},
+			{"fm_gpt5_space", nil, []string{"Optimized for GPT  5"}, true},
+			{"neg_gpt500", []string{"Protocol gpt-500 frame."}, nil, false},
+			{"neg_gpt4000", []string{"Part number gpt-4000."}, nil, false},
+			{"neg_mythos_alone", []string{"The mythos of clean code."}, nil, false},
+			{"neg_abstract_tier", []string{"Use flagship / high tier."}, []string{"Backend specialist"}, false},
+		} {
+			got := 0
+			validateNoVendorModelNamesInBody(tc.body, tc.fm, func(code, _, _ string) {
+				if code == "vendor_model_name" {
+					got++
+				}
+			})
+			if tc.wantErr && got == 0 {
+				t.Errorf("I7C-1 %s: expected vendor_model_name error, got 0", tc.name)
+			}
+			if !tc.wantErr && got > 0 {
+				t.Errorf("I7C-1 %s: expected 0 errors, got %d", tc.name, got)
+			}
+		}
 	})
 }
