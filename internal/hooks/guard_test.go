@@ -5272,10 +5272,12 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 		}
 
 		// Scenario 6: positive controls (PreToolUse & PostToolUse).
-		// 6a. Uncreated space-containing default XDG_CACHE_HOME cache target.
+		// 6a. Uncreated space-containing default XDG_CACHE_HOME/LOCALAPPDATA cache target.
 		defaultSpacedEnv := testEnv(h)
-		defaultSpacedEnv["XDG_CACHE_HOME"] = filepath.Join(base, "default space cache")
-		target6a := filepath.Join(defaultSpacedEnv["XDG_CACHE_HOME"], "stewardkit", "tailored", cacheID, "auditor", "SKILL.md")
+		spacedCacheBase := filepath.Join(base, "default space cache")
+		defaultSpacedEnv["XDG_CACHE_HOME"] = spacedCacheBase
+		defaultSpacedEnv["LOCALAPPDATA"] = spacedCacheBase
+		target6a := filepath.Join(spacedCacheBase, "stewardkit", "tailored", cacheID, "auditor", "SKILL.md")
 		// 6b. Existing custom --cache-dir with space.
 		customExisting := filepath.Join(base, "custom cache")
 		if err := os.MkdirAll(customExisting, 0o755); err != nil {
@@ -5491,7 +5493,11 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 			for _, profile := range []string{"strict", "standard"} {
 				t.Run("global_"+profile, func(t *testing.T) {
 					r, h, e := initTestGitRepo(t, "")
-					writeTestFile(t, filepath.Join(h, ".config", "stewardkit", "config.toml"), `[stewardkit]
+					ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: h, Env: e})
+					if err != nil {
+						t.Fatalf("config.UserConfigPath: %v", err)
+					}
+					writeTestFile(t, ucPath, `[stewardkit]
 schema_version = 1
 profile = "`+profile+`"
 orchestration_mode = "subagents"
@@ -14913,7 +14919,11 @@ security_audit_paths = ["internal/crypto/**"]
 		t.Run("9_global_mode_multidomain_coding_vs_noncoding", func(t *testing.T) {
 			r, h, e := initTestGitRepo(t, "")
 			runTestGit(t, r, "checkout", "-b", "feat/i7e-1-global")
-			writeTestFile(t, filepath.Join(h, ".config", "stewardkit", "config.toml"), `[stewardkit]
+			ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: h, Env: e})
+			if err != nil {
+				t.Fatalf("config.UserConfigPath: %v", err)
+			}
+			writeTestFile(t, ucPath, `[stewardkit]
 schema_version = 1
 profile = "standard"
 orchestration_mode = "subagents"

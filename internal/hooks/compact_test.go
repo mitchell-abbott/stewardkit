@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1015,20 +1016,22 @@ flagship = "opus"
 		}
 
 		// 1b. Canonicalized macOS /private/tmp/... XDG_CONFIG_HOME also triggers user_config_masked.
-		resPrivTmp, err := BuildCompactReminder(ctx, mRepo, CompactReminderOptions{
-			Event:    GuardEventSessionStart,
-			HomeDir:  mHome,
-			Env:      map[string]string{"HOME": mHome, "XDG_CONFIG_HOME": "/private/tmp/stewardkit-nonexistent-xdg"},
-			Platform: "darwin",
-		})
-		if err != nil {
-			t.Fatalf("BuildCompactReminder(private/tmp): %v", err)
-		}
-		if !strings.Contains(resPrivTmp.ReminderMarkdown, "user_config_masked") {
-			t.Errorf("expected user_config_masked for /private/tmp XDG_CONFIG_HOME:\n%s", resPrivTmp.ReminderMarkdown)
-		}
-		if strings.Contains(resPrivTmp.ReminderMarkdown, mHome) || strings.Contains(resPrivTmp.AdditionalContext, mHome) {
-			t.Errorf("user_config_masked warning (/private/tmp path) must not leak raw HOME path %q:\n%s", mHome, resPrivTmp.ReminderMarkdown)
+		if runtime.GOOS != "windows" {
+			resPrivTmp, err := BuildCompactReminder(ctx, mRepo, CompactReminderOptions{
+				Event:    GuardEventSessionStart,
+				HomeDir:  mHome,
+				Env:      map[string]string{"HOME": mHome, "XDG_CONFIG_HOME": "/private/tmp/stewardkit-nonexistent-xdg"},
+				Platform: "darwin",
+			})
+			if err != nil {
+				t.Fatalf("BuildCompactReminder(private/tmp): %v", err)
+			}
+			if !strings.Contains(resPrivTmp.ReminderMarkdown, "user_config_masked") {
+				t.Errorf("expected user_config_masked for /private/tmp XDG_CONFIG_HOME:\n%s", resPrivTmp.ReminderMarkdown)
+			}
+			if strings.Contains(resPrivTmp.ReminderMarkdown, mHome) || strings.Contains(resPrivTmp.AdditionalContext, mHome) {
+				t.Errorf("user_config_masked warning (/private/tmp path) must not leak raw HOME path %q:\n%s", mHome, resPrivTmp.ReminderMarkdown)
+			}
 		}
 
 		// 1c. Pre-loaded opts.Config fallback path in collectCompactUserConfigWarnings also
@@ -1403,7 +1406,11 @@ func TestCompactReminder_CoordinatorModelRoutingActionMatrix(t *testing.T) {
 		repo, home, env := initTestGitRepo(t, toml)
 		writeTestFile(t, filepath.Join(repo, ".stewardkit", "specialists", "coordinator", "SKILL.md"),
 			makeValidGuardSpecialistSkill("coordinator", "stewardkit-tailored-coordinator", "flagship", "high"), 0o644)
-		writeTestFile(t, filepath.Join(home, ".config", "stewardkit", "config.toml"), `[stewardkit]
+		ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.UserConfigPath: %v", err)
+		}
+		writeTestFile(t, ucPath, `[stewardkit]
 schema_version = 1
 [stewardkit.specialists.tier_map.claude]
 lightweight = ["haiku"]
