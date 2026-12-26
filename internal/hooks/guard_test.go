@@ -5503,9 +5503,13 @@ architect_handoff = "off"
 					backendSkill := filepath.Join(h, ".claude", "skills", "custom-backend", "SKILL.md")
 					gitSkill := filepath.Join(h, ".claude", "skills", "custom-git-workflow", "SKILL.md")
 					archSkill := filepath.Join(h, ".claude", "skills", "custom-architect", "SKILL.md")
+					researcherSkill := filepath.Join(h, ".claude", "skills", "custom-researcher", "SKILL.md")
+					coordSkill := filepath.Join(h, ".claude", "skills", "custom-coordinator", "SKILL.md")
 					writeTestFile(t, backendSkill, makeValidGuardSpecialistSkill("backend", "custom-backend", "standard", "medium"), 0o644)
 					writeTestFile(t, gitSkill, makeValidGuardSpecialistSkill("git-workflow", "custom-git-workflow", "standard", "medium"), 0o644)
 					writeTestFile(t, archSkill, makeValidGuardSpecialistSkill("architect", "custom-architect", "frontier", "high"), 0o644)
+					writeTestFile(t, researcherSkill, makeValidGuardSpecialistSkill("researcher", "custom-researcher", "standard", "medium"), 0o644)
+					writeTestFile(t, coordSkill, makeValidGuardSpecialistSkill("coordinator", "custom-coordinator", "flagship", "high"), 0o644)
 					gOpts := GuardOptions{Event: GuardEventPreToolUse, Format: HookFormatClaude, HomeDir: h, Env: e}
 
 					wantStrictDeny := GuardDecisionAllow
@@ -5515,10 +5519,11 @@ architect_handoff = "off"
 						wantStrictRule = "subagent_domain_mismatch"
 					}
 					for _, tc := range []struct {
-						name      string
-						toolInput map[string]any
-						wantDec   string
-						wantRule  string
+						name           string
+						toolInput      map[string]any
+						wantDec        string
+						wantRule       string
+						wantSoleReason bool
 					}{
 						{
 							name: "backend_with_Plan",
@@ -5561,6 +5566,46 @@ architect_handoff = "off"
 							},
 							wantDec: GuardDecisionAllow,
 						},
+						{
+							name: "multidomain_git_workflow_and_backend_with_research",
+							toolInput: map[string]any{
+								"subagent_type": "research",
+								"model":         "standard",
+								"prompt":        "Read " + gitSkill + " and " + backendSkill + " and cite Loaded skill: custom-git-workflow (" + gitSkill + ") and Loaded skill: custom-backend (" + backendSkill + ").",
+							},
+							wantDec:        wantStrictDeny,
+							wantRule:       wantStrictRule,
+							wantSoleReason: profile == "strict",
+						},
+						{
+							name: "multidomain_backend_and_architect_with_Plan",
+							toolInput: map[string]any{
+								"subagent_type": "Plan",
+								"model":         "frontier",
+								"prompt":        "Read " + backendSkill + " and " + archSkill + " and cite Loaded skill: custom-backend (" + backendSkill + ") and Loaded skill: custom-architect (" + archSkill + ").",
+							},
+							wantDec:        wantStrictDeny,
+							wantRule:       wantStrictRule,
+							wantSoleReason: profile == "strict",
+						},
+						{
+							name: "multidomain_architect_and_coordinator_with_Plan_allowed",
+							toolInput: map[string]any{
+								"subagent_type": "Plan",
+								"model":         "frontier",
+								"prompt":        "Read " + archSkill + " and " + coordSkill + " and cite Loaded skill: custom-architect (" + archSkill + ") and Loaded skill: custom-coordinator (" + coordSkill + ").",
+							},
+							wantDec: GuardDecisionAllow,
+						},
+						{
+							name: "multidomain_researcher_and_backend_with_research_allowed",
+							toolInput: map[string]any{
+								"subagent_type": "research",
+								"model":         "standard",
+								"prompt":        "Read " + researcherSkill + " and " + backendSkill + " and cite Loaded skill: custom-researcher (" + researcherSkill + ") and Loaded skill: custom-backend (" + backendSkill + ").",
+							},
+							wantDec: GuardDecisionAllow,
+						},
 					} {
 						t.Run(tc.name, func(t *testing.T) {
 							dec, err := EvaluateGuard(ctx, r, mustJSON(t, GuardInput{
@@ -5576,6 +5621,9 @@ architect_handoff = "off"
 							}
 							if tc.wantRule != "" && dec.Rule != tc.wantRule {
 								t.Fatalf("rule = %q, want %q", dec.Rule, tc.wantRule)
+							}
+							if tc.wantSoleReason && strings.Contains(dec.Reason, "multiple guards triggered") {
+								t.Fatalf("expected sole subagent_domain_mismatch trigger, got %q", dec.Reason)
 							}
 						})
 					}

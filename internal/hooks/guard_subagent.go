@@ -4716,9 +4716,10 @@ func checkPreToolUseSubagentSpawn(
 							})
 						}
 					}
-					if bound.boundDomain != "" {
-						if typeMismatch := checkSubagentTypeCompatibility(u.types, bound.boundDomain, cfg); typeMismatch != nil {
+					for _, dom := range bound.loadedDomains {
+						if typeMismatch := checkSubagentTypeCompatibility(u.types, dom, cfg); typeMismatch != nil {
 							required = append(required, *typeMismatch)
+							break
 						}
 					}
 					floorAllow, floorAdvisory, tel := evaluateSubagentModelFloor(input, resolvedRoot, bound, u.models, effectiveFormat, cfg)
