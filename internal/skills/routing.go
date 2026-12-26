@@ -1939,35 +1939,9 @@ func MatchSkillsFromDiff(
 		return nil, DiffSkillRouting{}, nil, newSkillsError("limit must be >= 1")
 	}
 
-	expandedRepo, err := config.ExpandUser(repoRoot)
+	root, resolvedHome, err := resolveSkillsRepoAndHomeDirs(repoRoot, opts.HomeDir, false)
 	if err != nil {
-		return nil, DiffSkillRouting{}, nil, wrapSkillsError(err, "unable to resolve repository directory %s: %v", repoRoot, err)
-	}
-	root, err := fsutil.ResolvePathStrictCycles(expandedRepo)
-	if err != nil {
-		return nil, DiffSkillRouting{}, nil, wrapSkillsError(err, "unable to resolve repository directory %s: %v", repoRoot, err)
-	}
-	info, statErr := os.Stat(root)
-	if statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
-			return nil, DiffSkillRouting{}, nil, newSkillsError("repository directory does not exist: %s", repoRoot)
-		}
-		return nil, DiffSkillRouting{}, nil, wrapSkillsError(statErr, "unable to inspect repository directory %s: %v", repoRoot, statErr)
-	}
-	if !info.IsDir() {
-		return nil, DiffSkillRouting{}, nil, newSkillsError("repository path is not a directory: %s", root)
-	}
-
-	resolvedHome := ""
-	if opts.HomeDir != "" {
-		expandedHome, err := config.ExpandUser(opts.HomeDir)
-		if err != nil {
-			return nil, DiffSkillRouting{}, nil, wrapSkillsError(err, "unable to resolve home directory %s: %v", opts.HomeDir, err)
-		}
-		resolvedHome, err = fsutil.ResolvePathStrictCycles(expandedHome)
-		if err != nil {
-			return nil, DiffSkillRouting{}, nil, wrapSkillsError(err, "unable to resolve home directory %s: %v", opts.HomeDir, err)
-		}
+		return nil, DiffSkillRouting{}, nil, err
 	}
 
 	cfg := opts.Config
@@ -2272,11 +2246,11 @@ func CollectTailorChangedFiles(
 
 	expandedRepo, err := config.ExpandUser(repoRoot)
 	if err != nil {
-		return nil, wrapSkillsError(err, "unable to resolve repository directory %s: %v", repoRoot, err)
+		return nil, wrapSkillsError(err, "unable to resolve repository directory %s: %s", prescreens.RedactSecretsInText(repoRoot), prescreens.RedactSecretsInText(err.Error()))
 	}
 	root, err := fsutil.ResolvePathStrictCycles(expandedRepo)
 	if err != nil {
-		return nil, wrapSkillsError(err, "unable to resolve repository directory %s: %v", repoRoot, err)
+		return nil, wrapSkillsError(err, "unable to resolve repository directory %s: %s", prescreens.RedactSecretsInText(repoRoot), prescreens.RedactSecretsInText(err.Error()))
 	}
 
 	toplevelRes, err := gitutil.RunGit(ctx, root, "rev-parse", "--show-toplevel")
@@ -2292,14 +2266,14 @@ func CollectTailorChangedFiles(
 	gitToplevel, err := fsutil.ResolvePathStrictCycles(strings.TrimSpace(toplevelRes.Stdout))
 	if err != nil {
 		if explicitBase {
-			return nil, wrapSkillsError(err, "unable to resolve git worktree for %s: %v", root, err)
+			return nil, wrapSkillsError(err, "unable to resolve git worktree for %s: %s", prescreens.RedactSecretsInText(root), prescreens.RedactSecretsInText(err.Error()))
 		}
 		return []string{}, nil
 	}
 	relSub, err := filepath.Rel(gitToplevel, root)
 	if err != nil || relSub == ".." || strings.HasPrefix(relSub, ".."+string(os.PathSeparator)) {
 		if explicitBase {
-			return nil, newSkillsError("unable to resolve git worktree for %s", root)
+			return nil, newSkillsError("unable to resolve git worktree for %s", prescreens.RedactSecretsInText(root))
 		}
 		return []string{}, nil
 	}

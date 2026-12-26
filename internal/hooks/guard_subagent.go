@@ -455,14 +455,6 @@ func lastSkillMDSuffixEnd(s string) int {
 	return -1
 }
 
-func startsAsSkillPath(cand string) bool {
-	slashIdx := strings.IndexAny(cand, "/\\")
-	if slashIdx < 0 {
-		return false
-	}
-	return strings.IndexFunc(cand[:slashIdx], unicode.IsSpace) < 0
-}
-
 func extractSubagentSkillPathsCapped(prompt string) ([]string, bool) {
 	if prompt == "" {
 		return nil, false
@@ -473,8 +465,79 @@ func extractSubagentSkillPathsCapped(prompt string) ([]string, bool) {
 	}
 	scanPrompt := prompt[:scanEnd]
 	seen := make(map[string]bool)
-	var delimitedEndToMinStart map[int]int
 	out := make([]string, 0, 4)
+	scanRE := func(firstRE, nextRE *regexp.Regexp) bool {
+		off := 0
+		for off < len(scanPrompt) {
+			re := nextRE
+			if off == 0 {
+				re = firstRE
+			}
+			loc := re.FindStringSubmatchIndex(scanPrompt[off:])
+			if len(loc) < 4 || loc[2] < 0 || loc[3] < 0 {
+				return false
+			}
+			cand := strings.TrimSpace(scanPrompt[off+loc[2] : off+loc[3]])
+			if cand != "" && !seen[cand] {
+				if len(out) >= maxSubagentSkillPathChecks {
+					return true
+				}
+				seen[cand] = true
+				out = append(out, cand)
+			}
+			advance := loc[1]
+			if advance <= 0 {
+				advance = 1
+			}
+			off += advance
+		}
+		return false
+	}
+	for _, pair := range [5][2]*regexp.Regexp{
+		{subagentBacktickSkillRE, subagentBacktickSkillRE},
+		{subagentDoubleQuoteSkillRE, subagentDoubleQuoteSkillRE},
+		{subagentSingleQuoteSkillRE, subagentSingleQuoteSkillRE},
+		{subagentParenSkillRE, subagentParenSkillRE},
+		{subagentSkillPathRE, subagentSkillPathAfterRE},
+	} {
+		if scanRE(pair[0], pair[1]) {
+			return out, true
+		}
+	}
+	return out, false
+}
+
+type subagentDelimSkillSpan struct {
+	start int
+	text  string
+}
+
+type subagentPass4SkillOcc struct {
+	enclosing []string // distinct delimited cand texts with d.start < p.start && p.end == d.end
+}
+
+type subagentSkillPathSpans struct {
+	fromDelim []string                           // deduplicated passes 0..3
+	pass4     []string                           // deduplicated pass 4
+	pass4Occs map[string][]subagentPass4SkillOcc // all pass-4 occurrences per cand
+}
+
+func extractSubagentSkillPathSpansCapped(prompt string) (subagentSkillPathSpans, bool) {
+	var res subagentSkillPathSpans
+	if prompt == "" {
+		return res, false
+	}
+	scanEnd := lastSkillMDSuffixEnd(prompt)
+	if scanEnd < 0 {
+		return res, false
+	}
+	scanPrompt := prompt[:scanEnd]
+	maxOccs := maxSubagentSkillPathChecks * 4
+	seenDelim := make(map[string]bool)
+	seenPass4 := make(map[string]bool)
+	var delimByEnd map[int][]subagentDelimSkillSpan
+	delimOccs := 0
+	pass4OccCount := 0
 	scanRE := func(firstRE, nextRE *regexp.Regexp, passIdx int) bool {
 		off := 0
 		for off < len(scanPrompt) {
@@ -495,33 +558,47 @@ func extractSubagentSkillPathsCapped(prompt string) ([]string, bool) {
 			tEnd := dEnd - trailTrim
 			cand := scanPrompt[tStart:tEnd]
 			if passIdx < 4 {
-				// Record span bounds BEFORE !seen[cand] so duplicate delimited occurrences
-				// (e.g. backticked Target SKILL.md Path + single-quoted validation command)
-				// both suppress pass-4 suffix splitting.
-				if cand != "" && startsAsSkillPath(cand) {
-					if delimitedEndToMinStart == nil {
-						delimitedEndToMinStart = make(map[int]int)
+				if cand != "" {
+					if delimOccs >= maxOccs {
+						return true
 					}
-					if prev, exists := delimitedEndToMinStart[tEnd]; !exists || tStart < prev {
-						delimitedEndToMinStart[tEnd] = tStart
+					delimOccs++
+					if delimByEnd == nil {
+						delimByEnd = make(map[int][]subagentDelimSkillSpan)
+					}
+					delimByEnd[tEnd] = append(delimByEnd[tEnd], subagentDelimSkillSpan{start: tStart, text: cand})
+					if !seenDelim[cand] {
+						if len(res.fromDelim) >= maxSubagentSkillPathChecks {
+							return true
+						}
+						seenDelim[cand] = true
+						res.fromDelim = append(res.fromDelim, cand)
 					}
 				}
-			} else if delimitedEndToMinStart != nil {
-				if minStart, ok := delimitedEndToMinStart[tEnd]; ok && minStart < tStart {
-					advance := loc[1]
-					if advance <= 0 {
-						advance = 1
-					}
-					off += advance
-					continue
-				}
-			}
-			if cand != "" && !seen[cand] {
-				if len(out) >= maxSubagentSkillPathChecks {
+			} else if cand != "" {
+				if pass4OccCount >= maxOccs {
 					return true
 				}
-				seen[cand] = true
-				out = append(out, cand)
+				pass4OccCount++
+				var enclosing []string
+				if delimByEnd != nil {
+					for _, d := range delimByEnd[tEnd] {
+						if d.start < tStart && !slices.Contains(enclosing, d.text) {
+							enclosing = append(enclosing, d.text)
+						}
+					}
+				}
+				if res.pass4Occs == nil {
+					res.pass4Occs = make(map[string][]subagentPass4SkillOcc)
+				}
+				res.pass4Occs[cand] = append(res.pass4Occs[cand], subagentPass4SkillOcc{enclosing: enclosing})
+				if !seenPass4[cand] {
+					if len(res.pass4) >= maxSubagentSkillPathChecks {
+						return true
+					}
+					seenPass4[cand] = true
+					res.pass4 = append(res.pass4, cand)
+				}
 			}
 			advance := loc[1]
 			if advance <= 0 {
@@ -539,10 +616,10 @@ func extractSubagentSkillPathsCapped(prompt string) ([]string, bool) {
 		{subagentSkillPathRE, subagentSkillPathAfterRE},
 	} {
 		if scanRE(pair[0], pair[1], passIdx) {
-			return out, true
+			return res, true
 		}
 	}
-	return out, false
+	return res, false
 }
 
 func extractSubagentSkillPaths(prompt string) []string {
@@ -622,7 +699,7 @@ func openRegularNonSymlinkAbsSkill(
 	// so in-repo absolute paths traversing an intermediate symlink are opened strictly
 	// through rootHandle (which rejects all internal and external symlinks) and fail closed.
 	if resolvedRoot != "" {
-		if lexRel, inside := lexicalRelWithinNonSymlinkRoot(resolvedRoot, rawAbs, platform); inside {
+		if lexRel, inside := lexicalRelWithinResolvedRoot(resolvedRoot, rawAbs, platform); inside {
 			if rootHandle == nil {
 				return nil, "", "", fsutil.ErrInvalidPath
 			}
@@ -1069,7 +1146,7 @@ func (r *subagentSkillResolver) isSpecialistStoreOrCachePath(raw string) bool {
 		if r.resolvedRoot == "" {
 			return false
 		}
-		lexRel, inside := lexicalRelWithinNonSymlinkRoot(r.resolvedRoot, expanded, r.opts.Platform)
+		lexRel, inside := lexicalRelWithinResolvedRoot(r.resolvedRoot, expanded, r.opts.Platform)
 		if !inside {
 			return false
 		}
@@ -1232,7 +1309,7 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 
 		if isValidSpecialistAuthorPrompt(text, r.resolvedRoot, r.cfg, r.opts) {
 			loadedSet["specialist-author"] = true
-			authorPaths, capped := extractSubagentSkillPathsCapped(text)
+			authorPaths, _, capped := resolveValidatedSpecialistAuthorPaths(text, r.resolvedRoot, r.cfg, r.opts)
 			if capped {
 				skillCapExceeded = true
 			}
@@ -2878,15 +2955,6 @@ func canonicalizePathForPlatform(raw, platform string) string {
 	return filepath.Clean(raw)
 }
 
-func storeDirsEqual(a, b, platform string) bool {
-	ca := strings.TrimRight(filepath.ToSlash(canonicalizePathForPlatform(a, platform)), "/")
-	cb := strings.TrimRight(filepath.ToSlash(canonicalizePathForPlatform(b, platform)), "/")
-	if isCaseInsensitivePlatform(platform) {
-		return strings.EqualFold(ca, cb)
-	}
-	return ca == cb
-}
-
 func validCacheAuthorTargetDomain(expanded, resolvedRoot string, cfg *config.Config, opts GuardOptions) (string, bool) {
 	if resolvedRoot == "" || !filepath.IsAbs(expanded) || hasRawDotDotSegment(expanded) {
 		return "", false
@@ -3031,6 +3099,101 @@ func loadedSkillClausesAllBindSpecialistAuthor(prompt, homeDir string) bool {
 	return foundAny && allValid
 }
 
+func resolveValidatedSpecialistAuthorPaths(
+	prompt, resolvedRoot string,
+	cfg *config.Config,
+	opts GuardOptions,
+) (effectivePaths []string, valid bool, capped bool) {
+	spans, capped := extractSubagentSkillPathSpansCapped(prompt)
+	if capped || (len(spans.fromDelim) == 0 && len(spans.pass4) == 0) {
+		return nil, false, capped
+	}
+	isRepoStorage := cfg != nil && cfg.Mode == config.ModeProject && strings.EqualFold(strings.TrimSpace(cfg.Specialists.Storage), "repo")
+	hasValidTarget := false
+	targetDomain := ""
+	validatedDelim := make(map[string]bool, len(spans.fromDelim))
+	checkOne := func(raw string) (ok, isAuthorOrTarget bool) {
+		expanded, expOK := expandSkillTildePath(raw, opts.HomeDir)
+		if !expOK {
+			return false, false
+		}
+		var (
+			dom      string
+			isTarget bool
+		)
+		if isRepoStorage {
+			dom, isTarget = validRepoAuthorTargetDomain(expanded, resolvedRoot, cfg, opts)
+		} else {
+			dom, isTarget = validCacheAuthorTargetDomain(expanded, resolvedRoot, cfg, opts)
+		}
+		isAuthorSkill := isSpecialistAuthorSkillPath(raw, opts.HomeDir)
+		if !isTarget && !isAuthorSkill {
+			return false, false
+		}
+		if isTarget {
+			hasValidTarget = true
+			if dom != "specialist-author" {
+				if targetDomain == "" {
+					targetDomain = dom
+				} else if targetDomain != dom {
+					return false, false
+				}
+			}
+		}
+		return true, true
+	}
+
+	for _, raw := range spans.fromDelim {
+		if isBareSkillMDToken(raw) {
+			continue
+		}
+		ok, isAuthorOrTarget := checkOne(raw)
+		if !ok {
+			return nil, false, false
+		}
+		if isAuthorOrTarget {
+			validatedDelim[raw] = true
+			effectivePaths = append(effectivePaths, raw)
+		}
+	}
+
+	for _, cand := range spans.pass4 {
+		if isBareSkillMDToken(cand) || validatedDelim[cand] {
+			continue
+		}
+		occs := spans.pass4Occs[cand]
+		allEnclosed := len(occs) > 0
+		for _, occ := range occs {
+			occEnclosed := false
+			for _, dText := range occ.enclosing {
+				if validatedDelim[dText] {
+					occEnclosed = true
+					break
+				}
+			}
+			if !occEnclosed {
+				allEnclosed = false
+				break
+			}
+		}
+		if allEnclosed {
+			continue
+		}
+		ok, isAuthorOrTarget := checkOne(cand)
+		if !ok {
+			return nil, false, false
+		}
+		if isAuthorOrTarget {
+			effectivePaths = append(effectivePaths, cand)
+		}
+	}
+
+	if !hasValidTarget {
+		return nil, false, false
+	}
+	return effectivePaths, true, false
+}
+
 func isValidSpecialistAuthorPrompt(prompt, resolvedRoot string, cfg *config.Config, opts GuardOptions) bool {
 	if cfg == nil || strings.EqualFold(strings.TrimSpace(cfg.Specialists.TailorMissing), "off") {
 		return false
@@ -3048,46 +3211,8 @@ func isValidSpecialistAuthorPrompt(prompt, resolvedRoot string, cfg *config.Conf
 	if indexFoldASCII(prompt, "loaded skill:") >= 0 && !loadedSkillClausesAllBindSpecialistAuthor(prompt, opts.HomeDir) {
 		return false
 	}
-	skillPaths, capped := extractSubagentSkillPathsCapped(prompt)
-	if capped || len(skillPaths) == 0 {
-		return false
-	}
-	isRepoStorage := cfg.Mode == config.ModeProject && strings.EqualFold(strings.TrimSpace(cfg.Specialists.Storage), "repo")
-	hasValidTarget := false
-	targetDomain := ""
-	for _, raw := range skillPaths {
-		if isBareSkillMDToken(raw) {
-			continue
-		}
-		expanded, ok := expandSkillTildePath(raw, opts.HomeDir)
-		if !ok {
-			return false
-		}
-		var (
-			dom      string
-			isTarget bool
-		)
-		if isRepoStorage {
-			dom, isTarget = validRepoAuthorTargetDomain(expanded, resolvedRoot, cfg, opts)
-		} else {
-			dom, isTarget = validCacheAuthorTargetDomain(expanded, resolvedRoot, cfg, opts)
-		}
-		isAuthorSkill := isSpecialistAuthorSkillPath(raw, opts.HomeDir)
-		if !isTarget && !isAuthorSkill {
-			return false
-		}
-		if isTarget {
-			hasValidTarget = true
-			if dom != "specialist-author" {
-				if targetDomain == "" {
-					targetDomain = dom
-				} else if targetDomain != dom {
-					return false
-				}
-			}
-		}
-	}
-	return hasValidTarget
+	_, valid, _ := resolveValidatedSpecialistAuthorPaths(prompt, resolvedRoot, cfg, opts)
+	return valid
 }
 
 func discoverRepoSpecialistDomains(resolvedRoot string, cfg *config.Config) []string {
@@ -3149,10 +3274,7 @@ func isSubagentBindingEnforced(cfg *config.Config, nonGitGlobal bool) bool {
 	if cfg == nil || strings.EqualFold(strings.TrimSpace(cfg.OrchestrationMode), "single-agent") {
 		return false
 	}
-	if nonGitGlobal || !cfg.RequireSpecialistSkills {
-		return false
-	}
-	return true
+	return !nonGitGlobal && cfg.RequireSpecialistSkills
 }
 
 func formatUnboundSubagentReason(subagentType string, hasSkillRef, hasExistingSkill, hasCitationReq bool, repoDomains []string) string {
@@ -5309,7 +5431,11 @@ func evaluateArchitectSpecScope(
 			secPaths = append(secPaths, p.rel)
 		}
 	}
-	hasAnySecSurface := len(skills.DetectSecuritySurfaces(secPaths, "", "")) > 0
+	secTriggers := skills.DetectSecuritySurfaces(secPaths, "", "")
+	secHitPaths := make(map[string]bool, len(secTriggers))
+	for _, tr := range secTriggers {
+		secHitPaths[tr.Path] = true
+	}
 	for i, p := range paths {
 		display := p.rel
 		if p.isDir {
@@ -5343,7 +5469,7 @@ func evaluateArchitectSpecScope(
 			hasBoundary = true
 			addTrigger("hub_path:" + sanitizeGuardAdvisoryInline(display))
 		}
-		if hasAnySecSurface && len(skills.DetectSecuritySurfaces([]string{secPaths[i]}, "", "")) > 0 {
+		if secHitPaths[secPaths[i]] {
 			hasBoundary = true
 			addTrigger("security_surface:" + sanitizeGuardAdvisoryInline(display))
 		}
@@ -5505,10 +5631,10 @@ func checkPreToolUseSubagentMessage(
 	blockedNewActive := cfg.Mode == config.ModeProject && !nonGitGlobal && resolvedRoot != "" && len(cfg.Bar.BlockedNewGlobs) > 0
 	archActive, archHandoff := isArchitectSpecGateActive(resolvedRoot, cfg, nonGitGlobal)
 
-	// I7B-1 (OD-1 Option A): classify worker replies (authenticated worker, leading
-	// "Loaded skill:" prefix, or verified non-coding SKILL.md domain binding) BEFORE
-	// evaluating either blocked_new_globs or architect_spec_missing so compliant
-	// Antigravity worker replies pass even when STEWARDKIT_LEAD_CONVERSATION_ID is unset.
+	// R4-3 (OD-1 Option A): strictly separate isWorkerReply (authenticated worker or
+	// leading "Loaded skill:" prefix -> immediate allow) from skipSpecForNonCoding
+	// (valid/safe non-coding SKILL.md target -> skip ONLY architect_spec_missing,
+	// never blocked_new_globs).
 	isWorkerReply := isAuthenticatedWorker
 	if !isWorkerReply && len(scanTexts) > 0 {
 		for _, t := range scanTexts {
@@ -5518,48 +5644,12 @@ func checkPreToolUseSubagentMessage(
 			}
 		}
 	}
-	var (
-		archSpecChecked bool
-		archBranch      string
-		archHasSpec     bool
-		archSpecErr     error
-	)
-	if !blockedNewActive && archActive && len(scanTexts) > 0 && !isWorkerReply {
-		archSpecChecked = true
-		archBranch, archHasSpec, archSpecErr = checkArchitectSpecState(resolvedRoot, cfg, opts)
-		if archHasSpec && archSpecErr == nil {
-			return allowGuardDecision(cfg.Mode, event, "", "", false), nil
-		}
-	}
-	if !isWorkerReply && len(scanTexts) > 0 {
-		hasSkillCandidate := false
-		for _, t := range scanTexts {
-			if lastSkillMDSuffixEnd(t) >= 0 {
-				hasSkillCandidate = true
-				break
-			}
-		}
-		if hasSkillCandidate {
-			resolver := newSubagentSkillResolver(resolvedRoot, cfg, opts)
-			bound := resolver.resolveBoundInfo(ctx, prompts, taskTexts)
-			resolver.close()
-			if len(bound.loadedDomains) > 0 {
-				hasCodingDomain := false
-				for _, dom := range bound.loadedDomains {
-					if isArchitectSpecCodingDomain(dom) {
-						hasCodingDomain = true
-						break
-					}
-				}
-				if !hasCodingDomain {
-					isWorkerReply = true
-				}
-			}
-		}
+	if isWorkerReply {
+		return allowGuardDecision(cfg.Mode, event, "", "", false), nil
 	}
 
 	var required []requiredAllowOnce
-	if blockedNewActive && !isWorkerReply {
+	if blockedNewActive {
 		if blockedHits := matchSubagentBlockedNewPaths(scanTexts, resolvedRoot, effectiveCwd, cfg.Bar.BlockedNewGlobs, opts); len(blockedHits) > 0 {
 			required = append(required, requiredAllowOnce{
 				action: sweepreceipt.AllowActionProtectedFile,
@@ -5573,16 +5663,41 @@ func checkPreToolUseSubagentMessage(
 		}
 	}
 
-	if archActive && len(scanTexts) > 0 && !isWorkerReply {
-		if !archSpecChecked {
-			archBranch, archHasSpec, archSpecErr = checkArchitectSpecState(resolvedRoot, cfg, opts)
-		}
+	if archActive && len(scanTexts) > 0 {
+		archBranch, archHasSpec, archSpecErr := checkArchitectSpecState(resolvedRoot, cfg, opts)
 		if !archHasSpec || archSpecErr != nil {
-			if reqAllow, _ := evaluateArchitectSpecBlockOrAdvisory(
-				archBranch, archSpecErr, archHandoff, true,
-				scanTexts, resolvedRoot, effectiveCwd, cfg, opts,
-			); reqAllow != nil {
-				required = append(required, *reqAllow)
+			skipSpecForNonCoding := false
+			hasSkillCandidate := false
+			for _, t := range scanTexts {
+				if lastSkillMDSuffixEnd(t) >= 0 {
+					hasSkillCandidate = true
+					break
+				}
+			}
+			if hasSkillCandidate {
+				resolver := newSubagentSkillResolver(resolvedRoot, cfg, opts)
+				bound := resolver.resolveBoundInfo(ctx, prompts, taskTexts)
+				resolver.close()
+				if bound.invalidSkillReason == "" && bound.unsafeSkillReason == "" && !bound.skillCapExceeded && len(bound.loadedDomains) > 0 {
+					hasCodingDomain := false
+					for _, dom := range bound.loadedDomains {
+						if isArchitectSpecCodingDomain(dom) {
+							hasCodingDomain = true
+							break
+						}
+					}
+					if !hasCodingDomain {
+						skipSpecForNonCoding = true
+					}
+				}
+			}
+			if !skipSpecForNonCoding {
+				if reqAllow, _ := evaluateArchitectSpecBlockOrAdvisory(
+					archBranch, archSpecErr, archHandoff, true,
+					scanTexts, resolvedRoot, effectiveCwd, cfg, opts,
+				); reqAllow != nil {
+					required = append(required, *reqAllow)
+				}
 			}
 		}
 	}

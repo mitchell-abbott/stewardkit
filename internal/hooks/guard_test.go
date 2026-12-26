@@ -4884,6 +4884,42 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("R4_2_DelimitedMultiSkillPathsNotSuppressed", func(t *testing.T) {
+		r42TOML := strings.Replace(minimalProjectTOML, `harnesses = ["claude"]`, "harnesses = [\"claude\"]\nrequire_specialist_skills = true", 1) + "\n[stewardkit.specialists]\nstorage = \"repo\"\ntailor_missing = \"auto\"\narchitect_handoff = \"off\"\n"
+		r, h, e := initTestGitRepo(t, r42TOML)
+		writeTestFile(t, filepath.Join(r, ".stewardkit", "specialists", "backend", "SKILL.md"), makeValidGuardSpecialistSkill("backend", "", "", ""), 0o644)
+		writeTestFile(t, filepath.Join(r, ".stewardkit", "specialists", "frontend", "SKILL.md"), makeValidGuardSpecialistSkill("frontend", "", "", ""), 0o644)
+		writeTestFile(t, filepath.Join(r, ".stewardkit", "specialists", "broken", "SKILL.md"), "---\nname: broken\nrecommended_model_tier: gpt-99\n---\n# stub\n", 0o644)
+		opts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: h, Env: e}
+
+		// 1. Parenthesized multi-path list: Pass 4 MUST extract both backend and frontend -> deny subagent_domain_mismatch.
+		decParen, err := EvaluateGuard(ctx, r, mustJSON(t, GuardInput{
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"prompt": "Read (.stewardkit/specialists/backend/SKILL.md, .stewardkit/specialists/frontend/SKILL.md) and cite Loaded skill: backend."},
+		}), opts)
+		if err != nil || decParen.Decision != GuardDecisionDeny || decParen.Rule != "subagent_domain_mismatch" {
+			t.Errorf("R4-2 parenthesized multi-path = (%+v, %v), want deny/subagent_domain_mismatch", decParen, err)
+		}
+
+		// 2. Backticked two-path list: Pass 4 MUST extract both -> deny subagent_domain_mismatch.
+		decBT2, err := EvaluateGuard(ctx, r, mustJSON(t, GuardInput{
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"prompt": "Read `.stewardkit/specialists/backend/SKILL.md, .stewardkit/specialists/frontend/SKILL.md` and cite Loaded skill: backend."},
+		}), opts)
+		if err != nil || decBT2.Decision != GuardDecisionDeny || decBT2.Rule != "subagent_domain_mismatch" {
+			t.Errorf("R4-2 backticked two-path = (%+v, %v), want deny/subagent_domain_mismatch", decBT2, err)
+		}
+
+		// 3. Backticked command wrapper containing broken skill: Pass 4 MUST extract broken skill -> deny invalid_specialist_skill.
+		decCmdBroken, err := EvaluateGuard(ctx, r, mustJSON(t, GuardInput{
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"prompt": "Read .stewardkit/specialists/backend/SKILL.md first.\nCite Loaded skill: <name> (<path>).\nRun `./stewardkit skills validate .stewardkit/specialists/broken/SKILL.md`."},
+		}), opts)
+		if err != nil || decCmdBroken.Decision != GuardDecisionDeny || decCmdBroken.Rule != "invalid_specialist_skill" {
+			t.Errorf("R4-2 backticked command wrapper broken skill = (%+v, %v), want deny/invalid_specialist_skill", decCmdBroken, err)
+		}
+	})
 }
 
 func TestGuardAntigravityProtojsonAndStopHook(t *testing.T) {
@@ -7855,6 +7891,96 @@ func TestGuardSubagentDomainMismatch(t *testing.T) {
 		}), preOpts)
 		if err != nil || decPassiveTemplate.Decision != GuardDecisionDeny || decPassiveTemplate.Rule != "subagent_domain_mismatch" {
 			t.Fatalf("70 passive SKILL.md mentions with template Loaded skill: = (%+v, %v), want fail-closed deny/subagent_domain_mismatch", decPassiveTemplate, err)
+		}
+	})
+
+	t.Run("R4_1_ExternalRepoAliasSymlinkContainmentAndGateAE", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX symlink test")
+		}
+		base := t.TempDir()
+		r := filepath.Join(base, "repo")
+		h := filepath.Join(base, "home")
+		e := testEnv(h)
+		strictR4TOML := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1) + "\n[stewardkit.specialists]\nstorage = \"repo\"\ntailor_missing = \"auto\"\narchitect_handoff = \"off\"\n"
+		writeTestFile(t, filepath.Join(r, ".stewardkit.toml"), strictR4TOML, 0o644)
+		runTestGit(t, r, "init", "-b", "main")
+		runTestGit(t, r, "config", "user.name", "Test")
+		runTestGit(t, r, "config", "user.email", "test@example.com")
+
+		extCanaryDir := filepath.Join(base, "ext-canary")
+		writeTestFile(t, filepath.Join(extCanaryDir, "sub", "SKILL.md"), "---\nname: ext\ndomain: canary-leak\n---\n# External Canary\n", 0o644)
+		if err := os.Symlink(extCanaryDir, filepath.Join(r, "linkext")); err != nil {
+			t.Fatalf("symlink linkext: %v", err)
+		}
+
+		// Repo specialist store cases: symlink skill, non-regular (dir) stub, broken Gate A-E stub.
+		realTarget := filepath.Join(extCanaryDir, "sym-target.md")
+		writeTestFile(t, realTarget, makeValidGuardSpecialistSkill("sym-repo", "", "", ""), 0o644)
+		specRoot := filepath.Join(r, ".stewardkit", "specialists")
+		if err := os.MkdirAll(filepath.Join(specRoot, "sym-repo"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realTarget, filepath.Join(specRoot, "sym-repo", "SKILL.md")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(specRoot, "nonreg", "SKILL.md"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, filepath.Join(specRoot, "broken-stub", "SKILL.md"), "---\nname: broken-stub\nrecommended_model_tier: gpt-99\n---\n# stub\n", 0o644)
+
+		extRepoLink := filepath.Join(base, "ext_repo_link")
+		if err := os.Symlink(r, extRepoLink); err != nil {
+			t.Fatalf("symlink ext_repo_link: %v", err)
+		}
+
+		// 1. <ext_repo_link>/linkext/sub/SKILL.md -> denied without reading outside canary.
+		strictOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: h, Env: e}
+		linkExtPath := filepath.Join(extRepoLink, "linkext", "sub", "SKILL.md")
+		decLinkExt, err := EvaluateGuard(ctx, r, mustJSON(t, GuardInput{
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"model": "standard", "prompt": fmt.Sprintf("Read %s and cite Loaded skill: ext (%s).", linkExtPath, linkExtPath)},
+		}), strictOpts)
+		if err != nil || decLinkExt.Decision != GuardDecisionDeny || decLinkExt.Rule != "unbound_subagent_spawn" {
+			t.Errorf("R4-1 ext_repo_link/linkext/sub/SKILL.md = (%+v, %v), want deny/unbound_subagent_spawn", decLinkExt, err)
+		}
+		if strings.Contains(decLinkExt.Reason, "canary-leak") {
+			t.Errorf("R4-1 leaked outside canary domain in deny reason: %q", decLinkExt.Reason)
+		}
+
+		// 2. <ext_repo_link>/.stewardkit/specialists/{sym-repo,nonreg,broken-stub}/SKILL.md
+		// MUST fail closed as invalid_specialist_skill under BOTH strict+allow-once --action all AND light.
+		lightCfg, err := config.Load(ctx, r, config.LoadOptions{HomeDir: h, Env: e})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		lightCopy := *lightCfg
+		lightCopy.Profile = "light"
+		lightCopy.RequireSpecialistSkills = false
+		lightOpts := GuardOptions{Event: GuardEventPreToolUse, Config: &lightCopy, HomeDir: h, Env: e}
+
+		for _, name := range []string{"sym-repo", "nonreg", "broken-stub"} {
+			badPath := filepath.Join(extRepoLink, ".stewardkit", "specialists", name, "SKILL.md")
+			payload := mustJSON(t, GuardInput{
+				ToolName:  "Agent",
+				ToolInput: map[string]any{"model": "standard", "prompt": fmt.Sprintf("Read %s and cite Loaded skill: %s (%s).", badPath, name, badPath)},
+			})
+			if _, gerr := sweepreceipt.GrantAllowOnce(ctx, r, sweepreceipt.AllowOnceOptions{
+				Action:  sweepreceipt.AllowActionAll,
+				Reason:  "r4-1 test must NOT bypass Gate A-E",
+				HomeDir: h,
+				Env:     e,
+			}); gerr != nil {
+				t.Fatalf("GrantAllowOnce: %v", gerr)
+			}
+			decStrict, serr := EvaluateGuard(ctx, r, payload, strictOpts)
+			if serr != nil || decStrict.Decision != GuardDecisionDeny || decStrict.Rule != "invalid_specialist_skill" {
+				t.Errorf("R4-1 strict+allow-once %s = (%+v, %v), want deny/invalid_specialist_skill", name, decStrict, serr)
+			}
+			decLight, lerr := EvaluateGuard(ctx, r, payload, lightOpts)
+			if lerr != nil || decLight.Decision != GuardDecisionDeny || decLight.Rule != "invalid_specialist_skill" {
+				t.Errorf("R4-1 light %s = (%+v, %v), want deny/invalid_specialist_skill", name, decLight, lerr)
+			}
 		}
 	})
 }
@@ -13827,6 +13953,112 @@ security_audit_paths = ["internal/crypto/**"]
 				if err != nil || dec.Decision != GuardDecisionAllow {
 					t.Errorf("I7C-6 scope dir %q = (%+v, %v), want allow (no false security surface or negated block)", dir, dec, err)
 				}
+			}
+		})
+
+		t.Run("R4_3_SendMessageBlockedNewOnNonCodingAndInvalidSkillNoSkip", func(t *testing.T) {
+			r43TOML := strings.Replace(
+				strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1),
+				`protected_files = ["docs/intent.md"]`,
+				`protected_files = ["docs/intent.md"]`+"\n"+`blocked_new_globs = ["internal/blocked/**"]`,
+				1,
+			) + "\n[stewardkit.specialists]\narchitect_handoff = \"auto\"\n"
+			r, h, e := initTestGitRepo(t, r43TOML)
+			runTestGit(t, r, "checkout", "-b", "feat/r43-send-message")
+			for _, spec := range []struct {
+				dom, tier, effort string
+			}{
+				{"testing", "standard", "medium"},
+				{"documentation", "lightweight", "medium"},
+				{"specialist-author", "flagship", "high"},
+				{"git-workflow", "lightweight", "low"},
+				{"researcher", "standard", "medium"},
+				{"auditor", "frontier", "high"},
+			} {
+				writeTestFile(t, filepath.Join(r, ".stewardkit", "specialists", spec.dom, "SKILL.md"),
+					makeValidGuardSpecialistSkill(spec.dom, "stewardkit-tailored-"+spec.dom, spec.tier, spec.effort), 0o644)
+			}
+			writeTestFile(t, filepath.Join(r, ".stewardkit", "specialists", "broken-nc", "SKILL.md"),
+				"---\nname: broken-nc\nrecommended_model_tier: gpt-99\n---\n# stub\n", 0o644)
+			gOpts := GuardOptions{Event: GuardEventPreToolUse, Format: HookFormatClaude, HomeDir: h, Env: e}
+
+			// 1. Lead send_message to non-coding domains targeting blocked_new_globs -> MUST DENY blocked_new_globs.
+			for _, dom := range []string{"testing", "documentation", "specialist-author", "git-workflow"} {
+				dec, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+					Cwd:      r,
+					ToolName: "send_message",
+					ToolInput: map[string]any{
+						"Message": fmt.Sprintf("Read .stewardkit/specialists/%s/SKILL.md and create internal/blocked/new.go.", dom),
+					},
+				}), gOpts)
+				if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "blocked_new_globs" {
+					t.Errorf("R4-3 Lead send_message to %s targeting blocked_new_globs = (%+v, %v), want deny/blocked_new_globs", dom, dec, err)
+				}
+			}
+
+			// 2. Lead send_message citing broken non-coding SKILL.md with multi-file target -> MUST NOT skip architect_spec_missing.
+			decBroken, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+				Cwd:      r,
+				ToolName: "send_message",
+				ToolInput: map[string]any{
+					"Message": "Read .stewardkit/specialists/broken-nc/SKILL.md and edit internal/a/one.go and internal/b/two.go.",
+				},
+			}), gOpts)
+			if err != nil || decBroken.Decision != GuardDecisionDeny || decBroken.Rule != "architect_spec_missing" {
+				t.Errorf("R4-3 broken non-coding skill skipped architect_spec_missing: (%+v, %v)", decBroken, err)
+			}
+
+			// 3. Valid Lead dispatch to researcher/auditor (no blocked_new_globs) -> ALLOW.
+			for _, dom := range []string{"researcher", "auditor"} {
+				dec, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+					Cwd:      r,
+					ToolName: "send_message",
+					ToolInput: map[string]any{
+						"Message": fmt.Sprintf("Read .stewardkit/specialists/%s/SKILL.md and inspect internal/a/one.go and internal/b/two.go.", dom),
+					},
+				}), gOpts)
+				if err != nil || dec.Decision != GuardDecisionAllow {
+					t.Errorf("R4-3 valid Lead dispatch to %s = (%+v, %v), want allow", dom, dec, err)
+				}
+			}
+
+			// 4. Compliant worker reply (leading "Loaded skill:" or authenticated AgentType) -> ALLOW.
+			decWorkerPrefix, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+				Cwd:      r,
+				ToolName: "send_message",
+				ToolInput: map[string]any{
+					"Message": "Loaded skill: testing (.stewardkit/specialists/testing/SKILL.md)\nDo not create internal/blocked/new.go yet.",
+				},
+			}), gOpts)
+			if err != nil || decWorkerPrefix.Decision != GuardDecisionAllow {
+				t.Errorf("R4-3 compliant worker reply (Loaded skill: prefix) = (%+v, %v), want allow", decWorkerPrefix, err)
+			}
+		})
+
+		t.Run("R4_10_MultiPathSecuritySurfaceSingleBatchLookup", func(t *testing.T) {
+			r, h, e := initTestGitRepo(t, strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1)+"\n[stewardkit.specialists]\narchitect_handoff = \"auto\"\n")
+			runTestGit(t, r, "checkout", "-b", "feat/r410-batch-sec")
+			writeTestFile(t, filepath.Join(r, ".stewardkit", "specialists", "backend", "SKILL.md"),
+				makeValidGuardSpecialistSkill("backend", "stewardkit-tailored-backend", "standard", "medium"), 0o644)
+			gOpts := GuardOptions{Event: GuardEventPreToolUse, Format: HookFormatClaude, HomeDir: h, Env: e}
+			bound := "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md) [tailored]. "
+			// Mix of normal file, security-surface file, and non-security dir.
+			dec, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+				Cwd:      r,
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"model":  "standard",
+					"prompt": bound + "Update pkg/plain/helper.go, internal/auth/token.go, and pkg/plain/.",
+				},
+			}), gOpts)
+			if err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "architect_spec_missing" {
+				t.Fatalf("R4-10 batch security surface = (%+v, %v), want deny/architect_spec_missing", dec, err)
+			}
+			if !strings.Contains(dec.Reason, "security_surface:internal/auth/token.go") {
+				t.Errorf("R4-10 missing security_surface:internal/auth/token.go in reason: %q", dec.Reason)
+			}
+			if strings.Contains(dec.Reason, "security_surface:pkg/plain/") {
+				t.Errorf("R4-10 unexpected security_surface on non-security dir pkg/plain/: %q", dec.Reason)
 			}
 		})
 	})

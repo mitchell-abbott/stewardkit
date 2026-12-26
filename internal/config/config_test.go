@@ -4392,6 +4392,27 @@ func TestBarBlockedNewAndRatchetNoGrowthGlobs(t *testing.T) {
 		}); got != "" {
 			t.Fatalf("DetectMaskedUserConfigWarning with existing config.toml = %q, want empty", got)
 		}
+
+		// R4-9: unset and non-temp XDG_CONFIG_HOME short-circuit to "" purely in-memory.
+		if got := config.DetectMaskedUserConfigWarning(config.ResolveOptions{
+			HomeDir:  tmpHome,
+			Platform: "linux",
+			Env: map[string]string{
+				"HOME": tmpHome,
+			},
+		}); got != "" {
+			t.Fatalf("DetectMaskedUserConfigWarning with unset XDG_CONFIG_HOME = %q, want empty", got)
+		}
+		if got := config.DetectMaskedUserConfigWarning(config.ResolveOptions{
+			HomeDir:  tmpHome,
+			Platform: "linux",
+			Env: map[string]string{
+				"HOME":            tmpHome,
+				"XDG_CONFIG_HOME": "/opt/stewardkit-non-temp-xdg",
+			},
+		}); got != "" {
+			t.Fatalf("DetectMaskedUserConfigWarning with non-temp XDG_CONFIG_HOME = %q, want empty", got)
+		}
 	})
 
 	t.Run("I7B_4_user_config_flat_items_41_key_completeness", func(t *testing.T) {

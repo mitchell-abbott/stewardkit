@@ -120,10 +120,6 @@ func (m specContractMatcher) matches(relPath string) bool {
 	return false
 }
 
-func isSpecOrSkillContractPath(relPath string, cfg *config.Config, caseInsensitive bool) bool {
-	return newSpecContractMatcher(cfg, caseInsensitive).matches(relPath)
-}
-
 func collectSpecContractDriftPaths(files []ChangedFile, cfg *config.Config, caseInsensitive bool) []string {
 	matcher := newSpecContractMatcher(cfg, caseInsensitive)
 	seen := make(map[string]bool)

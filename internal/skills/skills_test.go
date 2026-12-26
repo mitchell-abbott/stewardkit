@@ -1216,6 +1216,81 @@ func TestMatchSkillsFromDiffEndToEndAndAuditToggles(t *testing.T) {
 			t.Errorf("CollectTailorChangedFiles(icase monorepo) = %v, want auth.go and main.go", tailorChanged)
 		}
 	})
+
+	t.Run("R4_8_RepoAndHomeDirErrorsRedactSecrets", func(t *testing.T) {
+		ctx := context.Background()
+		secretTok := "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+		tmp := t.TempDir()
+		missingRepo := filepath.Join(tmp, "missing-"+secretTok)
+		fileRepo := filepath.Join(tmp, "file-"+secretTok)
+		if err := os.WriteFile(fileRepo, []byte("not a dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		assertRedactedErr := func(label string, err error) {
+			t.Helper()
+			if err == nil {
+				t.Fatalf("R4-8 %s: expected error, got nil", label)
+			}
+			var sErr *SkillsError
+			if !errors.As(err, &sErr) {
+				t.Fatalf("R4-8 %s: expected *SkillsError, got %T (%v)", label, err, err)
+			}
+			if strings.Contains(err.Error(), secretTok) {
+				t.Fatalf("R4-8 %s: error leaked raw secret token: %q", label, err.Error())
+			}
+		}
+
+		for _, tc := range []struct {
+			label string
+			repo  string
+		}{
+			{"missing", missingRepo},
+			{"regular_file", fileRepo},
+		} {
+			_, err := ListBlueprints(ctx, ListBlueprintsOptions{RepoRoot: tc.repo})
+			assertRedactedErr("ListBlueprints/"+tc.label, err)
+
+			_, err = MatchSkillsForPresetOrDomains(ctx, tc.repo, PresetOrDomainsMatchOptions{Preset: "arena"})
+			assertRedactedErr("MatchSkillsForPresetOrDomains/"+tc.label, err)
+
+			_, _, _, err = MatchSkillsFromDiff(ctx, tc.repo, MatchFromDiffOptions{})
+			assertRedactedErr("MatchSkillsFromDiff/"+tc.label, err)
+
+			_, err = DiscoverSkills(ctx, DiscoverOptions{RepoRoot: tc.repo})
+			assertRedactedErr("DiscoverSkills/"+tc.label, err)
+		}
+
+		if runtime.GOOS != "windows" {
+			validRepo := filepath.Join(tmp, "valid-repo")
+			if err := os.MkdirAll(validRepo, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			loopA := filepath.Join(tmp, "loop-a-"+secretTok)
+			loopB := filepath.Join(tmp, "loop-b-"+secretTok)
+			if err := os.Symlink(loopB, loopA); err != nil {
+				t.Skipf("os.Symlink unavailable: %v", err)
+			}
+			if err := os.Symlink(loopA, loopB); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err := ListBlueprints(ctx, ListBlueprintsOptions{RepoRoot: validRepo, HomeDir: loopA})
+			assertRedactedErr("ListBlueprints/cyclic_home", err)
+
+			_, err = MatchSkillsForPresetOrDomains(ctx, validRepo, PresetOrDomainsMatchOptions{Preset: "arena", HomeDir: loopA})
+			assertRedactedErr("MatchSkillsForPresetOrDomains/cyclic_home", err)
+
+			_, _, _, err = MatchSkillsFromDiff(ctx, validRepo, MatchFromDiffOptions{HomeDir: loopA})
+			assertRedactedErr("MatchSkillsFromDiff/cyclic_home", err)
+
+			_, err = DiscoverSkills(ctx, DiscoverOptions{HomeDir: loopA})
+			assertRedactedErr("DiscoverSkills/cyclic_home", err)
+
+			_, err = CollectTailorChangedFiles(ctx, loopA, nil, "main", true)
+			assertRedactedErr("CollectTailorChangedFiles/cyclic_repo", err)
+		}
+	})
 }
 
 func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {

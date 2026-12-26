@@ -707,6 +707,10 @@ func isTempDirPath(p string) bool {
 // platforms without a user config file present, or "" when a user config file
 // exists, is inaccessible, or no masking is detected.
 func DetectMaskedUserConfigWarning(opts ResolveOptions) string {
+	warn := detectMaskedUserConfigWarning(opts)
+	if warn == "" {
+		return ""
+	}
 	ucFile, err := UserConfigPath(opts)
 	if err != nil {
 		return ""
@@ -715,7 +719,7 @@ func DetectMaskedUserConfigWarning(opts ResolveOptions) string {
 	if err != nil || exists || diagWarn != "" {
 		return ""
 	}
-	return detectMaskedUserConfigWarning(opts)
+	return warn
 }
 
 func detectMaskedUserConfigWarning(opts ResolveOptions) string {

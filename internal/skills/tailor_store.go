@@ -875,18 +875,10 @@ func ExceedsAgeDays(now, gen time.Time, maxDays int) bool {
 	return days == int64(maxDays) && (remSec > 0 || dNsec > 0)
 }
 
-// inspectStrictTierEffortFrontmatter parses the YAML frontmatter block with
+// inspectStrictTierEffortFrontmatterBody parses the YAML frontmatter block with
 // yaml.v4 to enforce Gate A's strict plain-scalar and symmetric pair rules for
 // recommended_model_tier / recommended_effort so store loading and skills validate
 // never disagree.
-func inspectStrictTierEffortFrontmatter(text string) (hasTier, hasEffort bool, errMsg string) {
-	_, _, _, fmBody, _, ok := splitYAMLFrontmatterBlock(text)
-	if !ok {
-		return false, false, ""
-	}
-	return inspectStrictTierEffortFrontmatterBody(fmBody)
-}
-
 func inspectStrictTierEffortFrontmatterBody(fmBody string) (hasTier, hasEffort bool, errMsg string) {
 	if strings.TrimSpace(fmBody) == "" {
 		return false, false, ""

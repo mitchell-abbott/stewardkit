@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
-	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
 	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/perfspecs"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
@@ -1093,39 +1092,9 @@ func ListBlueprints(ctx context.Context, opts ListBlueprintsOptions) (Blueprints
 		)
 	}
 
-	rawRepo := strings.TrimSpace(opts.RepoRoot)
-	if rawRepo == "" {
-		rawRepo = "."
-	}
-	expandedRepo, err := config.ExpandUser(rawRepo)
+	root, resolvedHome, err := resolveSkillsRepoAndHomeDirs(opts.RepoRoot, opts.HomeDir, true)
 	if err != nil {
-		return BlueprintsListResult{}, wrapSkillsError(err, "unable to resolve repository directory %s: %s", prescreens.RedactSecretsInText(rawRepo), prescreens.RedactSecretsInText(err.Error()))
-	}
-	root, err := fsutil.ResolvePathStrictCycles(expandedRepo)
-	if err != nil {
-		return BlueprintsListResult{}, wrapSkillsError(err, "unable to resolve repository directory %s: %s", prescreens.RedactSecretsInText(rawRepo), prescreens.RedactSecretsInText(err.Error()))
-	}
-	info, statErr := os.Stat(root)
-	if statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
-			return BlueprintsListResult{}, newSkillsError("repository directory does not exist: %s", prescreens.RedactSecretsInText(rawRepo))
-		}
-		return BlueprintsListResult{}, wrapSkillsError(statErr, "unable to inspect repository directory %s: %s", prescreens.RedactSecretsInText(rawRepo), prescreens.RedactSecretsInText(statErr.Error()))
-	}
-	if !info.IsDir() {
-		return BlueprintsListResult{}, newSkillsError("repository path is not a directory: %s", prescreens.RedactSecretsInText(root))
-	}
-
-	resolvedHome := ""
-	if opts.HomeDir != "" {
-		expandedHome, hErr := config.ExpandUser(opts.HomeDir)
-		if hErr != nil {
-			return BlueprintsListResult{}, wrapSkillsError(hErr, "unable to resolve home directory %s: %s", prescreens.RedactSecretsInText(opts.HomeDir), prescreens.RedactSecretsInText(hErr.Error()))
-		}
-		resolvedHome, hErr = fsutil.ResolvePathStrictCycles(expandedHome)
-		if hErr != nil {
-			return BlueprintsListResult{}, wrapSkillsError(hErr, "unable to resolve home directory %s: %s", prescreens.RedactSecretsInText(opts.HomeDir), prescreens.RedactSecretsInText(hErr.Error()))
-		}
+		return BlueprintsListResult{}, err
 	}
 
 	resolvedCfg, err := config.ResolveWithSources(ctx, root, config.LoadOptions{
@@ -1500,39 +1469,9 @@ func MatchSkillsForPresetOrDomains(
 		return PresetMatchResult{}, newSkillsError("at least one of --preset or --domain must be specified")
 	}
 
-	rawRepo := strings.TrimSpace(repoRoot)
-	if rawRepo == "" {
-		rawRepo = "."
-	}
-	expandedRepo, err := config.ExpandUser(rawRepo)
+	root, resolvedHome, err := resolveSkillsRepoAndHomeDirs(repoRoot, opts.HomeDir, true)
 	if err != nil {
-		return PresetMatchResult{}, wrapSkillsError(err, "unable to resolve repository directory %s: %s", prescreens.RedactSecretsInText(rawRepo), prescreens.RedactSecretsInText(err.Error()))
-	}
-	root, err := fsutil.ResolvePathStrictCycles(expandedRepo)
-	if err != nil {
-		return PresetMatchResult{}, wrapSkillsError(err, "unable to resolve repository directory %s: %s", prescreens.RedactSecretsInText(rawRepo), prescreens.RedactSecretsInText(err.Error()))
-	}
-	info, statErr := os.Stat(root)
-	if statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
-			return PresetMatchResult{}, newSkillsError("repository directory does not exist: %s", prescreens.RedactSecretsInText(rawRepo))
-		}
-		return PresetMatchResult{}, wrapSkillsError(statErr, "unable to inspect repository directory %s: %s", prescreens.RedactSecretsInText(rawRepo), prescreens.RedactSecretsInText(statErr.Error()))
-	}
-	if !info.IsDir() {
-		return PresetMatchResult{}, newSkillsError("repository path is not a directory: %s", prescreens.RedactSecretsInText(root))
-	}
-
-	resolvedHome := ""
-	if opts.HomeDir != "" {
-		expandedHome, hErr := config.ExpandUser(opts.HomeDir)
-		if hErr != nil {
-			return PresetMatchResult{}, wrapSkillsError(hErr, "unable to resolve home directory %s: %s", prescreens.RedactSecretsInText(opts.HomeDir), prescreens.RedactSecretsInText(hErr.Error()))
-		}
-		resolvedHome, hErr = fsutil.ResolvePathStrictCycles(expandedHome)
-		if hErr != nil {
-			return PresetMatchResult{}, wrapSkillsError(hErr, "unable to resolve home directory %s: %s", prescreens.RedactSecretsInText(opts.HomeDir), prescreens.RedactSecretsInText(hErr.Error()))
-		}
+		return PresetMatchResult{}, err
 	}
 
 	cfg := opts.Config
