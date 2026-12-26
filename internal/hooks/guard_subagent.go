@@ -1064,6 +1064,7 @@ type subagentBoundResolution struct {
 	skillCapExceeded           bool
 	reservedStewardRef         bool
 	explicitReservedStewardRef bool
+	explicitLoadedSkillRef     bool
 	invalidSkillReason         string
 	unsafeSkillReason          string
 }
@@ -1175,6 +1176,7 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 	skillCapExceeded := false
 	reservedStewardRef := false
 	explicitReservedStewardRef := false
+	explicitLoadedSkillRef := false
 	invalidSkillReason := ""
 	unsafeSkillReason := ""
 
@@ -1191,7 +1193,13 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 	}
 
 	resolveWithBudget := func(raw string, fromLoadedClause, explicitBinding bool) (string, bool) {
+		if fromLoadedClause && explicitBinding && !isBareSkillMDToken(raw) {
+			explicitLoadedSkillRef = true
+		}
 		if meta, cached := r.metaCache[raw]; cached {
+			if fromLoadedClause && explicitBinding && r.existsCache[raw] {
+				explicitLoadedSkillRef = true
+			}
 			if meta.reservedSteward {
 				reservedStewardRef = true
 				if explicitBinding {
@@ -1238,6 +1246,9 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 			}
 			r.metaCache[raw] = emptyMeta
 			return "", false
+		}
+		if fromLoadedClause && explicitBinding {
+			explicitLoadedSkillRef = true
 		}
 		meta := resolveSkillMetaFromData(
 			ctx, raw, data, oversize, repoRel, parentBase, r.resolvedRoot, r.rootHandle, r.cfg, r.opts, r.caseInsensitive,
@@ -1420,6 +1431,7 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 				skillCapExceeded:           skillCapExceeded,
 				reservedStewardRef:         reservedStewardRef,
 				explicitReservedStewardRef: explicitReservedStewardRef,
+				explicitLoadedSkillRef:     explicitLoadedSkillRef,
 				invalidSkillReason:         invalidSkillReason,
 				unsafeSkillReason:          unsafeSkillReason,
 			}
@@ -1430,6 +1442,7 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 			skillCapExceeded:           skillCapExceeded,
 			reservedStewardRef:         reservedStewardRef,
 			explicitReservedStewardRef: explicitReservedStewardRef,
+			explicitLoadedSkillRef:     explicitLoadedSkillRef,
 			invalidSkillReason:         invalidSkillReason,
 			unsafeSkillReason:          unsafeSkillReason,
 		}
@@ -1438,6 +1451,7 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 		skillCapExceeded:           skillCapExceeded,
 		reservedStewardRef:         reservedStewardRef,
 		explicitReservedStewardRef: explicitReservedStewardRef,
+		explicitLoadedSkillRef:     explicitLoadedSkillRef,
 		invalidSkillReason:         invalidSkillReason,
 		unsafeSkillReason:          unsafeSkillReason,
 	}
@@ -4681,6 +4695,12 @@ func checkPreToolUseSubagentSpawn(
 							strings.Join(prescreens.RedactStringSlice(bound.loadedDomains), ", "),
 						),
 					})
+				} else if projectExplicitMismatch && bound.explicitLoadedSkillRef && bound.boundDomain == "" {
+					required = append(required, requiredAllowOnce{
+						action: sweepreceipt.AllowActionAll,
+						rule:   "subagent_domain_mismatch",
+						reason: "subagent specialist binding resolved 0 valid specialist domains (reserved steward-* workflow skills or unresolved paths cannot satisfy specialist binding); bind a matched specialist SKILL.md",
+					})
 				} else {
 					if projectExplicitMismatch && bound.boundDomain == "git-workflow" {
 						scanTexts := append(slices.Clone(u.prompts), u.taskTexts...)
@@ -4696,7 +4716,7 @@ func checkPreToolUseSubagentSpawn(
 							})
 						}
 					}
-					if projectExplicitMismatch && bound.boundDomain != "" {
+					if bound.boundDomain != "" {
 						if typeMismatch := checkSubagentTypeCompatibility(u.types, bound.boundDomain, cfg); typeMismatch != nil {
 							required = append(required, *typeMismatch)
 						}

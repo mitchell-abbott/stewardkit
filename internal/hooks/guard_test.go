@@ -5311,6 +5311,278 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("NonEnforcedExplicitZeroDomainAndGlobalStrictTypeCompat", func(t *testing.T) {
+		// 1. Project Mode standard & strict (require_specialist_skills = false).
+		for _, profile := range []string{"standard", "strict"} {
+			t.Run("project_"+profile, func(t *testing.T) {
+				projTOML := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "`+profile+`"`+"\nrequire_specialist_skills = false", 1) +
+					"\n[stewardkit.specialists]\nstorage = \"repo\"\ntailor_missing = \"auto\"\narchitect_handoff = \"off\"\n"
+				r, h, e := initTestGitRepo(t, projTOML)
+				writeTestFile(t, filepath.Join(r, ".stewardkit", "specialists", "backend", "SKILL.md"),
+					makeValidGuardSpecialistSkill("backend", "stewardkit-tailored-backend", "standard", "medium"), 0o644)
+				writeTestFile(t, filepath.Join(r, "bad_dir", "SKILL.md"),
+					"---\nname: bad-domainless\ndescription: no domain field\n---\n# Body\n", 0o644)
+				gOpts := GuardOptions{Event: GuardEventPreToolUse, Format: HookFormatClaude, HomeDir: h, Env: e}
+				validBackend := "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md) [tailored]."
+
+				for _, tc := range []struct {
+					name      string
+					toolName  string
+					toolInput map[string]any
+					wantDec   string
+					wantRule  string
+					wantSub   string
+				}{
+					{
+						name:     "explicit_nonexistent_skill",
+						toolName: "Agent",
+						toolInput: map[string]any{
+							"prompt": "Loaded skill: ghost (.stewardkit/specialists/nonexistent/SKILL.md)\nList files in cmd/.",
+						},
+						wantDec:  GuardDecisionDeny,
+						wantRule: "subagent_domain_mismatch",
+						wantSub:  "resolved 0 valid specialist domains",
+					},
+					{
+						name:     "explicit_domainless_regular_file",
+						toolName: "Agent",
+						toolInput: map[string]any{
+							"prompt": "Loaded skill: bad (bad_dir/SKILL.md)\nList files in cmd/.",
+						},
+						wantDec:  GuardDecisionDeny,
+						wantRule: "subagent_domain_mismatch",
+						wantSub:  "resolved 0 valid specialist domains",
+					},
+					{
+						name:     "explicit_nonexistent_in_tasks_array",
+						toolName: "swarm",
+						toolInput: map[string]any{
+							"action": "add",
+							"tasks":  []any{"Loaded skill: ghost (.stewardkit/specialists/nonexistent/SKILL.md)"},
+						},
+						wantDec:  GuardDecisionDeny,
+						wantRule: "subagent_domain_mismatch",
+						wantSub:  "resolved 0 valid specialist domains",
+					},
+					{
+						name:     "swarm_passive_then_explicit_cache_hit_denied",
+						toolName: "swarm",
+						toolInput: map[string]any{
+							"action": "add",
+							"workers": []any{
+								map[string]any{
+									"name":   "worker-1",
+									"prompt": "Check .stewardkit/specialists/ghost/SKILL.md for background.",
+								},
+								map[string]any{
+									"name":   "worker-2",
+									"prompt": "Loaded skill: ghost (.stewardkit/specialists/ghost/SKILL.md)\nList files.",
+								},
+							},
+						},
+						wantDec:  GuardDecisionDeny,
+						wantRule: "subagent_domain_mismatch",
+						wantSub:  "resolved 0 valid specialist domains",
+					},
+					{
+						name:     "swarm_unbound_then_valid_bound_allowed",
+						toolName: "swarm",
+						toolInput: map[string]any{
+							"action": "add",
+							"workers": []any{
+								map[string]any{
+									"name":   "worker-1",
+									"prompt": "List files in cmd/.",
+								},
+								map[string]any{
+									"name":   "worker-2",
+									"model":  "standard",
+									"prompt": validBackend + "\nInspect internal/app/.",
+								},
+							},
+						},
+						wantDec: GuardDecisionAllow,
+					},
+					{
+						name:     "legitimate_unbound_spawn_allowed",
+						toolName: "Agent",
+						toolInput: map[string]any{
+							"prompt": "List files in cmd/",
+						},
+						wantDec: GuardDecisionAllow,
+					},
+					{
+						name:     "passive_nonexistent_without_loaded_skill_allowed",
+						toolName: "Agent",
+						toolInput: map[string]any{
+							"prompt": "Check if custom/foo/SKILL.md exists.",
+						},
+						wantDec: GuardDecisionAllow,
+					},
+					{
+						name:     "prose_bare_skill_md_allowed",
+						toolName: "Agent",
+						toolInput: map[string]any{
+							"prompt": "Check why Loaded skill: lines mention SKILL.md",
+						},
+						wantDec: GuardDecisionAllow,
+					},
+					{
+						name:     "valid_specialist_author_uncreated_target_allowed",
+						toolName: "Agent",
+						toolInput: map[string]any{
+							"model":  "flagship",
+							"prompt": fmt.Sprintf("Specialist Author brief: create target `%s` and run `stewardkit skills validate --domain auditor -- %s`.", filepath.Join(r, ".stewardkit", "specialists", "auditor", "SKILL.md"), filepath.Join(r, ".stewardkit", "specialists", "auditor", "SKILL.md")),
+						},
+						wantDec: GuardDecisionAllow,
+					},
+					{
+						name:     "one_valid_plus_one_nonexistent_loaded_skill_allowed",
+						toolName: "Agent",
+						toolInput: map[string]any{
+							"model":  "standard",
+							"prompt": validBackend + "\nLoaded skill: ghost (.stewardkit/specialists/nonexistent/SKILL.md)\nInspect internal/app/.",
+						},
+						wantDec: GuardDecisionAllow,
+					},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						dec, err := EvaluateGuard(ctx, r, mustJSON(t, GuardInput{
+							Cwd:       r,
+							ToolName:  tc.toolName,
+							ToolInput: tc.toolInput,
+						}), gOpts)
+						if err != nil {
+							t.Fatalf("EvaluateGuard: %v", err)
+						}
+						if dec.Decision != tc.wantDec {
+							t.Fatalf("decision = %q (rule=%q reason=%q), want %q", dec.Decision, dec.Rule, dec.Reason, tc.wantDec)
+						}
+						if tc.wantRule != "" && dec.Rule != tc.wantRule {
+							t.Fatalf("rule = %q, want %q", dec.Rule, tc.wantRule)
+						}
+						if tc.wantSub != "" && !strings.Contains(dec.Reason, tc.wantSub) {
+							t.Fatalf("reason = %q, want substring %q", dec.Reason, tc.wantSub)
+						}
+					})
+				}
+			})
+		}
+
+		// Project Mode light (require_specialist_skills = false) allows explicit nonexistent Loaded skill:.
+		t.Run("project_light_allows_explicit_nonexistent", func(t *testing.T) {
+			lightTOML := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "light"`+"\nrequire_specialist_skills = false", 1)
+			r, h, e := initTestGitRepo(t, lightTOML)
+			dec, err := EvaluateGuard(ctx, r, mustJSON(t, GuardInput{
+				Cwd:      r,
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"prompt": "Loaded skill: ghost (.stewardkit/specialists/nonexistent/SKILL.md)\nList files in cmd/.",
+				},
+			}), GuardOptions{Event: GuardEventPreToolUse, Format: HookFormatClaude, HomeDir: h, Env: e})
+			if err != nil || dec.Decision != GuardDecisionAllow {
+				t.Fatalf("light explicit nonexistent = (%+v, %v), want allow", dec, err)
+			}
+		})
+
+		// 2. Global Mode strict & standard (require_specialist_skills = false).
+		t.Run("global_mode_type_compat", func(t *testing.T) {
+			for _, profile := range []string{"strict", "standard"} {
+				t.Run("global_"+profile, func(t *testing.T) {
+					r, h, e := initTestGitRepo(t, "")
+					writeTestFile(t, filepath.Join(h, ".config", "stewardkit", "config.toml"), `[stewardkit]
+schema_version = 1
+profile = "`+profile+`"
+orchestration_mode = "subagents"
+require_specialist_skills = false
+
+[stewardkit.specialists]
+architect_handoff = "off"
+`, 0o644)
+					backendSkill := filepath.Join(h, ".claude", "skills", "custom-backend", "SKILL.md")
+					gitSkill := filepath.Join(h, ".claude", "skills", "custom-git-workflow", "SKILL.md")
+					archSkill := filepath.Join(h, ".claude", "skills", "custom-architect", "SKILL.md")
+					writeTestFile(t, backendSkill, makeValidGuardSpecialistSkill("backend", "custom-backend", "standard", "medium"), 0o644)
+					writeTestFile(t, gitSkill, makeValidGuardSpecialistSkill("git-workflow", "custom-git-workflow", "standard", "medium"), 0o644)
+					writeTestFile(t, archSkill, makeValidGuardSpecialistSkill("architect", "custom-architect", "frontier", "high"), 0o644)
+					gOpts := GuardOptions{Event: GuardEventPreToolUse, Format: HookFormatClaude, HomeDir: h, Env: e}
+
+					wantStrictDeny := GuardDecisionAllow
+					wantStrictRule := ""
+					if profile == "strict" {
+						wantStrictDeny = GuardDecisionDeny
+						wantStrictRule = "subagent_domain_mismatch"
+					}
+					for _, tc := range []struct {
+						name      string
+						toolInput map[string]any
+						wantDec   string
+						wantRule  string
+					}{
+						{
+							name: "backend_with_Plan",
+							toolInput: map[string]any{
+								"subagent_type": "Plan",
+								"prompt":        "Read " + backendSkill + " and cite Loaded skill: custom-backend (" + backendSkill + ").",
+							},
+							wantDec:  wantStrictDeny,
+							wantRule: wantStrictRule,
+						},
+						{
+							name: "git_workflow_with_research",
+							toolInput: map[string]any{
+								"subagent_type": "research",
+								"prompt":        "Read " + gitSkill + " and cite Loaded skill: custom-git-workflow (" + gitSkill + ").",
+							},
+							wantDec:  wantStrictDeny,
+							wantRule: wantStrictRule,
+						},
+						{
+							name: "architect_with_Plan_allowed",
+							toolInput: map[string]any{
+								"subagent_type": "Plan",
+								"model":         "frontier",
+								"prompt":        "Read " + archSkill + " and cite Loaded skill: custom-architect (" + archSkill + ").",
+							},
+							wantDec: GuardDecisionAllow,
+						},
+						{
+							name: "unbound_spawn_allowed",
+							toolInput: map[string]any{
+								"prompt": "List files in cmd/.",
+							},
+							wantDec: GuardDecisionAllow,
+						},
+						{
+							name: "explicit_nonexistent_allowed",
+							toolInput: map[string]any{
+								"prompt": "Loaded skill: ghost (nonexistent/SKILL.md)\nList files.",
+							},
+							wantDec: GuardDecisionAllow,
+						},
+					} {
+						t.Run(tc.name, func(t *testing.T) {
+							dec, err := EvaluateGuard(ctx, r, mustJSON(t, GuardInput{
+								Cwd:       r,
+								ToolName:  "Agent",
+								ToolInput: tc.toolInput,
+							}), gOpts)
+							if err != nil {
+								t.Fatalf("EvaluateGuard: %v", err)
+							}
+							if dec.Decision != tc.wantDec {
+								t.Fatalf("decision = %q (rule=%q reason=%q), want %q", dec.Decision, dec.Rule, dec.Reason, tc.wantDec)
+							}
+							if tc.wantRule != "" && dec.Rule != tc.wantRule {
+								t.Fatalf("rule = %q, want %q", dec.Rule, tc.wantRule)
+							}
+						})
+					}
+				})
+			}
+		})
+	})
 }
 
 func TestGuardAntigravityProtojsonAndStopHook(t *testing.T) {
