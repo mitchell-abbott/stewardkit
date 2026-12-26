@@ -610,7 +610,7 @@ func openRegularNonSymlinkAbsSkill(
 	// so in-repo absolute paths traversing an intermediate symlink are opened strictly
 	// through rootHandle (which rejects all internal and external symlinks) and fail closed.
 	if resolvedRoot != "" {
-		if lexRel, inside := lexicalRelWithinResolvedRoot(resolvedRoot, rawAbs, platform); inside {
+		if lexRel, inside := lexicalRelWithinNonSymlinkRoot(resolvedRoot, rawAbs, platform); inside {
 			if rootHandle == nil {
 				return nil, "", "", fsutil.ErrInvalidPath
 			}
@@ -801,9 +801,11 @@ func isCacheTailoredSkillPath(raw, resolvedRoot string, cfg *config.Config, opts
 	if strings.Contains(rawSlashed, "/stewardkit/tailored/") {
 		return true
 	}
-	slashed := strings.ToLower(filepath.ToSlash(canonicalizeStoreDirForMatch(expanded)))
-	if strings.Contains(slashed, "/stewardkit/tailored/") {
-		return true
+	if canEvalHostSymlinksForPlatform(opts.Platform) {
+		slashed := strings.ToLower(filepath.ToSlash(canonicalizeStoreDirForMatch(expanded)))
+		if strings.Contains(slashed, "/stewardkit/tailored/") {
+			return true
+		}
 	}
 	if resolvedRoot != "" {
 		if expectedDir, kind, err := skills.ResolveTailoredStoreDir(skills.TailorStoreOptions{
@@ -813,8 +815,13 @@ func isCacheTailoredSkillPath(raw, resolvedRoot string, cfg *config.Config, opts
 			Env:      opts.Env,
 			Platform: opts.Platform,
 		}); err == nil && kind == skills.TailoredStorageCache && expectedDir != "" {
-			canonExpected := canonicalizeStoreDirForMatch(expectedDir)
-			if _, inside := containmentRelativePath(canonExpected, canonicalizeStoreDirForMatch(expanded), opts.Platform); inside {
+			canonExpected := filepath.Clean(expectedDir)
+			canonExpanded := filepath.Clean(expanded)
+			if canEvalHostSymlinksForPlatform(opts.Platform) {
+				canonExpected = canonicalizeStoreDirForMatch(expectedDir)
+				canonExpanded = canonicalizeStoreDirForMatch(expanded)
+			}
+			if _, inside := containmentRelativePath(canonExpected, canonExpanded, opts.Platform); inside {
 				return true
 			}
 			if _, inside := lexicalRelWithinResolvedRoot(canonExpected, expanded, opts.Platform); inside {
@@ -1054,7 +1061,7 @@ func (r *subagentSkillResolver) isSpecialistStoreOrCachePath(raw string) bool {
 		if r.resolvedRoot == "" {
 			return false
 		}
-		lexRel, inside := lexicalRelWithinResolvedRoot(r.resolvedRoot, expanded, r.opts.Platform)
+		lexRel, inside := lexicalRelWithinNonSymlinkRoot(r.resolvedRoot, expanded, r.opts.Platform)
 		if !inside {
 			return false
 		}
@@ -2830,7 +2837,7 @@ func verifyNoExistingSymlinkChainAbs(rawAbs string) bool {
 }
 
 func validRepoAuthorTargetDomain(expanded, resolvedRoot string, cfg *config.Config, opts GuardOptions) (string, bool) {
-	if resolvedRoot == "" {
+	if resolvedRoot == "" || hasRawDotDotSegment(expanded) {
 		return "", false
 	}
 	caseInsensitive := isCaseInsensitivePlatform(opts.Platform)
@@ -2839,10 +2846,7 @@ func validRepoAuthorTargetDomain(expanded, resolvedRoot string, cfg *config.Conf
 		if !verifyNoExistingSymlinkChainAbs(expanded) {
 			return "", false
 		}
-		rel, inside := containmentRelativePath(resolvedRoot, expanded, opts.Platform)
-		if !inside {
-			rel, inside = containmentRelativePath(resolvedRoot, canonicalizeStoreDirForMatch(expanded), opts.Platform)
-		}
+		rel, inside := lexicalRelWithinNonSymlinkRoot(resolvedRoot, expanded, opts.Platform)
 		if !inside {
 			return "", false
 		}
@@ -2895,8 +2899,14 @@ func canonicalizeStoreDirForMatch(rawDir string) string {
 }
 
 func storeDirsEqual(a, b, platform string) bool {
-	ca := strings.TrimRight(filepath.ToSlash(canonicalizeStoreDirForMatch(a)), "/")
-	cb := strings.TrimRight(filepath.ToSlash(canonicalizeStoreDirForMatch(b)), "/")
+	na := filepath.Clean(a)
+	nb := filepath.Clean(b)
+	if canEvalHostSymlinksForPlatform(platform) {
+		na = canonicalizeStoreDirForMatch(a)
+		nb = canonicalizeStoreDirForMatch(b)
+	}
+	ca := strings.TrimRight(filepath.ToSlash(na), "/")
+	cb := strings.TrimRight(filepath.ToSlash(nb), "/")
 	if isCaseInsensitivePlatform(platform) {
 		return strings.EqualFold(ca, cb)
 	}
@@ -2904,10 +2914,10 @@ func storeDirsEqual(a, b, platform string) bool {
 }
 
 func validCacheAuthorTargetDomain(expanded, resolvedRoot string, cfg *config.Config, opts GuardOptions) (string, bool) {
-	if resolvedRoot == "" || !filepath.IsAbs(expanded) {
+	if resolvedRoot == "" || !filepath.IsAbs(expanded) || hasRawDotDotSegment(expanded) {
 		return "", false
 	}
-	if _, inside := containmentRelativePath(resolvedRoot, expanded, opts.Platform); inside {
+	if _, inside := lexicalRelWithinResolvedRoot(resolvedRoot, expanded, opts.Platform); inside {
 		return "", false
 	}
 	if !verifyNoExistingSymlinkChainAbs(expanded) {
@@ -2929,6 +2939,25 @@ func validCacheAuthorTargetDomain(expanded, resolvedRoot string, cfg *config.Con
 	if storeDir == "" {
 		return "", false
 	}
+	normStoreDir := filepath.Clean(storeDir)
+	if canEvalHostSymlinksForPlatform(opts.Platform) {
+		curDir := normStoreDir
+		for level := 0; level < 4 && curDir != ""; level++ {
+			if err := fsutil.VerifyExistingDirNotSymlink(curDir); err != nil {
+				return "", false
+			}
+			parentDir := fsutil.RawParentDirOS(curDir)
+			if parentDir == "" || parentDir == curDir {
+				break
+			}
+			curDir = parentDir
+		}
+		canonStoreDir := canonicalizeStoreDirForMatch(storeDir)
+		if _, inside := containmentRelativePath(resolvedRoot, canonStoreDir, opts.Platform); inside {
+			return "", false
+		}
+		normStoreDir = canonStoreDir
+	}
 	if expectedDir, kind, err := skills.ResolveTailoredStoreDir(skills.TailorStoreOptions{
 		RepoRoot: resolvedRoot,
 		Config:   cfg,
@@ -2944,7 +2973,7 @@ func validCacheAuthorTargetDomain(expanded, resolvedRoot string, cfg *config.Con
 	if err != nil || strings.TrimSpace(repoCacheID) == "" {
 		return "", false
 	}
-	storeSlash := strings.ToLower(strings.TrimRight(filepath.ToSlash(canonicalizeStoreDirForMatch(storeDir)), "/"))
+	storeSlash := strings.ToLower(strings.TrimRight(filepath.ToSlash(normStoreDir), "/"))
 	if strings.HasSuffix(storeSlash, "/stewardkit/tailored/"+strings.ToLower(repoCacheID)) {
 		return canon, true
 	}
@@ -3335,11 +3364,7 @@ func canEvalHostSymlinksForPlatform(platform string) bool {
 	return isWinPlatform(platform) == (runtime.GOOS == "windows")
 }
 
-// lexicalRelWithinResolvedRoot returns the lexical repository-relative POSIX path
-// for absCand when absCand resides under resolvedRoot (handling OS-level root
-// aliases such as macOS /var -> /private/var and Windows 8.3 short-path
-// ancestors without following symlinks inside the repository).
-func lexicalRelWithinResolvedRoot(resolvedRoot, absCand, platform string) (string, bool) {
+func lexicalRelWithinResolvedRootOpt(resolvedRoot, absCand, platform string, rejectLinkAtRoot bool) (string, bool) {
 	if resolvedRoot == "" || absCand == "" {
 		return "", false
 	}
@@ -3359,6 +3384,11 @@ func lexicalRelWithinResolvedRoot(resolvedRoot, absCand, platform string) (strin
 		}
 		tail = append(tail, filepath.Base(cur))
 		cur = parent
+		if rejectLinkAtRoot {
+			if isLink, err := fsutil.IsSymlinkOrJunction(cur); err != nil || isLink {
+				continue
+			}
+		}
 		if resolvedCur, err := filepath.EvalSymlinks(cur); err == nil {
 			if rel, inside := containmentRelativePath(cleanRoot, filepath.Clean(resolvedCur), platform); inside && rel == "" {
 				slices.Reverse(tail)
@@ -3367,6 +3397,22 @@ func lexicalRelWithinResolvedRoot(resolvedRoot, absCand, platform string) (strin
 		}
 	}
 	return "", false
+}
+
+// lexicalRelWithinResolvedRoot returns the lexical repository-relative POSIX path
+// for absCand when absCand resides under resolvedRoot (handling OS-level root
+// aliases such as macOS /var -> /private/var and Windows 8.3 short-path
+// ancestors without following symlinks inside the repository).
+func lexicalRelWithinResolvedRoot(resolvedRoot, absCand, platform string) (string, bool) {
+	return lexicalRelWithinResolvedRootOpt(resolvedRoot, absCand, platform, false)
+}
+
+// lexicalRelWithinNonSymlinkRoot mirrors lexicalRelWithinResolvedRoot for
+// allow-side validators, refusing candidate roots whose directory entry at the
+// matched repo root is itself a symlink or junction (while still permitting
+// OS-level ancestor aliases such as macOS /var -> /private/var above the repo).
+func lexicalRelWithinNonSymlinkRoot(resolvedRoot, absCand, platform string) (string, bool) {
+	return lexicalRelWithinResolvedRootOpt(resolvedRoot, absCand, platform, true)
 }
 
 func lexicalPreToolUseRelPath(resolvedRoot, baseDir, rawTarget, tildeHome, platform string) (string, bool) {

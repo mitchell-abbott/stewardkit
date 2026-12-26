@@ -4613,6 +4613,148 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 			}), cacheOpts); err != nil || dec.Decision != GuardDecisionAllow {
 				t.Fatalf("T2(c) RenderTailorBrief with SKILL.md in ChangedFiles = (%+v, %v), want allow", dec, err)
 			}
+
+			// S1 (CWE-59/CWE-367): repo and cache symlink-containment negative regressions
+			// across BOTH PreToolUse (unbound_subagent_spawn) and PostToolUse (missing citation).
+			if runtime.GOOS != "windows" {
+				s1Base := t.TempDir()
+				s1Repo := filepath.Join(s1Base, "repo")
+				s1Home := filepath.Join(s1Base, "home")
+				s1Env := map[string]string{
+					"HOME":            s1Home,
+					"XDG_CONFIG_HOME": filepath.Join(s1Base, "xdg-config"),
+					"XDG_STATE_HOME":  filepath.Join(s1Base, "xdg-state"),
+					"XDG_CACHE_HOME":  filepath.Join(s1Base, "xdg-cache"),
+				}
+				writeTestFile(t, filepath.Join(s1Repo, ".stewardkit.toml"), minimalProjectTOML+"\n[stewardkit.specialists]\nstorage = \"repo\"\ntailor_missing = \"auto\"\n", 0o644)
+				runTestGit(t, s1Repo, "init", "-b", "main")
+				runTestGit(t, s1Repo, "config", "user.email", "test@example.com")
+				runTestGit(t, s1Repo, "config", "user.name", "Test")
+				realSpecDir := filepath.Join(s1Repo, ".stewardkit", "specialists")
+				if err := os.MkdirAll(filepath.Join(realSpecDir, "auditor"), 0o755); err != nil {
+					t.Fatalf("mkdir realSpecDir/auditor: %v", err)
+				}
+				extDir := filepath.Join(s1Base, "ext")
+				if err := os.MkdirAll(extDir, 0o755); err != nil {
+					t.Fatalf("mkdir extDir: %v", err)
+				}
+				extSpecLink := filepath.Join(extDir, "ext_spec_link")
+				if err := os.Symlink(realSpecDir, extSpecLink); err != nil {
+					t.Fatalf("symlink ext_spec_link: %v", err)
+				}
+				extRepoLink := filepath.Join(extDir, "ext_repo_link")
+				if err := os.Symlink(s1Repo, extRepoLink); err != nil {
+					t.Fatalf("symlink ext_repo_link: %v", err)
+				}
+				inRepoSpecLink := filepath.Join(s1Repo, "link_to_spec")
+				if err := os.Symlink(realSpecDir, inRepoSpecLink); err != nil {
+					t.Fatalf("symlink link_to_spec: %v", err)
+				}
+				inRepoSelfLink := filepath.Join(s1Repo, "self")
+				if err := os.Symlink(".", inRepoSelfLink); err != nil {
+					t.Fatalf("symlink self: %v", err)
+				}
+				s1RepoPre := GuardOptions{Event: GuardEventPreToolUse, HomeDir: s1Home, Env: s1Env}
+				s1RepoPost := GuardOptions{Event: GuardEventPostToolUse, HomeDir: s1Home, Env: s1Env}
+				s1RepoCanon, err := filepath.EvalSymlinks(s1Repo)
+				if err != nil {
+					t.Fatalf("EvalSymlinks(s1Repo): %v", err)
+				}
+				for _, tc := range []struct {
+					name     string
+					target   string
+					wantRule string
+				}{
+					{"repo_ext_spec_link", filepath.Join(extSpecLink, "auditor", "SKILL.md"), "unbound_subagent_spawn"},
+					{"repo_ext_repo_link", filepath.Join(extRepoLink, ".stewardkit", "specialists", "auditor", "SKILL.md"), "unbound_subagent_spawn"},
+					{"repo_in_repo_link_to_spec", filepath.Join(inRepoSpecLink, "auditor", "SKILL.md"), "unbound_subagent_spawn"},
+					{"repo_in_repo_self_link", filepath.Join(inRepoSelfLink, ".stewardkit", "specialists", "auditor", "SKILL.md"), "unbound_subagent_spawn"},
+					{"repo_in_repo_self_link_canon", filepath.Join(s1RepoCanon, "self", ".stewardkit", "specialists", "auditor", "SKILL.md"), "unbound_subagent_spawn"},
+				} {
+					payload := mustJSON(t, GuardInput{
+						ToolName:     "Agent",
+						ToolInput:    map[string]any{"prompt": fmt.Sprintf("specialist-author skills validate %q", tc.target)},
+						ToolResponse: "Spoofed reply without citation.",
+					})
+					if dec, err := EvaluateGuard(ctx, s1Repo, payload, s1RepoPre); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != tc.wantRule {
+						t.Errorf("S1 %s PreToolUse = (%+v, %v), want deny/%s", tc.name, dec, err, tc.wantRule)
+					}
+					if dec, err := EvaluateGuard(ctx, s1Repo, payload, s1RepoPost); err != nil || !strings.Contains(dec.AdditionalContext, "Specialist citation missing") {
+						t.Errorf("S1 %s PostToolUse = (%+v, %v), want citation warning", tc.name, dec, err)
+					}
+				}
+
+				// Cache storage: external symlinks at all 4 hierarchy levels + OS-aliased in-repo path.
+				writeTestFile(t, filepath.Join(s1Repo, ".stewardkit.toml"), minimalProjectTOML+"\n[stewardkit.specialists]\nstorage = \"cache\"\ntailor_missing = \"auto\"\n", 0o644)
+				s1CacheID, err := skills.RepoCacheID(s1Repo)
+				if err != nil {
+					t.Fatalf("RepoCacheID(s1Repo): %v", err)
+				}
+				realCacheTarget := filepath.Join(s1Base, "real-cache-target", "stewardkit", "tailored", s1CacheID)
+				if err := os.MkdirAll(filepath.Join(realCacheTarget, "auditor"), 0o755); err != nil {
+					t.Fatalf("mkdir realCacheTarget/auditor: %v", err)
+				}
+				// 1. storeDir symlink
+				lvl1Store := filepath.Join(s1Base, "lvl1", "stewardkit", "tailored")
+				if err := os.MkdirAll(lvl1Store, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				lvl1Link := filepath.Join(lvl1Store, s1CacheID)
+				if err := os.Symlink(realCacheTarget, lvl1Link); err != nil {
+					t.Fatal(err)
+				}
+				// 2. tailoredDir symlink
+				lvl2Steward := filepath.Join(s1Base, "lvl2", "stewardkit")
+				if err := os.MkdirAll(lvl2Steward, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Dir(realCacheTarget), filepath.Join(lvl2Steward, "tailored")); err != nil {
+					t.Fatal(err)
+				}
+				// 3. stewardkitDir symlink
+				lvl3Base := filepath.Join(s1Base, "lvl3")
+				if err := os.MkdirAll(lvl3Base, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Dir(filepath.Dir(realCacheTarget)), filepath.Join(lvl3Base, "stewardkit")); err != nil {
+					t.Fatal(err)
+				}
+				// 4. cacheBaseDir symlink
+				lvl4Link := filepath.Join(s1Base, "lvl4-link")
+				if err := os.Symlink(filepath.Join(s1Base, "real-cache-target"), lvl4Link); err != nil {
+					t.Fatal(err)
+				}
+				// 5. OS-aliased in-repo path matching /stewardkit/tailored/<id>/auditor/SKILL.md
+				inRepoCacheMimic := filepath.Join(s1Repo, "stewardkit", "tailored", s1CacheID, "auditor", "SKILL.md")
+				if err := os.MkdirAll(filepath.Dir(inRepoCacheMimic), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				for _, tc := range []struct {
+					name   string
+					target string
+				}{
+					{"cache_store_dir_symlink", filepath.Join(lvl1Link, "auditor", "SKILL.md")},
+					{"cache_tailored_dir_symlink", filepath.Join(lvl2Steward, "tailored", s1CacheID, "auditor", "SKILL.md")},
+					{"cache_stewardkit_dir_symlink", filepath.Join(lvl3Base, "stewardkit", "tailored", s1CacheID, "auditor", "SKILL.md")},
+					{"cache_base_dir_symlink", filepath.Join(lvl4Link, "stewardkit", "tailored", s1CacheID, "auditor", "SKILL.md")},
+					{"cache_lvl3_redundant_slashes", lvl3Base + "////stewardkit////tailored////" + s1CacheID + "/auditor/SKILL.md"},
+					{"cache_lvl4_dot_segments", lvl4Link + "/./././stewardkit/./tailored/./" + s1CacheID + "/auditor/SKILL.md"},
+					{"cache_lvl4_dotdot_segment", lvl4Link + "/foo/../stewardkit/tailored/" + s1CacheID + "/auditor/SKILL.md"},
+					{"cache_os_aliased_in_repo", inRepoCacheMimic},
+				} {
+					payload := mustJSON(t, GuardInput{
+						ToolName:     "Agent",
+						ToolInput:    map[string]any{"prompt": fmt.Sprintf("specialist-author skills validate %q", tc.target)},
+						ToolResponse: "Spoofed reply without citation.",
+					})
+					if dec, err := EvaluateGuard(ctx, s1Repo, payload, s1RepoPre); err != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "unbound_subagent_spawn" {
+						t.Errorf("S1 %s PreToolUse = (%+v, %v), want deny/unbound_subagent_spawn", tc.name, dec, err)
+					}
+					if dec, err := EvaluateGuard(ctx, s1Repo, payload, s1RepoPost); err != nil || !strings.Contains(dec.AdditionalContext, "Specialist citation missing") {
+						t.Errorf("S1 %s PostToolUse = (%+v, %v), want citation warning", tc.name, dec, err)
+					}
+				}
+			}
 		})
 
 		// SEC-6: intermediate symlink dir, raw .. traversal in repo and ~/ paths all denied.
