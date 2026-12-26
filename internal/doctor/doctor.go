@@ -2897,12 +2897,14 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 		userConfigLoaded bool
 		userWarnings     []string
 	)
-	userData, uerr := config.LoadUserConfig(resolveOpts)
+	userData, userDiagWarnings, uerr := config.LoadUserConfigWithWarnings(resolveOpts)
 	if uerr != nil {
 		userConfigError = uerr.Error()
-	} else if userData != nil {
-		userConfigLoaded = true
-		userWarnings = slices.Clone(userData.Warnings)
+	} else {
+		userWarnings = slices.Clone(userDiagWarnings)
+		if userData != nil {
+			userConfigLoaded = true
+		}
 	}
 
 	var (
@@ -2939,7 +2941,8 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 	if sharedCfg != nil {
 		loadedCfg = sharedCfg
 		if !userConfigLoaded && localMissing {
-			effectiveCfg = sharedCfg
+			cp := *sharedCfg
+			effectiveCfg = &cp
 		} else {
 			merged, merr := config.Load(ctx, root, config.LoadOptions{
 				DisableLocal: localMissing,
@@ -3006,9 +3009,9 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 		}
 		fallback, _ := config.DefaultConfigForProfile("standard")
 		fallback.Mode = config.ModeProject
-		fallback.ConfigWarnings = slices.Clone(userWarnings)
 		effectiveCfg = fallback
 	}
+	effectiveCfg.ConfigWarnings = mergeUniqueDoctorWarnings(effectiveCfg.ConfigWarnings, userWarnings)
 
 	results := []checks.CheckResult{
 		checkRuntime(),
@@ -3252,4 +3255,19 @@ func pythonRepr(s string) string {
 	}
 	b.WriteByte(quote)
 	return b.String()
+}
+
+func mergeUniqueDoctorWarnings(groups ...[]string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, group := range groups {
+		for _, w := range group {
+			if w == "" || seen[w] {
+				continue
+			}
+			seen[w] = true
+			out = append(out, w)
+		}
+	}
+	return out
 }

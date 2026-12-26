@@ -125,7 +125,7 @@ func TestBundledKitAssetsAndOdysseusContract(t *testing.T) {
 		t.Fatalf("embedded skills/*/SKILL.md = %v, want 1:1 parity with installer.ManagedSkillNames = %v", embeddedSkills, wantSkills)
 	}
 
-	// Assert rules/AGENTS.md in KitAssets respects Antigravity byte cap, lists all 4 Hard Bans,
+	// Assert rules/AGENTS.md in KitAssets respects Antigravity byte cap, lists all 5 Hard Bans,
 	// and mentions every skill in installer.ManagedSkillNames.
 	rulesBytes, err := stewardkit.KitAssets.ReadFile("rules/AGENTS.md")
 	if err != nil {
@@ -141,11 +141,15 @@ func TestBundledKitAssetsAndOdysseusContract(t *testing.T) {
 		"2. **No un-swept post-sweep pushes:",
 		"3. **Mandatory independent triage & fix verification:",
 		"4. **Turn-0, branch, & post-compaction re-read:",
+		"5. **Whole-class sibling sweep:**",
 	}
 	for _, want := range requiredHardBans {
 		if !strings.Contains(rulesText, want) {
 			t.Errorf("embedded rules/AGENTS.md missing required Hard Ban marker %q", want)
 		}
+	}
+	if strings.Contains(rulesText, "\n6. **") {
+		t.Errorf("embedded rules/AGENTS.md unexpectedly contains a 6th Hard Ban entry")
 	}
 	for _, skill := range installer.ManagedSkillNames {
 		if !strings.Contains(rulesText, "`"+skill+"`") {
@@ -199,4 +203,45 @@ func TestNoMachineSpecificPathsInKitAssets(t *testing.T) {
 	if filesChecked == 0 {
 		t.Fatal("expected stewardkit.KitAssets to contain at least one file")
 	}
+
+	t.Run("no_repo_only_dogfood_leaks_in_rules_and_skills", func(t *testing.T) {
+		forbiddenDogfood := []string{
+			"os.Root",
+			"CGO_ENABLED=0",
+			"release/next",
+			"bump-version",
+			"Code-First Deterministic Skill Rule",
+			"Mandatory Self-Dogfooding Rule",
+			"ROADMAP.local.md",
+		}
+		checked := 0
+		for _, rootDir := range []string{"rules", "skills"} {
+			walkErr := fs.WalkDir(stewardkit.KitAssets, rootDir, func(p string, d fs.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				if d.IsDir() {
+					return nil
+				}
+				checked++
+				data, rerr := stewardkit.KitAssets.ReadFile(p)
+				if rerr != nil {
+					return rerr
+				}
+				text := string(data)
+				for _, needle := range forbiddenDogfood {
+					if strings.Contains(text, needle) {
+						t.Errorf("embedded asset %q contains repo-only dogfood leak %q", p, needle)
+					}
+				}
+				return nil
+			})
+			if walkErr != nil {
+				t.Fatalf("walking stewardkit.KitAssets/%s failed: %v", rootDir, walkErr)
+			}
+		}
+		if checked == 0 {
+			t.Fatal("expected at least one embedded file under rules/ and skills/")
+		}
+	})
 }

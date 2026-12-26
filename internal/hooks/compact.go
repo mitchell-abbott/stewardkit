@@ -3,8 +3,6 @@ package hooks
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -50,22 +48,9 @@ func resolveRequiredSkillReads(resolvedRepo string) []string {
 	return out
 }
 
-func isPathUnderDir(dir, target string) bool {
-	d := filepath.Clean(strings.TrimSpace(dir))
-	t := filepath.Clean(strings.TrimSpace(target))
-	if d == "" || t == "" {
-		return false
-	}
-	rel, err := filepath.Rel(d, t)
-	if err != nil {
-		return false
-	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
-}
-
 func collectCompactUserConfigWarnings(cfg *config.Config, opts CompactReminderOptions) []string {
 	var out []string
-	hasMasked := false
+	hasUserConfigDiag := false
 	if cfg != nil {
 		for _, w := range cfg.ConfigWarnings {
 			lower := strings.ToLower(w)
@@ -73,46 +58,52 @@ func collectCompactUserConfigWarnings(cfg *config.Config, opts CompactReminderOp
 				if !slices.Contains(out, w) {
 					out = append(out, w)
 				}
-				if strings.Contains(lower, "user_config_masked") {
-					hasMasked = true
-				}
+				hasUserConfigDiag = true
 			}
 		}
 	}
-	if !hasMasked && !isWinPlatform(opts.Platform) {
-		xdg := strings.TrimSpace(lookupEnv(opts.Env, "XDG_CONFIG_HOME"))
-		home := strings.TrimSpace(opts.HomeDir)
-		if home == "" {
-			home = strings.TrimSpace(lookupEnv(opts.Env, "HOME"))
-		}
-		if xdg != "" && home != "" && !isPathUnderDir(home, xdg) {
-			inTemp := isPathUnderDir("/tmp", xdg) || isPathUnderDir("/private/tmp", xdg) || isPathUnderDir(os.TempDir(), xdg)
-			if inTemp {
-				cfgPath := filepath.Join(xdg, "stewardkit", "config.toml")
-				if _, err := os.Lstat(cfgPath); os.IsNotExist(err) {
-					out = append(out, fmt.Sprintf(
-						"user_config_masked: XDG_CONFIG_HOME=%q points to a temporary directory without stewardkit/config.toml while HOME is set; personal specialists.tier_map and user policy may be hidden — unset XDG_CONFIG_HOME or run with host config access instead of delegating models from memory.",
-						prescreens.RedactSecretsInText(xdg),
-					))
-				}
-			}
+	hasLoadedUserConfig := cfg != nil && strings.TrimSpace(cfg.UserConfigPath) != ""
+	if !hasLoadedUserConfig && !hasUserConfigDiag {
+		if w := config.DetectMaskedUserConfigWarning(config.ResolveOptions{
+			HomeDir:  opts.HomeDir,
+			Env:      opts.Env,
+			Platform: opts.Platform,
+		}); w != "" && !slices.Contains(out, w) {
+			out = append(out, w)
 		}
 	}
 	return out
 }
 
-// coordinatorAckStopCapableFormats lists the harness wire formats that have a
-// lead Stop hook wired to clear coordinator_ack_pending.json automatically when
-// the coordinator yields its turn to the user. Harnesses without a lead Stop
-// hook (e.g., claude, gemini, hermes, or plain CLI runs) never arm the latch.
-var coordinatorAckStopCapableFormats = map[string]bool{
-	HookFormatAntigravity: true,
-	HookFormatCodex:       true,
-	HookFormatCursor:      true,
-	HookFormatQwen:        true,
-	HookFormatFactory:     true,
-	HookFormatCopilot:     true,
-	HookFormatWindsurf:    true,
+var leadStopEventNames = map[string]bool{
+	"Stop":                  true,
+	"stop":                  true,
+	"agentStop":             true,
+	"post_cascade_response": true,
+}
+
+// IsLeadStopCapableFormat reports whether the harness wire format has a
+// lead-level Stop lifecycle event in HarnessHookRegistry() (explicitly excluding
+// subagent-only stop events such as subagentStop / subagent_stop).
+func IsLeadStopCapableFormat(format string) bool {
+	norm := strings.ToLower(strings.TrimSpace(format))
+	if norm == "" {
+		return false
+	}
+	for _, capEntry := range HarnessHookRegistry() {
+		if capEntry.Status != HarnessHookSupported {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(capEntry.WireFormat), norm) {
+			continue
+		}
+		for _, ev := range capEntry.Events {
+			if leadStopEventNames[ev] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // syncCoordinatorAckLatch persists the external coordinator pause-and-verify
@@ -138,17 +129,14 @@ func syncCoordinatorAckLatch(
 		return
 	}
 	format := strings.ToLower(strings.TrimSpace(opts.Format))
-	if !coordinatorAckStopCapableFormats[format] {
+	if !IsLeadStopCapableFormat(format) {
 		return
 	}
 	if strings.TrimSpace(opts.AgentType) != "" {
 		return
 	}
-	if format == HookFormatAntigravity {
-		leadConvID := strings.TrimSpace(lookupEnv(opts.Env, "STEWARDKIT_LEAD_CONVERSATION_ID"))
-		if leadConvID != "" && strings.TrimSpace(opts.ConversationID) != leadConvID {
-			return
-		}
+	if format == HookFormatAntigravity && isAntigravityNonLeadWorker(opts.Env, opts.ConversationID, false) {
+		return
 	}
 	profile := strings.ToLower(strings.TrimSpace(cfg.Profile))
 	switch profile {
@@ -170,6 +158,7 @@ func syncCoordinatorAckLatch(
 		cfg.Mode,
 		sweepreceipt.CoordinatorAckPending{
 			SessionID: sessionID,
+			Format:    format,
 			Event:     event,
 			Phase:     coordRec.Phase,
 			Tier:      coordRec.Tier,
@@ -185,10 +174,10 @@ func syncCoordinatorAckLatch(
 }
 
 func formatCompactReminderMarkdown(res *CompactReminderResult, userConfigWarnings []string) string {
-	return formatCompactReminderMarkdownWithSpecWarning(res, userConfigWarnings, "")
+	return formatCompactReminderMarkdownWithSpecWarning(res, userConfigWarnings, "", nil)
 }
 
-func formatCompactReminderMarkdownWithSpecWarning(res *CompactReminderResult, userConfigWarnings []string, archSpecWarning string) string {
+func formatCompactReminderMarkdownWithSpecWarning(res *CompactReminderResult, userConfigWarnings []string, archSpecWarning string, coordBinding *skills.DomainSkillMatch) string {
 	var b strings.Builder
 	safeEvent := skills.SanitizeTerminalText(res.Event)
 	safeMode := skills.SanitizeTerminalText(res.Mode)
@@ -214,7 +203,7 @@ func formatCompactReminderMarkdownWithSpecWarning(res *CompactReminderResult, us
 	)
 	if res.Branch != "" || res.HeadSHA != "" {
 		branch := skills.SanitizeTerminalText(res.Branch)
-		if branch == "" {
+		if branch == "" || branch == "HEAD" {
 			branch = "(detached)"
 		}
 		sha := skills.SanitizeTerminalText(res.HeadSHA)
@@ -257,7 +246,7 @@ func formatCompactReminderMarkdownWithSpecWarning(res *CompactReminderResult, us
 			)
 		}
 	} else if safeArchHandoff != "" {
-		if !strings.EqualFold(safeArchHandoff, "off") {
+		if res.ArchitectSpec != nil && !strings.EqualFold(safeArchHandoff, "off") {
 			fmt.Fprintf(
 				&b,
 				"- **Architect Handoff:** %s | **Architect Spec:** none (run `stewardkit spec save --file <scratchpad>` for multi-file/feature work)\n",
@@ -277,8 +266,9 @@ func formatCompactReminderMarkdownWithSpecWarning(res *CompactReminderResult, us
 	b.WriteString("2. **No un-swept post-sweep pushes:** NEVER push any post-sweep code or test edit without a fresh re-sweep (`stewardkit sweep-prep` + clean review passes + `stewardkit sweep-stamp`).\n")
 	b.WriteString("3. **Mandatory independent triage & fix verification:** ALWAYS run independent triage (distinct triager agent/hat; skipped in `light`) and Round 2+ pre-commit fix-verification triage.\n")
 	b.WriteString("4. **Turn-0, new-branch, & post-compaction re-read:** Re-read `steward-orchestrate`, `steward-sweep`, and the active `coordinator` `SKILL.md` (repo or external cache, re-citing `Loaded skill: ...`) on session start (Turn 0, including existing branches), before starting a new branch, and after context compaction.\n")
-	b.WriteString("5. **Mandatory specialist binding on ALL delegated subagents:** Every delegated subagent — including built-in read-only `research`/`Explore`/`Plan` subagents — MUST bind a matched specialist `SKILL.md` (via `stewardkit skills match` pre-diff) and cite `Loaded skill: <name> (<path>) [tailored]`.\n")
-	b.WriteString("6. **Whole-class sibling sweep:** Never patch or report a single hunk site of a multi-site failure class; require a package/surface-wide Sibling-Class Coverage Table in fix briefs and fail closed in pre-commit fix-verify (`--siblings-checked <N>`).\n\n")
+	b.WriteString("5. **Whole-class sibling sweep:** Never patch or report a single hunk site of a multi-site failure class; require a package/surface-wide Sibling-Class Coverage Table in fix briefs and fail closed in pre-commit fix-verify (`--siblings-checked <N>`).\n\n")
+	b.WriteString("### Standing Guardrails\n")
+	b.WriteString("- **Specialist binding (`require_specialist_skills = true`):** When enforced, every delegated subagent — including built-in read-only `research`/`Explore`/`Plan` subagents — MUST bind a matched specialist `SKILL.md` (via `stewardkit skills match` pre-diff) and cite `Loaded skill: <name> (<path>) [tailored]`.\n\n")
 
 	if len(userConfigWarnings) > 0 || res.ModelRouting != "" || res.CoordinatorModelRouting != "" || res.CoordinatorRecommendation != nil || len(res.TierMap) > 0 {
 		b.WriteString("### Model Routing & Coordinator State\n")
@@ -301,7 +291,14 @@ func formatCompactReminderMarkdownWithSpecWarning(res *CompactReminderResult, us
 		if res.CoordinatorSkillPath != "" {
 			safePath := skills.SanitizeTerminalText(prescreens.RedactSecretsInText(res.CoordinatorSkillPath))
 			citeHint := fmt.Sprintf("Loaded skill: coordinator (%s)", safePath)
-			if res.CoordinatorRecommendation != nil && res.CoordinatorRecommendation.Binding != nil {
+			switch {
+			case coordBinding != nil && coordBinding.TailoredSkill != nil:
+				safeName := skills.SanitizeTerminalText(prescreens.RedactSecretsInText(coordBinding.TailoredSkill.Name))
+				citeHint = fmt.Sprintf("Loaded skill: %s (%s) [tailored]", safeName, safePath)
+			case coordBinding != nil && len(coordBinding.Matches) > 0:
+				safeName := skills.SanitizeTerminalText(prescreens.RedactSecretsInText(coordBinding.Matches[0].Skill.Name))
+				citeHint = fmt.Sprintf("Loaded skill: %s (%s)", safeName, safePath)
+			case res.CoordinatorRecommendation != nil && res.CoordinatorRecommendation.Binding != nil:
 				bind := res.CoordinatorRecommendation.Binding
 				if bind.TailoredSkill != nil {
 					safeName := skills.SanitizeTerminalText(prescreens.RedactSecretsInText(bind.TailoredSkill.Name))
@@ -313,7 +310,7 @@ func formatCompactReminderMarkdownWithSpecWarning(res *CompactReminderResult, us
 			}
 			fmt.Fprintf(&b, "- **Coordinator Skill:** %s — re-cite %s\n", mdutil.FormatInlineCode(safePath), mdutil.FormatInlineCode(citeHint))
 		}
-		if res.CoordinatorRecommendation != nil {
+		if res.CoordinatorRecommendation != nil && !strings.EqualFold(strings.TrimSpace(safeCMR), "off") {
 			rec := res.CoordinatorRecommendation.RedactedCopy()
 			fmt.Fprintf(
 				&b,
@@ -369,7 +366,7 @@ func formatCompactReminderMarkdownWithSpecWarning(res *CompactReminderResult, us
 			}
 		}
 		if len(res.TierMap) == 0 && len(userConfigWarnings) == 0 {
-			b.WriteString("- **Optional Tier Map Hint:** No personal `specialists.tier_map` configured; run `stewardkit user-config set-tier --harness <id> --tier <tier> --model <model>` to map concrete harness models (or rely on blueprint default tiers).\n")
+			b.WriteString("- **Optional Tier Map Hint:** No personal `specialists.tier_map` configured; run `stewardkit user-config set-tier --harness <id> --tier <tier> --model <model>` (run `stewardkit user-config init` in your terminal first if absent) to map concrete harness models (or rely on blueprint default tiers).\n")
 		}
 		if res.CoordinatorSkillPath == "" &&
 			!strings.EqualFold(strings.TrimSpace(res.Profile), "light") &&
@@ -417,7 +414,7 @@ func formatCompactReminderMarkdownWithSpecWarning(res *CompactReminderResult, us
 				}
 			}
 		}
-		b.WriteString("- **Zero-Memory Delegation & Chat Reporting:** Always read worker `Model Tier`, `Effort`, and `SKILL.md` paths from the latest `sweep-prep` or `skills match` output rather than memory; when `coordinator_model_routing != \"off\"`, state a concise 1-line coordinator model/effort self-recommendation before starting tasks/phase shifts, and report each launched subagent/`/swarm` worker's domain and model/effort/tier (or `inherit`/`fallback`) in chat.\n\n")
+		b.WriteString("- **Zero-Memory Delegation & Chat Reporting:** Always read worker `Model Tier`, `Effort`, and `SKILL.md` paths from the latest `sweep-prep` or `skills match` output rather than memory; when `coordinator_model_routing != \"off\"`, state a concise 1-line coordinator model/effort self-recommendation before starting tasks/phase shifts (pausing and verifying when `Coordinator Action` above requires it), and report each launched subagent/`/swarm` worker's domain and model/effort/tier (or `inherit`/`fallback`) in chat.\n\n")
 	}
 
 	if len(res.RequiredReads) > 0 {
@@ -616,7 +613,7 @@ func BuildCompactReminder(
 			if slices.Contains(vRes.FailedPasses, sweepreceipt.PassSecurityAudit) {
 				keptSecurityFindings = true
 			}
-			if !keptSecurityFindings && strings.TrimSpace(vRes.NonExemptTreeHash) != "" {
+			if !keptSecurityFindings && strings.TrimSpace(vRes.NonExemptTreeHash) != "" && (len(vRes.CompletedPasses) > 0 || len(vRes.FailedPasses) > 0) {
 				if rec, found, rerr := sweepreceipt.ReadReceipt(storeRepo, cfg.Mode, vRes.NonExemptTreeHash, resolveOpts); rerr == nil && found && compactReceiptHasKeptSecurityFindings(rec) {
 					keptSecurityFindings = true
 				}
@@ -639,8 +636,10 @@ func BuildCompactReminder(
 		listOpts := findings.ListOptions{
 			StatusFilter: "all",
 			HomeDir:      opts.HomeDir,
+			Env:          opts.Env,
+			Platform:     opts.Platform,
 		}
-		if branch != "" {
+		if branch != "" && branch != "HEAD" {
 			b := branch
 			listOpts.Branch = &b
 		}
@@ -676,15 +675,18 @@ func BuildCompactReminder(
 			requiredReads = append(requiredReads, coordSkillPath)
 		}
 	}
-	coordRec := skills.ComputeCoordinatorRecommendation(coordBinding, skills.CoordinatorEscalationSignals{
-		FreezeActive:          freezeActive,
-		OpenFindings:          openFindingsCount,
-		SecurityAuditRequired: securitySensitive,
-		StrictProfile:         strings.EqualFold(strings.TrimSpace(cfg.Profile), "strict"),
-		KeptSecurityFindings:  keptSecurityFindings,
-	}, filteredTierMap, filterHarnesses)
-
-	syncCoordinatorAckLatch(ctx, storeRepo, gitTop != "", cfg, opts, event, coordRec)
+	var coordRecPtr *skills.CoordinatorRecommendation
+	if !strings.EqualFold(strings.TrimSpace(coordRouting), "off") {
+		coordRec := skills.ComputeCoordinatorRecommendation(coordBinding, skills.CoordinatorEscalationSignals{
+			FreezeActive:          freezeActive,
+			OpenFindings:          openFindingsCount,
+			SecurityAuditRequired: securitySensitive,
+			StrictProfile:         strings.EqualFold(strings.TrimSpace(cfg.Profile), "strict"),
+			KeptSecurityFindings:  keptSecurityFindings,
+		}, filteredTierMap, filterHarnesses)
+		coordRecPtr = &coordRec
+		syncCoordinatorAckLatch(ctx, storeRepo, gitTop != "", cfg, opts, event, coordRec)
+	}
 	userConfigWarnings := collectCompactUserConfigWarnings(cfg, opts)
 
 	archHandoff := strings.TrimSpace(cfg.Specialists.ArchitectHandoff)
@@ -693,7 +695,7 @@ func BuildCompactReminder(
 	}
 	var archSpec *CompactArchitectSpec
 	archSpecWarning := ""
-	if gitTop != "" && strings.TrimSpace(branch) != "" {
+	if gitTop != "" && strings.TrimSpace(branch) != "" && branch != "HEAD" {
 		archSpec = &CompactArchitectSpec{Present: false}
 		specRes, serr := sweepreceipt.LoadBranchSpec(storeRepo, cfg.Mode, branch, resolveOpts)
 		if serr != nil {
@@ -722,7 +724,7 @@ func BuildCompactReminder(
 		ModelRouting:              modelRouting,
 		CoordinatorModelRouting:   coordRouting,
 		CoordinatorSkillPath:      coordSkillPath,
-		CoordinatorRecommendation: &coordRec,
+		CoordinatorRecommendation: coordRecPtr,
 		TierMap:                   filteredTierMap,
 		ArchitectHandoff:          archHandoff,
 		ArchitectSpec:             archSpec,
@@ -733,7 +735,7 @@ func BuildCompactReminder(
 		OpenFindingsCount:         openFindingsCount,
 		RequiredReads:             requiredReads,
 	}
-	md := formatCompactReminderMarkdownWithSpecWarning(res, userConfigWarnings, archSpecWarning)
+	md := formatCompactReminderMarkdownWithSpecWarning(res, userConfigWarnings, archSpecWarning, coordBinding)
 	res.ReminderMarkdown = md
 	res.AdditionalContext = md
 	if md != "" {

@@ -751,6 +751,85 @@ profile = "strict"
 			}
 		}
 	})
+
+	t.Run("R5_SEC_2_UserAndProjectConfigErrorsRedactSecrets", func(t *testing.T) {
+		secretTok := "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+		assertRedactedCfgErr := func(label string, err error) {
+			t.Helper()
+			if err == nil {
+				t.Fatalf("R5-SEC-2 %s: expected *ConfigError, got nil", label)
+			}
+			var cfgErr *config.ConfigError
+			if !errors.As(err, &cfgErr) {
+				t.Fatalf("R5-SEC-2 %s: expected *ConfigError, got %T (%v)", label, err, err)
+			}
+			if strings.Contains(err.Error(), secretTok) {
+				t.Fatalf("R5-SEC-2 %s: error leaked raw secret token: %q", label, err.Error())
+			}
+		}
+
+		// 1. User config path is a directory containing secret.
+		dirHome := filepath.Join(t.TempDir(), "u-"+secretTok)
+		ucDirPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: dirHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(ucDirPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, err = config.LoadUserConfig(config.ResolveOptions{HomeDir: dirHome})
+		assertRedactedCfgErr("user_config_dir", err)
+
+		// 2. Invalid TOML under secret-containing user config path.
+		badUserHome := filepath.Join(t.TempDir(), "badu-"+secretTok)
+		badUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: badUserHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(badUCPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(badUCPath, []byte("[stewardkit\nbroken = true\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err = config.LoadUserConfig(config.ResolveOptions{HomeDir: badUserHome})
+		assertRedactedCfgErr("user_config_invalid_toml", err)
+
+		// 3. Invalid TOML under secret-containing project config path via ResolveWithSources.
+		badProj := filepath.Join(t.TempDir(), "proj-"+secretTok)
+		if err := os.MkdirAll(badProj, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(badProj, config.ConfigFilename), []byte("[stewardkit\nbroken = true\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err = config.ResolveWithSources(ctx, badProj, config.LoadOptions{HomeDir: t.TempDir()})
+		assertRedactedCfgErr("project_config_invalid_toml", err)
+
+		// 4. Cyclic/broken symlink user config on POSIX.
+		if runtime.GOOS != "windows" {
+			cycHome := filepath.Join(t.TempDir(), "cyc-"+secretTok)
+			cycUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: cycHome})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(cycUCPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			other := filepath.Join(filepath.Dir(cycUCPath), "other-"+secretTok)
+			if err := os.Symlink(other, cycUCPath); err != nil {
+				t.Skipf("os.Symlink unavailable: %v", err)
+			}
+			if err := os.Symlink(cycUCPath, other); err != nil {
+				t.Fatal(err)
+			}
+			_, err = config.LoadUserConfig(config.ResolveOptions{HomeDir: cycHome})
+			assertRedactedCfgErr("user_config_cyclic_symlink", err)
+			if !errors.Is(err, fsutil.ErrSymlinkLoop) {
+				t.Fatalf("R5-SEC-2 cyclic symlink lost errors.Is(fsutil.ErrSymlinkLoop): %v", err)
+			}
+		}
+	})
 }
 
 type namedStringCase struct {
@@ -4336,6 +4415,198 @@ func TestBarBlockedNewAndRatchetNoGrowthGlobs(t *testing.T) {
 			if !flatKeys[wantKey] {
 				t.Errorf("ConfigDict.FlatItems() missing %q", wantKey)
 			}
+		}
+	})
+
+	t.Run("load_user_config_with_warnings_masked", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		xdgTmp, err := os.MkdirTemp("", "stewardkit-xdg-masked-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp xdgTmp: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(xdgTmp) })
+		uc, warnings, err := config.LoadUserConfigWithWarnings(config.ResolveOptions{
+			HomeDir:  tmpHome,
+			Platform: "linux",
+			Env: map[string]string{
+				"HOME":            tmpHome,
+				"XDG_CONFIG_HOME": xdgTmp,
+			},
+		})
+		if err != nil {
+			t.Fatalf("LoadUserConfigWithWarnings: %v", err)
+		}
+		if uc != nil {
+			t.Fatalf("expected nil UserConfig when no file exists, got %+v", uc)
+		}
+		if len(warnings) != 1 || !strings.Contains(warnings[0], "user_config_masked") {
+			t.Fatalf("expected single user_config_masked warning, got %v", warnings)
+		}
+		if got := config.DetectMaskedUserConfigWarning(config.ResolveOptions{
+			HomeDir:  tmpHome,
+			Platform: "linux",
+			Env: map[string]string{
+				"HOME":            tmpHome,
+				"XDG_CONFIG_HOME": xdgTmp,
+			},
+		}); !strings.Contains(got, "user_config_masked") {
+			t.Fatalf("DetectMaskedUserConfigWarning = %q, want user_config_masked", got)
+		}
+
+		// I7D-2: temp XDG_CONFIG_HOME WITH an existing stewardkit/config.toml MUST return "".
+		cfgFile := filepath.Join(xdgTmp, "stewardkit", config.UserConfigFilename)
+		if err := os.MkdirAll(filepath.Dir(cfgFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfgFile, []byte("[stewardkit]\nschema_version = 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := config.DetectMaskedUserConfigWarning(config.ResolveOptions{
+			HomeDir:  tmpHome,
+			Platform: "linux",
+			Env: map[string]string{
+				"HOME":            tmpHome,
+				"XDG_CONFIG_HOME": xdgTmp,
+			},
+		}); got != "" {
+			t.Fatalf("DetectMaskedUserConfigWarning with existing config.toml = %q, want empty", got)
+		}
+
+		// R4-9: unset and non-temp XDG_CONFIG_HOME short-circuit to "" purely in-memory.
+		if got := config.DetectMaskedUserConfigWarning(config.ResolveOptions{
+			HomeDir:  tmpHome,
+			Platform: "linux",
+			Env: map[string]string{
+				"HOME": tmpHome,
+			},
+		}); got != "" {
+			t.Fatalf("DetectMaskedUserConfigWarning with unset XDG_CONFIG_HOME = %q, want empty", got)
+		}
+		if got := config.DetectMaskedUserConfigWarning(config.ResolveOptions{
+			HomeDir:  tmpHome,
+			Platform: "linux",
+			Env: map[string]string{
+				"HOME":            tmpHome,
+				"XDG_CONFIG_HOME": "/opt/stewardkit-non-temp-xdg",
+			},
+		}); got != "" {
+			t.Fatalf("DetectMaskedUserConfigWarning with non-temp XDG_CONFIG_HOME = %q, want empty", got)
+		}
+	})
+
+	t.Run("I7B_4_user_config_flat_items_41_key_completeness", func(t *testing.T) {
+		u := &config.UserConfig{
+			WK: map[string]any{
+				"schema_version":                 1,
+				"profile":                        "strict",
+				"orchestration_mode":             "auto",
+				"require_specialist_skills":      true,
+				"recommended_specialist_catalog": "example",
+			},
+			Git: map[string]any{
+				"delivery_mode":        "pull-request",
+				"push_policy":          "on-delivery",
+				"blocked_staged_globs": []string{".env.*"},
+			},
+			Hygiene: map[string]any{
+				"min_free_disk_gb":             5,
+				"disk_check_path":              ".",
+				"max_followups_before_checkin": 3,
+				"allow_overnight_loops":        false,
+				"allow_agent_allow_once":       false,
+			},
+			Bar: map[string]any{
+				"security_audit":          true,
+				"security_audit_mode":     "auto",
+				"security_audit_paths":    []string{"auth/**"},
+				"performance_audit":       true,
+				"performance_audit_mode":  "auto",
+				"performance_audit_paths": []string{"db/**"},
+				"verifier_audit_mode":     "auto",
+				"verifier_audit_paths":    []string{"cli/**"},
+				"release_audit_mode":      "auto",
+				"release_audit_paths":     []string{"release/**"},
+			},
+			Docs: map[string]any{
+				"timezone":     "UTC",
+				"clock_format": "24h",
+			},
+			Specialists: map[string]any{
+				"tailor_missing":            "auto",
+				"min_match_score":           0.5,
+				"ttl_days":                  30,
+				"installed_stale_days":      90,
+				"architect_handoff":         "auto",
+				"model_routing":             "recommended",
+				"coordinator_model_routing": "advisory",
+				"tier_map":                  map[string]any{},
+			},
+			Simplify: map[string]any{
+				"auto_sweep":      true,
+				"dedup_prescreen": true,
+				"min_lines":       10,
+				"test_min_lines":  12,
+				"min_tokens":      50,
+				"ignore_globs":    []string{},
+			},
+			ProjectlessRaw: map[string]any{
+				"state_mode":    "chat",
+				"exclude_paths": []string{},
+			},
+		}
+
+		expected := make(map[string]bool)
+		addSection := func(prefix string, keys map[string]bool) {
+			for k := range keys {
+				if prefix == "" {
+					switch k {
+					case "git", "hygiene", "bar", "docs", "specialists", "simplify", "projectless":
+						continue
+					}
+					expected[k] = true
+				} else {
+					expected[prefix+"."+k] = true
+				}
+			}
+		}
+		addSection("", config.UserAllowedStewardkitKeys)
+		addSection("git", config.UserAllowedGitKeys)
+		addSection("hygiene", config.UserAllowedHygieneKeys)
+		addSection("bar", config.UserAllowedBarKeys)
+		addSection("docs", config.UserAllowedDocsKeys)
+		addSection("specialists", config.UserAllowedSpecialistsKeys)
+		addSection("simplify", config.UserAllowedSimplifyKeys)
+		addSection("projectless", config.UserAllowedProjectlessKeys)
+
+		if len(expected) != 41 {
+			t.Fatalf("expected 41 UserAllowed*Keys total, got %d", len(expected))
+		}
+		items := u.FlatItems()
+		got := make(map[string]bool, len(items))
+		for _, kv := range items {
+			got[kv.Key] = true
+		}
+		if len(items) != len(expected) {
+			t.Errorf("UserConfig.FlatItems() len = %d, want %d", len(items), len(expected))
+		}
+		for k := range expected {
+			if !got[k] {
+				t.Errorf("UserConfig.FlatItems() missing key %q", k)
+			}
+		}
+		for k := range got {
+			if !expected[k] {
+				t.Errorf("UserConfig.FlatItems() unexpected extra key %q", k)
+			}
+		}
+	})
+
+	t.Run("validate_tier_map_models_rejects_invalid_utf8", func(t *testing.T) {
+		badUTF8 := "bad-\xff-model"
+		if _, err := config.ValidateTierMapModels([]string{badUTF8}, "specialists.tier_map.claude.standard"); err == nil {
+			t.Fatalf("expected ValidateTierMapModels to reject invalid UTF-8")
+		} else if !strings.Contains(strings.ToLower(err.Error()), "utf-8") {
+			t.Errorf("expected UTF-8 error message, got %v", err)
 		}
 	})
 }

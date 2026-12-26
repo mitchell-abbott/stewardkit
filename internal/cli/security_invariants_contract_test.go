@@ -1655,7 +1655,7 @@ func TestSecurityAndGitInvariantsContract(t *testing.T) {
 			"Check", "Run", "Prepare", "Sync", "Validate", "Inspect",
 			"Record", "Drop", "Complete", "Archive", "List", "Add",
 			"Promote", "Prune", "Clear", "Render", "Analyze", "Match",
-			"Stamp", "Verify", "Compute",
+			"Stamp", "Verify", "Compute", "Discover",
 		}
 		hasGatePrefix := func(name string) bool {
 			for _, p := range prefixes {

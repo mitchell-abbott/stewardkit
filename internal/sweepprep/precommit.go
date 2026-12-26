@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -42,10 +43,59 @@ func isBinarySiblingExt(relPath string) bool {
 	return binarySiblingExts[strings.ToLower(path.Ext(relPath))]
 }
 
-func isSpecOrSkillContractPath(relPath string, cfg *config.Config) bool {
+type specContractMatcher struct {
+	caseInsensitive bool
+	intentRel       string
+	ruleCandidates  []string
+	protectedGlobs  []string
+}
+
+func newSpecContractMatcher(cfg *config.Config, caseInsensitive bool) specContractMatcher {
+	ci := caseInsensitive || runtime.GOOS == "windows"
+	rawRules := harnesses.AllRepoRuleCandidates()
+	rules := make([]string, 0, len(rawRules))
+	for _, cand := range rawRules {
+		normCand := strings.TrimPrefix(path.Clean(filepath.ToSlash(strings.TrimSpace(cand))), "./")
+		if normCand != "" && normCand != "." {
+			if ci {
+				normCand = strings.ToLower(normCand)
+			}
+			rules = append(rules, normCand)
+		}
+	}
+	m := specContractMatcher{
+		caseInsensitive: ci,
+		ruleCandidates:  rules,
+	}
+	if cfg != nil {
+		if cfg.Mode != config.ModeGlobal {
+			if intent := strings.TrimPrefix(path.Clean(filepath.ToSlash(strings.TrimSpace(cfg.Docs.Intent))), "./"); intent != "" && intent != "." {
+				if ci {
+					intent = strings.ToLower(intent)
+				}
+				m.intentRel = intent
+			}
+		}
+		rawProt := prescreens.NormalizeExemptPatterns(cfg.Bar.ProtectedFiles)
+		prots := make([]string, 0, len(rawProt))
+		for _, prot := range rawProt {
+			if ci {
+				prot = strings.ToLower(prot)
+			}
+			prots = append(prots, prot)
+		}
+		m.protectedGlobs = prots
+	}
+	return m
+}
+
+func (m specContractMatcher) matches(relPath string) bool {
 	p := strings.TrimPrefix(path.Clean(filepath.ToSlash(strings.TrimSpace(relPath))), "./")
 	if p == "" || p == "." {
 		return false
+	}
+	if m.caseInsensitive {
+		p = strings.ToLower(p)
 	}
 	if p == ".stewardkit.toml" {
 		return true
@@ -54,41 +104,32 @@ func isSpecOrSkillContractPath(relPath string, cfg *config.Config) bool {
 	if strings.EqualFold(path.Base(p), "SKILL.md") {
 		return true
 	}
-	// All canonical harness rule files (19-harness parity, zero ad-hoc arrays).
-	for _, cand := range harnesses.AllRepoRuleCandidates() {
-		normCand := strings.TrimPrefix(path.Clean(filepath.ToSlash(strings.TrimSpace(cand))), "./")
-		if normCand != "" && normCand != "." && p == normCand {
+	for _, normCand := range m.ruleCandidates {
+		if p == normCand {
 			return true
 		}
 	}
-	if cfg != nil {
-		// Configured docs.intent (file or dir prefix, Project Mode when non-empty).
-		if cfg.Mode != config.ModeGlobal {
-			if intent := strings.TrimPrefix(path.Clean(filepath.ToSlash(strings.TrimSpace(cfg.Docs.Intent))), "./"); intent != "" && intent != "." {
-				if p == intent || strings.HasPrefix(p, intent+"/") {
-					return true
-				}
-			}
-		}
-		// Any path matching cfg.Bar.ProtectedFiles.
-		for _, prot := range prescreens.NormalizeExemptPatterns(cfg.Bar.ProtectedFiles) {
-			if p == prot || strings.HasPrefix(p, prot+"/") {
-				return true
-			}
+	if m.intentRel != "" && (p == m.intentRel || strings.HasPrefix(p, m.intentRel+"/")) {
+		return true
+	}
+	for _, prot := range m.protectedGlobs {
+		if p == prot || strings.HasPrefix(p, prot+"/") {
+			return true
 		}
 	}
 	return false
 }
 
-func collectSpecContractDriftPaths(files []ChangedFile, cfg *config.Config) []string {
+func collectSpecContractDriftPaths(files []ChangedFile, cfg *config.Config, caseInsensitive bool) []string {
+	matcher := newSpecContractMatcher(cfg, caseInsensitive)
 	seen := make(map[string]bool)
 	out := make([]string, 0)
 	for _, cf := range files {
-		if isSpecOrSkillContractPath(cf.Path, cfg) && !seen[cf.Path] {
+		if matcher.matches(cf.Path) && !seen[cf.Path] {
 			seen[cf.Path] = true
 			out = append(out, cf.Path)
 		}
-		if cf.OldPath != nil && isSpecOrSkillContractPath(*cf.OldPath, cfg) && !seen[*cf.OldPath] {
+		if cf.OldPath != nil && matcher.matches(*cf.OldPath) && !seen[*cf.OldPath] {
 			seen[*cf.OldPath] = true
 			out = append(out, *cf.OldPath)
 		}
@@ -1331,7 +1372,7 @@ func routePreCommitSpecialists(
 		IncludeGitWorkflow:   cfg.OrchestrationMode != "single-agent",
 		IncludeTriage:        cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
 		IncludeCoordinator:   cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
-		IncludeDebugger:      openFindings > 0,
+		IncludeDebugger:      openFindings > 0 || !findings.HasActiveLedger(cfg),
 		AutoDetectSupporting: true,
 		CoordinatorSignals: skills.CoordinatorEscalationSignals{
 			SameSpotConflict:      opts.SameSpotConflict,
@@ -1541,7 +1582,7 @@ func preparePreCommitSweep(ctx context.Context, repoRoot string, opts SweepOptio
 		PriorFindings:            priorFindings,
 		PriorFindingsError:       priorFindingsErrNote,
 		SiblingSurface:           siblingSurface,
-		ContractDriftPaths:       collectSpecContractDriftPaths(files.reviewableFiles, cfg),
+		ContractDriftPaths:       collectSpecContractDriftPaths(files.reviewableFiles, cfg, caseInsensitive),
 		ArchitectSpec:            archSpec,
 		ConfigWarnings:           cfg.ConfigWarnings,
 	}, true)

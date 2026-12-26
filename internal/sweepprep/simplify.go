@@ -121,14 +121,20 @@ func routeSimplifySpecialists(
 	now *time.Time,
 	cache *skills.RoutingCache,
 	filterHarnesses []string,
+	coordSignals ...skills.CoordinatorEscalationSignals,
 ) (*skills.DiffSkillRouting, error) {
 	if inventory == nil {
 		return nil, nil
+	}
+	var signals skills.CoordinatorEscalationSignals
+	if len(coordSignals) > 0 {
+		signals = coordSignals[0]
 	}
 	includeTriage := cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light"
 	routing, err := skills.MatchSimplifySkills(prescreens.RedactStringSlice(paths), inventory, skills.MatchFromPathsOptions{
 		IncludeTriage:      includeTriage,
 		IncludeCoordinator: cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light",
+		CoordinatorSignals: signals,
 		Harnesses:          filterHarnesses,
 		Limit:              3,
 		BaseRef:            baseRef,
@@ -635,7 +641,7 @@ func renderLosslessGuardrailsSection(ownerCheckin bool) []string {
 	lines = append(lines,
 		"- [ ] **Lossless Equivalence:** Zero changes to observable behavior, public API signatures, CLI flags/exit codes, JSON/TOML schemas, error semantics, or cross-OS path handling.",
 		"- [ ] **Rule-of-Three Discipline:** Extract shared helpers only where genuine recurring duplication (3+ sites or clear drift risk) justifies abstraction; skip premature indirection.",
-		"- [ ] **Zero-Caller Verification:** Before deleting any flagged private helper candidate, verify no reflection, template, build-tag, `//go:linkname`, cgo, or dynamic caller references it.",
+		"- [ ] **Zero-Caller Verification:** Before deleting any flagged private helper candidate, verify no reflection, template, build-tag, linker/FFI/export directives, or dynamic caller references it.",
 		"- [ ] **Security & Guard Preservation:** Keep every containment check (path/root containment), symlink/junction guard, byte/walk bound, secret redactor, and `bar.protected_files` lock intact.",
 		"- [ ] **Pre/Post Test Proof & Frozen Sweep:** Capture green pre-refactor and post-refactor test proofs, then complete a full frozen `steward-sweep` (0 kept findings) before delivery.",
 	)

@@ -902,6 +902,9 @@ func TestSyncRepoSpecialistsMetadata(t *testing.T) {
 		if len(res.FloorBumps) != 2 {
 			t.Fatalf("expected 2 floor bumps, got %v", res.FloorBumps)
 		}
+		if len(res.Warnings) != 0 {
+			t.Fatalf("I7B-17: expected 0 warnings (floor bumps must not duplicate into Warnings), got %v", res.Warnings)
+		}
 
 		// Verify architect byte-for-byte CRLF, comment, generated_at, body, and effort bump.
 		gotArchRaw, err := os.ReadFile(archPath)

@@ -702,6 +702,26 @@ func isTempDirPath(p string) bool {
 	return false
 }
 
+// DetectMaskedUserConfigWarning returns a user_config_masked diagnostic string
+// when XDG_CONFIG_HOME points to a temporary directory outside HOME on POSIX
+// platforms without a user config file present, or "" when a user config file
+// exists, is inaccessible, or no masking is detected.
+func DetectMaskedUserConfigWarning(opts ResolveOptions) string {
+	warn := detectMaskedUserConfigWarning(opts)
+	if warn == "" {
+		return ""
+	}
+	ucFile, err := UserConfigPath(opts)
+	if err != nil {
+		return ""
+	}
+	exists, _, diagWarn, err := inspectUserConfigPathWithDiagnostic(ucFile)
+	if err != nil || exists || diagWarn != "" {
+		return ""
+	}
+	return warn
+}
+
 func detectMaskedUserConfigWarning(opts ResolveOptions) string {
 	plat, homePath, _, _, err := resolveHomeEnv(opts)
 	if err != nil || isWindowsPlatform(plat) || strings.TrimSpace(homePath) == "" {
@@ -748,23 +768,23 @@ func loadUserConfigWithDiagnostics(opts ResolveOptions) (*UserConfig, []string, 
 	}
 
 	if _, err := fsutil.ResolvePathStrictCycles(resolvedFile); err != nil {
-		return nil, nil, wrapConfigError(err, "unable to resolve user config %s: %v", ucFile, err)
+		return nil, nil, wrapConfigError(err, "unable to resolve user config %s: %s", prescreens.RedactSecretsInText(ucFile), prescreens.RedactSecretsInText(err.Error()))
 	}
 	resolved, err := filepath.EvalSymlinks(resolvedFile)
 	if err != nil {
-		return nil, nil, wrapConfigError(err, "unable to resolve user config %s: %v", ucFile, err)
+		return nil, nil, wrapConfigError(err, "unable to resolve user config %s: %s", prescreens.RedactSecretsInText(ucFile), prescreens.RedactSecretsInText(err.Error()))
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
-		return nil, nil, wrapConfigError(err, "unable to resolve user config %s: %v", ucFile, err)
+		return nil, nil, wrapConfigError(err, "unable to resolve user config %s: %s", prescreens.RedactSecretsInText(ucFile), prescreens.RedactSecretsInText(err.Error()))
 	}
 	if !info.Mode().IsRegular() {
-		return nil, nil, newConfigError("user config path must be a regular file: %s", ucFile)
+		return nil, nil, newConfigError("user config path must be a regular file: %s", prescreens.RedactSecretsInText(ucFile))
 	}
 
 	rawText, err := fsutil.ReadRegularUTF8Bounded(resolved, MaxConfigBytes)
 	if err != nil {
-		return nil, nil, wrapConfigError(err, "unable to read %s: %v", ucFile, err)
+		return nil, nil, wrapConfigError(err, "unable to read %s: %s", prescreens.RedactSecretsInText(ucFile), prescreens.RedactSecretsInText(err.Error()))
 	}
 
 	uc, err := parseUserConfigTOML(rawText, ucFile)
@@ -780,6 +800,32 @@ func loadUserConfigWithDiagnostics(opts ResolveOptions) (*UserConfig, []string, 
 func LoadUserConfig(opts ResolveOptions) (*UserConfig, error) {
 	uc, _, err := loadUserConfigWithDiagnostics(opts)
 	return uc, err
+}
+
+// LoadUserConfigWithWarnings loads and validates user-level config.toml along with
+// diagnostic warnings (such as user_config_masked or user_config_inaccessible) even
+// when no user config file is loaded. Warnings are deduplicated while preserving order.
+func LoadUserConfigWithWarnings(opts ResolveOptions) (*UserConfig, []string, error) {
+	uc, diagWarnings, err := loadUserConfigWithDiagnostics(opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	var merged []string
+	seen := make(map[string]bool)
+	add := func(items []string) {
+		for _, w := range items {
+			if w == "" || seen[w] {
+				continue
+			}
+			seen[w] = true
+			merged = append(merged, w)
+		}
+	}
+	if uc != nil {
+		add(uc.Warnings)
+	}
+	add(diagWarnings)
+	return uc, merged, nil
 }
 
 func parseUserConfigTOML(rawText, ucFile string) (*UserConfig, error) {

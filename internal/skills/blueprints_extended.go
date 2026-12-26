@@ -45,7 +45,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		},
 		SecurityPerfChecks: []string{
 			"Verify every delegated subagent (including built-in read-only `research`/`Explore`/`Plan` subagents) binds a matched specialist `SKILL.md` and cites `Loaded skill:`.",
-			"Enforce domain minimum model/effort floors across `security-audit`, `triage`, `code-review`, `performance-audit`, `verifier`, `release-manager`, and `architect`.",
+			"Enforce domain minimum model/effort floors across `security-audit`, `auditor`, `triage`, `code-review`, `performance-audit`, `verifier`, `release-manager`, and `architect`.",
 			"Bundle upfront `git diff --stat`, full `git diff <base>..HEAD`, and repo-wide grep/file-list outputs into read-only reviewer briefs so shell-less reviewers never inspect `.git/`.",
 		},
 		VerificationIdioms: []string{
@@ -73,12 +73,12 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		RecommendedEffort:    config.EffortHigh,
 		MinModelTier:         config.ModelTierStandard,
 		MinEffort:            config.EffortMedium,
-		Mission:              "Perform adversarial proof-by-run verification of CLI, UI, and E2E behavior against `docs/intent.md` and real inputs inside isolated scratchpad temps while keeping the repository strictly clean and unmodified.",
+		Mission:              "Perform adversarial proof-by-run verification of CLI, UI, and E2E behavior against `docs.intent` and real inputs inside isolated scratchpad temps while keeping the repository strictly clean and unmodified.",
 		CoreMethodology: []string{
-			"Apply proof-by-run adversarial verification (interrogate): actively attempt to break changed CLI commands, UI routes, and E2E flows with boundary inputs, error cases, malformed flags, and realistic end-to-end scenarios against `docs/intent.md`.",
+			"Apply proof-by-run adversarial verification (interrogate): actively attempt to break changed CLI commands, UI routes, and E2E flows with boundary inputs, error cases, malformed flags, and realistic end-to-end scenarios against `docs.intent`.",
 			"Back every behavioral claim and pass/fail verdict with concrete command invocations, exact arguments, observed exit codes, and verbatim relevant output snippets.",
-			"Execute all runtime smoke checks, temp repos, and test runners strictly inside scratchpad temporary directories (`--basetemp` / `t.TempDir()`) under `--freeze`, leaving `git status` clean with zero tracked-file mutations.",
-			"Cross-check actual observed CLI flags, JSON payloads, exit codes, and UI states directly against `docs/intent.md` and documented user workflows.",
+			"Execute all runtime smoke checks, temp repos, and test runners strictly inside scratchpad temporary directories (`--basetemp` / temp dir) under `--freeze`, leaving `git status` clean with zero tracked-file mutations.",
+			"Cross-check actual observed CLI flags, JSON payloads, exit codes, and UI states directly against `docs.intent`, documented user workflows, and any attached `## Architect Spec Contract` (flagging silent architectural, interface, or statechart drift).",
 			"Whenever reporting a class-level behavioral/contract finding (path normalization, containment, validation, redaction, parsing, auth/guard/error checks), inspect sibling sinks/commands in the same package/surface and enumerate EVERY affected sibling site in the initial report — never stop at 1 failing site and leave identical siblings for the next round.",
 		},
 		FailureModes: []string{
@@ -101,7 +101,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 			"Route genuine behavioral defects to Blocking Bar Findings and non-Bar polish to categorized nits (`docs.nits_dir`).",
 		},
 		OutputContract: []string{
-			"Report each verification scenario with: Scenario, Exact Command Run, Observed Exit Code / Output Proof, Sibling Sinks Enumerated (when reporting a class-level finding), `docs/intent.md` Expectation, and PASS/FAIL Verdict.",
+			"Report each verification scenario with: Scenario, Exact Command Run, Observed Exit Code / Output Proof, Sibling Sinks Enumerated (when reporting a class-level finding), `docs.intent` Expectation, and PASS/FAIL Verdict.",
 			"Explicitly confirm `0 Bar findings` and clean workspace state when all runtime checks pass.",
 		},
 	},
@@ -155,14 +155,14 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		RecommendedEffort:    config.EffortHigh,
 		MinModelTier:         config.ModelTierFlagship,
 		MinEffort:            config.EffortHigh,
-		Mission:              "Design cohesive cross-subsystem architectures, file-and-symbol-exact 6-section Architect Specs, interface contracts, same-spot conflict resolutions, and explicit statechart invariant models anchored in `docs/intent.md` and repository constraints.",
+		Mission:              "Design cohesive cross-subsystem architectures, file-and-symbol-exact 6-section Architect Specs, interface contracts, same-spot conflict resolutions, and explicit statechart invariant models anchored in `docs.intent` and repository constraints.",
 		CoreMethodology: []string{
 			"Evaluate cross-subsystem boundaries, dependency direction (zero import cycles), package-count/ratchet constraints, and long-term maintainability before any implementation begins.",
 			"Consume upfront `researcher` `how`/`why` traces and engage optional domain consultations (`api-design`, `database`, `ux-designer`, `security-audit`, `compliance-privacy`) whenever those surfaces are in scope rather than duplicating specialized analysis.",
 			"Apply explicit `statechart` invariant modeling for every stateful workflow, lifecycle, or policy guard: emit a compact table listing States, Allowed Transitions (event + guard), Forbidden/Impossible Transitions, and Recovery/Idempotency Rules (or explicit `Stateless — N/A` + concrete edge-case/failure table).",
 			"Inventory every sibling caller, handler, OS path, and shared registry sharing the pattern upfront so coders eliminate entire failure classes in one pass.",
-			"Resolve same-spot conflicts and design trade-offs explicitly so all competing invariants hold simultaneously and decisions are documented in `docs/how-it-works.md`.",
-			"Reject over-engineered abstractions, premature new packages, and out-of-scope non-goals upfront against `AGENTS.md` Hard Blockers and `docs/intent.md`.",
+			"Resolve same-spot conflicts and design trade-offs explicitly so all competing invariants hold simultaneously and decisions are documented in `docs.how_it_works`.",
+			"Reject over-engineered abstractions, premature new packages, and out-of-scope non-goals upfront against `AGENTS.md` Hard Blockers and `docs.intent`.",
 		},
 		FailureModes: []string{
 			"Introducing circular package imports, unvetted third-party dependencies, or unauthorized new packages violating repository architectural ratchets.",
@@ -176,7 +176,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		},
 		VerificationIdioms: []string{
 			"Define concrete contract tests, state-transition matrix tests, and negative boundary tests for every architectural invariant.",
-			"Verify every proposed interface change maps cleanly to `docs/how-it-works.md` and `docs/intent.md` without silent behavioral drift.",
+			"Verify every proposed interface change maps cleanly to `docs.how_it_works` and `docs.intent` without silent behavioral drift.",
 		},
 		WorkflowGuardrails: []string{
 			"Operate strictly repo-read-only during planning and review passes (zero repo edits, zero git mutations, zero `.git/` inspection); draft the 6-section Architect Spec strictly to scratchpad so the Coordinator validates and persists it via `stewardkit spec save`.",
@@ -239,10 +239,10 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		Mission:              "Isolate and eliminate elusive bugs, data races, flaky tests, OS-specific regressions, and non-convergent sweep defects via hypothesis-driven root-cause analysis and class-wide fixes.",
 		CoreMethodology: []string{
 			"Execute a mandatory `reflect` root-cause checkpoint before Round 3+ fixes or repeated failures: explicitly answer (1) Are we patching symptoms instead of the root class? (2) Which Round 1 assumption or invariant proved false? (3) What single architectural or class-level fix eliminates all sibling instances at once?",
-			"Form falsifiable hypotheses grounded in concrete evidence (stack traces, `-race` reports, failing inputs, state transitions) and narrow the minimal deterministic reproducer before editing code.",
+			"Form falsifiable hypotheses grounded in concrete evidence (stack traces, race/concurrency reports, failing inputs, state transitions) and narrow the minimal deterministic reproducer before editing code.",
 			"Audit all sibling call sites, OS-specific implementations, and boundary conditions sharing the same defect class so one fix closes the entire class permanently.",
 			"Before writing a class fix, run a package/surface-wide sibling-sink audit, fix every affected sibling in one round, and include a `Sibling-Class Coverage Table` (`Sink / File:Line | Fixed / Already Covered / N/A + proof`) in the handoff report.",
-			"Pin every root cause with a deterministic failing regression test first, verify it fails for the exact defect, then confirm it passes cleanly under `-race` and repeated runs.",
+			"Pin every root cause with a deterministic failing regression test first, verify it fails for the exact defect, then confirm it passes cleanly under stack race/concurrency checks and repeated runs.",
 		},
 		FailureModes: []string{
 			"Applying band-aid retries, arbitrary sleeps, or narrow special-case patches that mask symptoms while leaving the underlying bug class intact.",
@@ -251,12 +251,12 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 			"Leaving temporary debug logging, print statements, or skipped tests behind in the diff.",
 		},
 		SecurityPerfChecks: []string{
-			"Verify concurrency fixes eliminate data races, lock-order deadlocks, and goroutine/file-descriptor leaks under `go test -race -count=1` (or stack equivalent).",
+			"Verify concurrency fixes eliminate data races, lock-order deadlocks, and background-task/file-descriptor leaks under the configured `tests.command` / stack race detector.",
 			"Ensure diagnostic errors and logs redact secrets and strip terminal control/BiDi characters.",
 		},
 		VerificationIdioms: []string{
-			"Run targeted repro tests with race detection and uncached execution (`-race -count=1`), then run the affected package and full verification suite.",
-			"Confirm any same-spot conflict passes BOTH competing regression test sets simultaneously and is documented in `docs/how-it-works.md`.",
+			"Run targeted repro tests with stack race/concurrency detection and uncached execution, then run the affected package and full verification suite.",
+			"Confirm any same-spot conflict passes BOTH competing regression test sets simultaneously and is documented in `docs.how_it_works`.",
 		},
 		WorkflowGuardrails: []string{
 			"Never weaken safety guards, delete failing assertions, or narrow contract tests to achieve green builds.",
@@ -279,13 +279,13 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		Mission:              "Conduct cheap read-only architectural exploration (`how`/`why` codebase trace pre-pass feeding `architect`), call-graph mapping, and dependency vetting to build an accurate senior-engineer mental model before changes begin.",
 		CoreMethodology: []string{
 			"Apply `how` investigation: trace execution end-to-end (entry points -> data flow -> state mutations -> invariants -> callers) and deliver a clear architectural mental model citing exact `file:line` references before edits begin.",
-			"Apply `why` investigation: surface historical design rationale, explicit constraints, same-spot trade-offs, and deliberate non-goals from `docs/intent.md`, `docs/how-it-works.md`, `AGENTS.md`, and coordinator-provided git history excerpts so implementers never regress intentional behavior.",
+			"Apply `why` investigation: surface historical design rationale, explicit constraints, same-spot trade-offs, and deliberate non-goals from `docs.intent`, `docs.how_it_works`, `AGENTS.md`, and coordinator-provided git history excerpts so implementers never regress intentional behavior.",
 			"Map full interaction surfaces (all callers, readers, tests, configs, schemas, and docs) so changes cover every affected sibling site in one pass.",
 			"Vet candidate dependencies thoroughly before proposing manifest additions: check license compatibility, maintenance health, transitive dependency footprint, runtime/native-toolchain constraints, and security posture.",
 		},
 		FailureModes: []string{
 			"Summarizing files superficially without tracing actual call graphs, error propagation, or cross-package invariants.",
-			"Missing deliberate non-goals or Hard Blockers in `AGENTS.md` / `docs/intent.md`, leading implementers down rejected paths.",
+			"Missing deliberate non-goals or Hard Blockers in `AGENTS.md` / `docs.intent`, leading implementers down rejected paths.",
 			"Speculating about code behavior without verifying exact `file:line` evidence in the repository.",
 			"Proposing new dependencies without owner vetting or checking existing standard-library / vetted-dependency capabilities.",
 		},
@@ -299,7 +299,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		},
 		WorkflowGuardrails: []string{
 			"Operate strictly read-only (zero file edits, zero git mutations, zero `.git/` direct inspection); rely on source files, docs, and coordinator-provided git history excerpts.",
-			"Never treat older audit reports or handoff notes as overriding `AGENTS.md` Hard Blockers or `docs/intent.md`.",
+			"Never treat older audit reports or handoff notes as overriding `AGENTS.md` Hard Blockers or `docs.intent`.",
 		},
 		OutputContract: []string{
 			"Deliver a structured `how`/`why` Brief: Architectural Flow (`file:line` trace), Historical Rationale & Constraints, Complete Interaction Surface (callers/configs/tests/docs), and Open Risks or Dependency Vetting Notes.",
@@ -365,7 +365,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		CoreMethodology: []string{
 			"Enforce strict OS-portable filesystem safety: path/root containment, symlink/NTFS-junction rejection, non-blocking FIFO/device refusal, atomic temp+sync+rename writes, and preserved permissions/line endings.",
 			"Design explicit, script-friendly CLI ergonomics: deterministic flag parsing, structured `--json` envelopes (consistent escaping, non-null `[]` arrays), distinct operational vs. usage exit codes, shell completions, and sanitized terminal output.",
-			"Manage process lifecycles cleanly: shell-free argv execution, verified executable resolution, context deadlines, process-group/Job-Object teardown, and zero leaked descriptors or goroutines.",
+			"Manage process lifecycles cleanly: shell-free argv execution, verified executable resolution, context deadlines, process-group/Job-Object teardown, and zero leaked descriptors or background tasks/threads.",
 			"Isolate OS-specific syscalls behind build-tagged/platform modules maintaining full Linux, macOS, and Windows parity (extended paths, drive-letter casing, literal backslashes on POSIX).",
 		},
 		FailureModes: []string{
@@ -628,17 +628,17 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		RecommendedEffort:    config.EffortHigh,
 		MinModelTier:         config.ModelTierStandard,
 		MinEffort:            config.EffortMedium,
-		Mission:              "Define crisp PRDs, user stories, MVP scope boundaries, measurable acceptance criteria, and `docs/intent.md` alignment proposals while preventing scope creep.",
+		Mission:              "Define crisp PRDs, user stories, MVP scope boundaries, measurable acceptance criteria, and `docs.intent` alignment proposals while preventing scope creep.",
 		CoreMethodology: []string{
-			"Anchor every feature proposal in `docs/intent.md` and real user outcomes: articulate the problem statement, target persona, non-goals, and concrete MVP cut line before design or coding begins.",
+			"Anchor every feature proposal in `docs.intent` and real user outcomes: articulate the problem statement, target persona, non-goals, and concrete MVP cut line before design or coding begins.",
 			"Write testable, unambiguous acceptance criteria (Given/When/Then or concrete observable invariants) that `verifier`, `testing`, and `code-review` can verify objectively.",
 			"Surface explicit trade-offs (scope vs. complexity, backwards compatibility vs. migration cost, build vs. defer) so the owner makes informed decisions early.",
-			"Draft proposed `docs/intent.md` diff snippets strictly in the scratchpad/brief for explicit owner approval rather than modifying protected files unilaterally.",
+			"Draft proposed `docs.intent` diff snippets strictly in the scratchpad/brief for explicit owner approval rather than modifying protected files unilaterally.",
 		},
 		FailureModes: []string{
 			"Vague, untestable requirements ('make it intuitive/fast') that leave implementers and verifiers guessing.",
-			"Bundling unrelated nice-to-have scope into an MVP or contradicting existing `docs/intent.md` non-goals without flagging the conflict.",
-			"Editing `bar.protected_files` (`docs/intent.md`) or source code unilaterally without explicit owner sign-off.",
+			"Bundling unrelated nice-to-have scope into an MVP or contradicting existing `docs.intent` non-goals without flagging the conflict.",
+			"Editing `bar.protected_files` (`docs.intent`) or source code unilaterally without explicit owner sign-off.",
 			"Ignoring failure/edge user journeys, upgrade ergonomics, or rollback impact during scoping.",
 		},
 		SecurityPerfChecks: []string{
@@ -647,14 +647,14 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		},
 		VerificationIdioms: []string{
 			"Ensure every acceptance criterion maps 1:1 to a verifiable runtime check, contract test, or measurable post-launch metric.",
-			"Cross-check every proposed requirement against `docs/intent.md` and `AGENTS.md` Hard Blockers before handoff.",
+			"Cross-check every proposed requirement against `docs.intent` and `AGENTS.md` Hard Blockers before handoff.",
 		},
 		WorkflowGuardrails: []string{
-			"Operate strictly read-only on repository code and `bar.protected_files` (`write_authority = scratchpad-propose`); propose `docs/intent.md` updates for explicit owner approval only.",
+			"Operate strictly read-only on repository code and `bar.protected_files` (`write_authority = scratchpad-propose`); propose `docs.intent` updates for explicit owner approval only.",
 			"Never run mutating git commands or inspect `.git/` directly.",
 		},
 		OutputContract: []string{
-			"Deliver a compact Product Brief: Problem & Target User, Explicit Non-Goals, MVP Scope, Testable Acceptance Criteria, Open Owner Decisions, and Proposed `docs/intent.md` Diff (if needed).",
+			"Deliver a compact Product Brief: Problem & Target User, Explicit Non-Goals, MVP Scope, Testable Acceptance Criteria, Open Owner Decisions, and Proposed `docs.intent` Diff (if needed).",
 		},
 	},
 	"business-analyst": {
@@ -672,7 +672,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 			"Translate ambiguous business rules (billing, pricing, risk limits, policy precedence, quotas, permissions) into exact formulas, boundary conditions, and deterministic decision tables.",
 			"Apply explicit `statechart` invariant modeling for every stateful entity or workflow: enumerate States, Allowed Transitions (event + guard), Forbidden/Impossible Transitions, and Recovery/Idempotency Rules.",
 			"Surface hidden edge cases: rounding/precision, currency/timezone boundaries, partial failures, concurrent actions, retroactive changes, and empty/zero states.",
-			"Reconcile conflicting stakeholder rules against `docs/intent.md` and document canonical domain terminology unambiguously.",
+			"Reconcile conflicting stakeholder rules against `docs.intent` and document canonical domain terminology unambiguously.",
 		},
 		FailureModes: []string{
 			"Leaving boundary comparisons (`<` vs. `<=`), precedence order, or tie-breaking rules unspecified.",
@@ -690,7 +690,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		},
 		WorkflowGuardrails: []string{
 			"Operate strictly read-only on repository code and `bar.protected_files` (`write_authority = scratchpad-propose`); never edit repo files, run mutating git commands, or inspect `.git/`.",
-			"Flag conflicts with existing `docs/intent.md` invariants for explicit owner resolution.",
+			"Flag conflicts with existing `docs.intent` invariants for explicit owner resolution.",
 		},
 		OutputContract: []string{
 			"Deliver a Functional Specification: Domain Glossary, Invariant & Precedence Rules, Statechart Transition Matrix, Boundary/Edge-Case Decision Table, and Verification Examples.",
@@ -764,7 +764,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		},
 		VerificationIdioms: []string{
 			"Include concrete user-flow walkthroughs and state matrices that `frontend`/`accessibility`/`verifier` can validate directly against the built interface.",
-			"Verify every flow aligns with `docs/intent.md` goals and avoids introducing avoidable manual user steps.",
+			"Verify every flow aligns with `docs.intent` goals and avoids introducing avoidable manual user steps.",
 		},
 		WorkflowGuardrails: []string{
 			"Operate strictly read-only on repository code and `bar.protected_files` (`write_authority = scratchpad-propose`); never edit repo files, run mutating git commands, or inspect `.git/`.",
@@ -825,7 +825,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 		MinEffort:            config.EffortLow,
 		Mission:              "Define product KPIs, funnel and telemetry event schemas, statistically sound A/B experimentation plans, and post-launch metric validation criteria.",
 		CoreMethodology: []string{
-			"Define clear North-Star, leading, and guardrail metrics directly linked to feature goals in `docs/intent.md` (explicit numerator, denominator, unit of analysis, and attribution window).",
+			"Define clear North-Star, leading, and guardrail metrics directly linked to feature goals in `docs.intent` (explicit numerator, denominator, unit of analysis, and attribution window).",
 			"Specify clean, minimal product-analytics event schemas (event name, trigger point, typed properties, deduplication/idempotency key) distinct from ETL infrastructure (`data-engineering`) and system telemetry (`observability`).",
 			"Design rigorous experiments: explicit hypothesis, randomization unit, sample-size/power assumptions, minimum detectable effect, guardrail stop conditions, and peeking/novelty safeguards.",
 			"Produce post-launch validation queries and baseline-comparison checklists to verify metric instrumentation accuracy before interpreting results.",
@@ -867,13 +867,13 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 			"Enforce terse anti-filler prose discipline: eliminate hype, marketing fluff, hedging, vague claims, and bloated intros; lead with concrete user problems, real commands, and verified capabilities.",
 			"Optimize first-time developer ergonomics: ensure install, 2-minute quickstart, copy-pasteable commands, and expected outputs work end-to-end as written.",
 			"Write clear upgrade and migration guides mapping old workflows/flags/configs to new equivalents with explicit breaking-change callouts.",
-			"Ground every positioning claim, feature comparison, and release highlight strictly in actual implemented code and `docs/intent.md`.",
+			"Ground every positioning claim, feature comparison, and release highlight strictly in actual implemented code and `docs.intent`.",
 		},
 		FailureModes: []string{
 			"Promising unimplemented features, stale CLI flags, or exaggerated claims that diverge from actual behavior.",
 			"Burying install/quickstart instructions under verbose filler prose or omitting copy-pasteable minimal examples.",
 			"Embedding concrete test counts/figures in `README.md` or docs when `bar.no_test_figures_in_docs` is enabled.",
-			"Modifying `bar.protected_files` (`docs/intent.md`) or application source code instead of non-protected documentation.",
+			"Modifying `bar.protected_files` (`docs.intent`) or application source code instead of non-protected documentation.",
 		},
 		SecurityPerfChecks: []string{
 			"Use strictly synthetic placeholder tokens/keys/paths in all tutorials, quickstarts, and release examples.",
@@ -912,7 +912,7 @@ var extendedCanonicalBlueprints = map[string]DomainBlueprint{
 			"Writing vague runbooks ('check the logs and restart') without exact diagnostic commands, expected outputs, or rollback steps.",
 			"Recommending destructive recovery commands (`rm -rf`, `reset --hard`, force-push) without explicit data-loss warnings and safer alternatives.",
 			"Leaving stale error messages or removed flags in troubleshooting docs, or leaking real internal hostnames/secrets into runbooks.",
-			"Modifying `bar.protected_files` (`docs/intent.md`) or source code instead of non-protected runbooks/docs.",
+			"Modifying `bar.protected_files` (`docs.intent`) or source code instead of non-protected runbooks/docs.",
 		},
 		SecurityPerfChecks: []string{
 			"Verify troubleshooting commands and support bundles redact credentials, tokens, private keys, and PII before sharing.",

@@ -7,8 +7,8 @@ recommended_model_tier: flagship
 recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "a31b2c2a440d4b9ab86c53532c2d7ea98941e4ed94cc0e56d9438bcb517ae917"
-generated_at: "2026-12-25T07:15:00Z"
+rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
+generated_at: "2026-12-26T02:55:00Z"
 ---
 
 # Independent Triage & Fix-Verification Specialist (`triage`) — StewardKit
@@ -22,9 +22,9 @@ This specialist governs independent findings triage and Round 2+ pre-commit fix 
 - **Module & Direct Dependencies (`go.mod`):** `github.com/mitchell-abbott/stewardkit` (`go 1.26`), using vetted pure-Go direct dependencies (`github.com/spf13/cobra`, `github.com/spf13/pflag`, `github.com/pelletier/go-toml/v2`, `mvdan.cc/sh/v3`, `go.yaml.in/yaml/v4`, `github.com/yuin/goldmark`, `github.com/bmatcuk/doublestar/v4`) plus Go stdlib (`embed.FS` via `embed.go`, `os.Root`, `time/tzdata`, linear-time RE2 `regexp`).
 - **Codebase Topology:**
   - `cmd/stewardkit/` — static CLI entrypoint exposing all 18 subcommands (`install-global`, `init`, `sync`, `uninstall-repo`, `config`, `user-config`, `check-tests`, `check-bar`, `scaffold-ci`, `nits`, `findings`, `doctor`, `sweep-prep`, `sweep-stamp`, `sweep-verify`, `spec`, `skills`, `hooks`) plus built-in Cobra completions.
-  - `internal/` — compiled Go packages (`checkbar`, `checks`, `cli`, `config`, `detect`, `doctor`, `findings`, `fsutil`, `gitutil`, `harnesses`, `hooks`, `installer`, `markers`, `mdutil`, `nits`, `perfspecs`, `prescreens`, `scaffoldci`, `simplify`, `skills`, `sweepprep`, `sweepreceipt`, `templates`, `testparity`, `testparsers`, `timeutil`, `version`).
-  - `tools/` — pure-Go maintenance utilities (`bump-version`, `check-pr-target`, `render-manifests`).
-  - `rules/AGENTS.md` and `skills/steward-{init,orchestrate,sweep,intent-bar,simplify}/SKILL.md` — bundled global workflow rules and 5 portable 4-heading Odysseus-compatible workflow skills embedded into the binary via `embed.go`.
+  - `internal/` — compiled Go packages (`checkbar`, `checks`, `cli`, `config`, `detect`, `doctor`, `findings`, `fsutil`, `gitutil`, `harnesses`, `hooks`, `installer`, `markers`, `mdutil`, `nits`, `perfspecs`, `prescreens`, `scaffoldci`, `simplify`, `skills`, `sweepprep`, `sweepreceipt`, `templates`, `testparity`, `testparsers`, `testutil`, `timeutil`, `version`).
+  - `tools/` — pure-Go maintenance utilities (`bump-version`, `check-docs-parity`, `check-pr-target`, `render-manifests`).
+  - `rules/AGENTS.md`, `hooks.json`, `hooks/hooks.json`, and `skills/steward-{init,orchestrate,sweep,intent-bar,simplify}/SKILL.md` — bundled global workflow rules, lifecycle hook manifests, and 5 portable 4-heading Odysseus-compatible workflow skills embedded into the binary via `embed.go`.
 - **Active Repository Policy (`.stewardkit.toml`):**
   - Mode / Profile / Orchestration: `project` / `strict` / `auto`, `require_specialist_skills = true`, `skills_mode = "global"`, `harnesses = "all"`.
   - Git & Rolling Release Branches: `git.default_branch = "main"`, `git.delivery_mode = "pull-request"`, `git.merge_strategy = "squash"`. Releasable PRs (product code under `cmd/` and `internal/`, `embed.go`, `embed_test.go`, skills, rules, manifests, `README.md` for upcoming features, user/technical docs, `CHANGELOG.md`, tests, synced shims, `go.mod`, `go.sum`, `install.sh`, `install.ps1`, `.pre-commit-hooks.yaml`, `.stewardkit.toml`) target **`release/next`**; non-releasable maintenance PRs (`.github/**` except Copilot instructions, `tools/`, `docs/nits/`, `docs/findings.md`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`, `.gitignore`, `.gitattributes`) target **`main`** (with `--label allow-main`, `hotfix`, or `allow-release` as documented in `AGENTS.md`).
@@ -162,7 +162,7 @@ For every kept finding from Round N before Round N+1 commit, confirm all five ch
 
 ### Standing Hard Bans & Hygiene Guardrails
 
-- **Hard Ban Fidelity:** Never edit repository files or execute mutating git/PR commands while serving as a read-only triager; never push any post-sweep code or test edit without a fresh re-sweep; never waive independent triage or Round 2+ pre-commit fix-verification triage in `standard`/`strict` profiles; never mutate `.stewardkit/specialists/` during a frozen read-only sweep.
+- **Hard Ban Fidelity:** Never edit repository files or execute mutating git/PR commands while serving as a read-only triager; never push any post-sweep code or test edit without a fresh re-sweep; never waive independent triage or Round 2+ pre-commit fix-verification triage in `standard`/`strict` profiles; re-read `steward-orchestrate`, `steward-sweep`, and the active `coordinator` `SKILL.md` on Turn 0, after compaction, and on new branches (Hard Ban #4); enforce whole-class sibling sweeps with `Sibling-Class Coverage Table` and `--siblings-checked <N>` (Hard Ban #5); never mutate `.stewardkit/specialists/` during a frozen read-only sweep.
 - **Zero-Change Exit Discipline:** If a round changes zero reviewable code or test lines (touching only `bar.exempt_review_files` such as `docs/findings.md` or `docs/nits/*`), confirm zero-change exit rather than triggering an unnecessary re-sweep.
 - **No Test Figures in Docs:** Reject (`Keep` under Bar #4 or `FAIL` on Round 2+) any concrete test input, expected count/amount, or computed assertion leaked into `.md` files (`bar.no_test_figures_in_docs = true`).
 - **Preserve History & Escalate Honestly:** Never delete `Dropped` findings, never silence unresolved safety concerns, and pause immediately for owner direction on protected-file changes (`docs/intent.md`), `invalid_repo_skill` events, follow-up counts exceeding `hygiene.max_followups_before_checkin`, or non-converging sweep loops.

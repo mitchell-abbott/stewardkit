@@ -1,10 +1,54 @@
 package gitutil
 
 import (
+	"sort"
 	"strings"
 
 	"github.com/bmatcuk/doublestar/v4"
 )
+
+const blockedGlobDirProbeStem = "__stewardkit_probe__"
+
+func isASCIILiteralExt(ext string) bool {
+	if len(ext) < 2 || ext[0] != '.' {
+		return false
+	}
+	for i := 1; i < len(ext); i++ {
+		c := ext[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+func extractDirProbeExts(patterns []string) []string {
+	seen := make(map[string]bool)
+	for _, pattern := range patterns {
+		negated, _, dirOnly, rawSegs := NormalizeBlockedStagedGlobPattern(pattern)
+		if negated || dirOnly || len(rawSegs) == 0 {
+			continue
+		}
+		last := strings.ToLower(rawSegs[len(rawSegs)-1])
+		dot := strings.LastIndexByte(last, '.')
+		if dot < 0 || dot >= len(last)-1 {
+			continue
+		}
+		ext := last[dot:]
+		if isASCIILiteralExt(ext) {
+			seen[ext] = true
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	exts := make([]string, 0, len(seen))
+	for ext := range seen {
+		exts = append(exts, ext)
+	}
+	sort.Strings(exts)
+	return exts
+}
 
 // NormalizeBlockedStagedGlobPattern parses a git.blocked_staged_globs entry into
 // (negated, anchored, dirOnly, segments), matching StewardKit v0.9.0 semantics:
@@ -211,7 +255,8 @@ func normalizeBlockedMatchPath(pathStr string) (normPath, baseName string, segCo
 //
 // A compiled BlockedGlobMatcher is immutable and safe for concurrent Match calls.
 type BlockedGlobMatcher struct {
-	compiled []compiledBlockedPattern
+	compiled     []compiledBlockedPattern
+	dirProbeExts []string
 }
 
 // CompileBlockedStagedGlobs pre-compiles ordered gitignore-style patterns
@@ -219,8 +264,32 @@ type BlockedGlobMatcher struct {
 // matching against candidate paths.
 func CompileBlockedStagedGlobs(patterns []string) *BlockedGlobMatcher {
 	return &BlockedGlobMatcher{
-		compiled: compileBlockedPatterns(patterns),
+		compiled:     compileBlockedPatterns(patterns),
+		dirProbeExts: extractDirProbeExts(patterns),
 	}
+}
+
+// MatchDir reports whether any file placed under directory dirRel would be
+// blocked by the matcher's ordered patterns, probing both an extensionless
+// probe file and every literal file extension referenced by positive rules
+// while preserving full ordered '!' negation semantics.
+func (m *BlockedGlobMatcher) MatchDir(dirRel string) bool {
+	if m == nil || len(m.compiled) == 0 {
+		return false
+	}
+	base := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(dirRel), `\`, "/"), "/")
+	if base == "" || base == "." {
+		return false
+	}
+	if m.Match(base + "/" + blockedGlobDirProbeStem) {
+		return true
+	}
+	for _, ext := range m.dirProbeExts {
+		if m.Match(base + "/" + blockedGlobDirProbeStem + ext) {
+			return true
+		}
+	}
+	return false
 }
 
 // Match reports whether pathStr is blocked by the matcher's ordered patterns.

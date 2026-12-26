@@ -19,7 +19,7 @@ Related: `steward-sweep`, `steward-orchestrate`, `steward-intent-bar`, `steward-
 
 ## Procedure
 
-Honor all 4 Hard Bans (`rules/AGENTS.md`): when subagents are active (`subagents`, or `auto` with subagents), Lead NEVER edits repo files or runs mutating git/PR commands (delegate to matched specialists); under `single-agent` or `auto` fallback (no subagents), switch hats sequentially without `require_specialist_skills` pauses and never fabricate delegation.
+Honor all 5 Hard Bans (`rules/AGENTS.md`): when subagents are active (`subagents`, or `auto` with subagents), Lead NEVER edits repo files or runs mutating git/PR commands (delegate to matched specialists); under `single-agent` or `auto` fallback (no subagents), switch hats sequentially without `require_specialist_skills` pauses and never fabricate delegation.
 
 Scale ceremony to `[stewardkit].profile`:
 - **`light`:** skip independent triage and `docs.findings`/`docs.nits_dir`; keep pre/post test proof, Lossless Invariants, Owner Plan Check-In (`--scope`/`--baseline`), and final diff review before delivery.
@@ -53,7 +53,7 @@ Scale ceremony to `[stewardkit].profile`:
 2. Enforce three mandatory gates on every proposed candidate:
    - **Lossless Invariants:** 100% observable behavior preserved — public APIs, CLI flags/exit codes, JSON/TOML wire schemas, error contracts/messages/types, cross-OS path handling, path/root containment, bounds, secret redactors, and `bar.protected_files` locks remain unchanged.
    - **Rule-of-Three:** extract shared helpers only when non-trivial logic genuinely repeats across 3+ sites or creates real maintenance drift — reject premature, 2-site incidental, or boolean-flag-laden abstractions.
-   - **Zero-Caller Verification:** before approving deletion of any `verify_before_deleting: true` private helper candidate, verify no reflection, template, build tag, `//go:linkname`, cgo export, interface hook, or dynamic dispatch references it.
+   - **Zero-Caller Verification:** before approving deletion of any `verify_before_deleting: true` private helper candidate, verify no reflection, template, build tag, linker/FFI/export directives, interface hook, or dynamic dispatch references it.
 3. Drop risky, speculative, or out-of-scope candidates; log non-blocking future cleanup ideas to `docs/nits/refactor.md` via `stewardkit nits add --category refactor` and non-blocking comment/style polish to `docs/nits/style.md` via `stewardkit nits add --category style` (non-`light`; never treating pure comment polish as an 8th Bar item).
 
 ### 3. Owner Plan Check-In
@@ -70,7 +70,7 @@ Scale ceremony to `[stewardkit].profile`:
 
 ### 5. Mandatory Frozen `steward-sweep` & Delivery
 
-1. Every simplification change MUST clear a full frozen read-only **`steward-sweep`** before delivery: checkpoint commit (`git commit`, pushing per `git.push_policy`; delegated when subagents active), `stewardkit sweep-prep`, frozen read-only review (plus security/performance audits if triggered), independent triage (`profile != light`), Round 2+ pre-commit Fix-Verification Triage via `stewardkit sweep-prep --pre-commit` for any fix round, and fresh re-review until **0 kept findings** and 0 open owner calls.
+1. Every simplification change MUST clear a full frozen read-only **`steward-sweep`** before delivery: checkpoint commit (`git commit`, pushing per `git.push_policy`; delegated when subagents active), `stewardkit sweep-prep`, frozen read-only review (plus security, performance, verifier, and release-manager audits if triggered), independent triage (`profile != light`), Round 2+ pre-commit Fix-Verification Triage via `stewardkit sweep-prep --pre-commit` for any fix round, and fresh re-review until **0 kept findings** and 0 open owner calls.
 2. Never push any post-sweep code or test edit without a fresh re-sweep.
 3. Deliver per `git.delivery_mode` (`pull-request` / `direct-merge`) after `stewardkit check-bar` and `stewardkit sweep-verify` pass (protected natively on `git push` by `stewardkit hooks run pre-push`; never merge PRs before required `gh pr checks` / CI status checks pass), then manually remove any ephemeral temp scratchpads/`--basetemp` without following symlinks.
 
@@ -78,7 +78,7 @@ Scale ceremony to `[stewardkit].profile`:
 
 - **Violating Rule-of-Three or over-abstracting:** extracting 2-site coincidental similarity or adding mode flags/callbacks to force unrelated callers through one helper increases complexity instead of reducing it.
 - **Behavior drift or silent guard weakening:** altering public signatures, CLI flags/exit codes, JSON/TOML schemas, error semantics, cross-OS paths, path/root containment/bound/redaction guards, or `bar.protected_files` unapproved breaks lossless equivalence.
-- **Blindly deleting zero-caller candidates:** removing `verify_before_deleting: true` private helpers without checking reflection, templates, build tags, `//go:linkname`, cgo exports, or dynamic dispatch breaks hidden callers.
+- **Blindly deleting zero-caller candidates:** removing `verify_before_deleting: true` private helpers without checking reflection, templates, build tags, linker/FFI/export directives, or dynamic dispatch breaks hidden callers.
 - **Skipping Owner Plan Check-In or mixing scopes:** editing under `--scope` or `--baseline` without owner approval, or bundling feature work/bug fixes into a lossless simplification branch.
 - **Stripping executable/directive/invariant comments or expanding The Bar:** never delete compiler/linter/doctest/safety directives (`//go:embed`, `//go:build`, `//go:generate`, `//nolint`, `# type: ignore`, `# noqa`, `# pragma`, `// @ts-expect-error`, `// eslint-disable`, JSDoc, `///`, `// SAFETY:`, `#!/...`, managed markers, or `bar.real_cases_only` proof comments) during comment cleanup, and never promote non-blocking comment/style polish (`docs/nits/style.md`) into an 8th Bar item.
 - **Skipping test proof, triage, or frozen `steward-sweep`:** refactoring on red tests, omitting identical pre/post green test proof, letting Lead directly edit/mutate git under subagents, or delivering/pushing post-sweep edits without clearing a frozen `steward-sweep`.

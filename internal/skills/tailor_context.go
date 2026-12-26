@@ -23,6 +23,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/markers"
 	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
@@ -768,11 +769,13 @@ func InspectRepoContext(
 		}
 	}
 
-	ruleCandidates := []string{
-		config.ConfigFilename,
-		"AGENTS.md",
-		"GEMINI.md",
-		"CLAUDE.md",
+	allRuleFiles := harnesses.AllRepoRuleCandidates()
+	ruleCandidates := make([]string, 0, len(allRuleFiles)+2)
+	ruleCandidates = append(ruleCandidates, config.ConfigFilename)
+	for _, rc := range allRuleFiles {
+		if !slices.Contains(ruleCandidates, rc) {
+			ruleCandidates = append(ruleCandidates, rc)
+		}
 	}
 	intentRel := ""
 	if cfg != nil && strings.TrimSpace(cfg.Docs.Intent) != "" {
@@ -788,6 +791,10 @@ func InspectRepoContext(
 
 	rulesHashEntries := make([]hashedFileEntry, 0, len(ruleCandidates))
 	agentsContent := ""
+	ruleFileSet := make(map[string]bool, len(allRuleFiles))
+	for _, rc := range allRuleFiles {
+		ruleFileSet[rc] = true
+	}
 	for _, relPath := range ruleCandidates {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -811,8 +818,7 @@ func InspectRepoContext(
 			relPath: relPath,
 			content: content,
 		})
-		switch relPath {
-		case "AGENTS.md", "GEMINI.md", "CLAUDE.md":
+		if ruleFileSet[relPath] {
 			if relPath == "AGENTS.md" {
 				agentsContent = content
 			}

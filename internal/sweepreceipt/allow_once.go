@@ -853,3 +853,43 @@ func consumeFreshAllowOnce(
 		Token:     tok,
 	}, nil
 }
+
+// peekAllowOnceValid performs a read-only check for an unexpired, unconsumed
+// allow-once token matching action (or AllowActionAll) without mutating or
+// consuming the token on disk.
+func peekAllowOnceValid(ctx context.Context, loc storeLocation, action string, nowFn func() time.Time) (bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+	}
+	cleanAction := strings.TrimSpace(action)
+	if !validAllowActionSet[cleanAction] {
+		return false, newReceiptError(
+			"invalid allow-once action %q (expected one of %s)",
+			prescreens.RedactSecretsInText(action),
+			strings.Join(ValidAllowActions, ", "),
+		)
+	}
+	sweepsRoot, sweepsAbs, exists, err := openSweepsStore(loc)
+	if err != nil || !exists {
+		return false, err
+	}
+	defer sweepsRoot.Close()
+
+	fullPath := filepath.Join(sweepsAbs, allowOnceFileName)
+	tok, expiresAt, found, err := readAndValidateAllowOnceToken(sweepsRoot, fullPath)
+	if err != nil || !found {
+		return false, err
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	if !nowFn().UTC().Before(expiresAt) {
+		return false, nil
+	}
+	if strings.TrimSpace(tok.ConsumedCallHash) != "" || strings.TrimSpace(tok.ConsumedAt) != "" || strings.TrimSpace(tok.ConsumedAction) != "" {
+		return false, nil
+	}
+	return tok.Action == AllowActionAll || tok.Action == cleanAction, nil
+}

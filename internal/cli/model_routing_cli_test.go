@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -296,21 +297,23 @@ func TestSkillsBlueprintsPresetMatchSweepStampAndCompactReminderCLI(t *testing.T
 	if code != 0 {
 		t.Fatalf("skills blueprints --json failed (%d): out=%s err=%s", code, bpJSON, errOut)
 	}
-	var bpResp struct {
-		OK         bool `json:"ok"`
-		Count      int  `json:"count"`
-		Blueprints []struct {
-			Domain               string `json:"domain"`
-			Kind                 string `json:"kind"`
-			Role                 string `json:"role"`
-			WriteAuthority       string `json:"write_authority"`
-			RecommendedModelTier string `json:"recommended_model_tier"`
-			RecommendedEffort    string `json:"recommended_effort"`
-			MinModelTier         string `json:"min_model_tier"`
-			MinEffort            string `json:"min_effort"`
-			Status               string `json:"status"`
-		} `json:"blueprints"`
+	type blueprintEntryResp struct {
+		Domain               string `json:"domain"`
+		Kind                 string `json:"kind"`
+		Role                 string `json:"role"`
+		WriteAuthority       string `json:"write_authority"`
+		RecommendedModelTier string `json:"recommended_model_tier"`
+		RecommendedEffort    string `json:"recommended_effort"`
+		MinModelTier         string `json:"min_model_tier"`
+		MinEffort            string `json:"min_effort"`
+		Status               string `json:"status"`
 	}
+	type blueprintsListResp struct {
+		OK         bool                 `json:"ok"`
+		Count      int                  `json:"count"`
+		Blueprints []blueprintEntryResp `json:"blueprints"`
+	}
+	var bpResp blueprintsListResp
 	if err := json.Unmarshal([]byte(bpJSON), &bpResp); err != nil {
 		t.Fatalf("unmarshal skills blueprints: %v\n%s", err, bpJSON)
 	}
@@ -323,20 +326,7 @@ func TestSkillsBlueprintsPresetMatchSweepStampAndCompactReminderCLI(t *testing.T
 	if code != 0 {
 		t.Fatalf("skills blueprints --kind role failed (%d): %s", code, roleJSON)
 	}
-	var roleResp struct {
-		OK         bool `json:"ok"`
-		Count      int  `json:"count"`
-		Blueprints []struct {
-			Domain               string `json:"domain"`
-			Kind                 string `json:"kind"`
-			Role                 string `json:"role"`
-			WriteAuthority       string `json:"write_authority"`
-			RecommendedModelTier string `json:"recommended_model_tier"`
-			RecommendedEffort    string `json:"recommended_effort"`
-			MinModelTier         string `json:"min_model_tier"`
-			MinEffort            string `json:"min_effort"`
-		} `json:"blueprints"`
-	}
+	var roleResp blueprintsListResp
 	if err := json.Unmarshal([]byte(roleJSON), &roleResp); err != nil {
 		t.Fatalf("unmarshal skills blueprints --kind role: %v\n%s", err, roleJSON)
 	}
@@ -876,11 +866,102 @@ func TestCompactReminderFormatFallbackInlineTierMapSimplifyAndFallbackReasonCLI(
 			t.Errorf("B9: expected --round -1 to fail closed")
 		}
 	})
+
+	t.Run("I7E_4_CompactReminderAutoDetectedStdinHarnessTierMapFilter", func(t *testing.T) {
+		agHome := t.TempDir()
+		agRepo := t.TempDir()
+		writeFixtureFile(t, agRepo, "go.mod", "module example.com/i7e4\n\ngo 1.24.0\n")
+		writeFixtureFile(t, agRepo, "docs/intent.md", "# Intent\n")
+		writeFixtureFile(t, agRepo, ".stewardkit.toml", "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\norchestration_mode = \"subagents\"\nharnesses = [\"claude\", \"antigravity\", \"gemini\"]\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n")
+		initGitFixture(t, agRepo, "main")
+		runGitFixture(t, agRepo, "add", "-A")
+		runGitFixture(t, agRepo, "commit", "-m", "init")
+
+		if c, o, e := runCLI(t, nil, "user-config", "init", "--home", agHome, "--json"); c != 0 {
+			t.Fatalf("user-config init: %d %s %s", c, o, e)
+		}
+		for _, args := range [][]string{
+			{"user-config", "set-tier", "--harness", "claude", "--tier", "flagship", "--model", "c-flagship", "--home", agHome, "--json"},
+			{"user-config", "set-tier", "--harness", "antigravity", "--tier", "flagship", "--model", "ag-flagship", "--home", agHome, "--json"},
+			{"user-config", "set-tier", "--harness", "gemini", "--tier", "flagship", "--model", "gm-flagship", "--home", agHome, "--json"},
+		} {
+			if c, o, e := runCLI(t, nil, args...); c != 0 {
+				t.Fatalf("set-tier %v failed (%d): %s %s", args, c, o, e)
+			}
+		}
+
+		// 1. Unambiguous Antigravity stdin (camelCase payload) filters tier_map to antigravity only.
+		agStdin := `{"conversationId":"conv-1","workspacePaths":[` + mustJSONString(t, agRepo) + `],"toolCall":{"name":"run_command"}}`
+		c, out, errOut := runCLIWithStdin(t, agStdin, "hooks", "compact-reminder", "--repo", agRepo, "--home", agHome, "--json")
+		if c != 0 {
+			t.Fatalf("antigravity stdin failed (%d): out=%s err=%s", c, out, errOut)
+		}
+		if !strings.Contains(out, "ag-flagship") || strings.Contains(out, "c-flagship") || strings.Contains(out, "gm-flagship") {
+			t.Errorf("expected antigravity-only tier_map filter, got:\n%s", out)
+		}
+
+		// 2. Unambiguous Cursor stdin (beforeShellExecution) filters tier_map to cursor only (empty here, excluding claude/antigravity/gemini).
+		curStdin := `{"hook_event_name":"beforeShellExecution","workspace_roots":[` + mustJSONString(t, agRepo) + `]}`
+		c, out, errOut = runCLIWithStdin(t, curStdin, "hooks", "compact-reminder", "--repo", agRepo, "--home", agHome, "--json")
+		if c != 0 {
+			t.Fatalf("cursor stdin failed (%d): out=%s err=%s", c, out, errOut)
+		}
+		if strings.Contains(out, "c-flagship") || strings.Contains(out, "ag-flagship") || strings.Contains(out, "gm-flagship") {
+			t.Errorf("expected cursor stdin to filter out claude/antigravity/gemini tier_map entries, got:\n%s", out)
+		}
+
+		// 3. Unambiguous Gemini stdin (hook_event_name=BeforeTool) filters tier_map to gemini only.
+		gmStdin := `{"hook_event_name":"BeforeTool","cwd":` + mustJSONString(t, agRepo) + `,"tool_name":"run_shell_command"}`
+		c, out, errOut = runCLIWithStdin(t, gmStdin, "hooks", "compact-reminder", "--repo", agRepo, "--home", agHome, "--json")
+		if c != 0 {
+			t.Fatalf("gemini stdin failed (%d): out=%s err=%s", c, out, errOut)
+		}
+		if !strings.Contains(out, "gm-flagship") || strings.Contains(out, "c-flagship") || strings.Contains(out, "ag-flagship") {
+			t.Errorf("expected gemini-only tier_map filter, got:\n%s", out)
+		}
+
+		// 4. Generic snake_case stdin (ambiguous HookFormatClaude) stays unfiltered (includes all 3).
+		genericStdin := `{"hook_event_name":"SessionStart","cwd":` + mustJSONString(t, agRepo) + `}`
+		c, out, errOut = runCLIWithStdin(t, genericStdin, "hooks", "compact-reminder", "--repo", agRepo, "--home", agHome, "--json")
+		if c != 0 {
+			t.Fatalf("generic stdin failed (%d): out=%s err=%s", c, out, errOut)
+		}
+		if !strings.Contains(out, "c-flagship") || !strings.Contains(out, "ag-flagship") || !strings.Contains(out, "gm-flagship") {
+			t.Errorf("expected generic snake_case stdin to stay unfiltered, got:\n%s", out)
+		}
+
+		// 5. Explicit --format claude filters strictly to claude.
+		c, out, errOut = runCLIWithStdin(t, genericStdin, "hooks", "compact-reminder", "--repo", agRepo, "--format", "claude", "--home", agHome, "--json")
+		if c != 0 {
+			t.Fatalf("explicit --format claude failed (%d): out=%s err=%s", c, out, errOut)
+		}
+		if !strings.Contains(out, "c-flagship") || strings.Contains(out, "ag-flagship") || strings.Contains(out, "gm-flagship") {
+			t.Errorf("expected explicit --format claude filter, got:\n%s", out)
+		}
+
+		// 6. Explicit --harness overrides unambiguous stdin format.
+		c, out, errOut = runCLIWithStdin(t, agStdin, "hooks", "compact-reminder", "--repo", agRepo, "--harness", "gemini", "--home", agHome, "--json")
+		if c != 0 {
+			t.Fatalf("explicit --harness gemini failed (%d): out=%s err=%s", c, out, errOut)
+		}
+		if !strings.Contains(out, "gm-flagship") || strings.Contains(out, "ag-flagship") || strings.Contains(out, "c-flagship") {
+			t.Errorf("expected explicit --harness gemini to override antigravity stdin, got:\n%s", out)
+		}
+
+		// 7. R8-1: --help documents the full --harness fallback chain including --format and stdin format.
+		c, helpOut, helpErr := runCLI(t, nil, "hooks", "compact-reminder", "--help")
+		if c != 0 {
+			t.Fatalf("compact-reminder --help failed (%d): out=%s err=%s", c, helpOut, helpErr)
+		}
+		for _, want := range []string{"STEWARDKIT_HARNESS", "explicit --format", "non-Claude stdin format"} {
+			if !strings.Contains(helpOut, want) {
+				t.Errorf("compact-reminder --help missing %q in --harness usage text:\n%s", want, helpOut)
+			}
+		}
+	})
 }
 
 func TestSkillsMatchCoordinatorModelRoutingModesAndFindingsEscalationCLI(t *testing.T) {
-	t.Parallel()
-
 	// F1: coordinator_model_routing = "advisory" | "auto" | "off" on skills match --preset and --from-diff.
 	t.Run("f1_coordinator_model_routing_modes", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -915,8 +996,13 @@ func TestSkillsMatchCoordinatorModelRoutingModesAndFindingsEscalationCLI(t *test
 					t.Fatalf("preset human (%s) failed (%d): out=%s err=%s", tc.mode, code, presetHuman, presetErr)
 				}
 				if tc.omitActionLine {
-					if strings.Contains(presetHuman, "ACTION") || strings.Contains(presetHuman, "Coordinator Action:") {
-						t.Errorf("F1 (%s) preset human should omit ACTION coordinator row:\n%s", tc.mode, presetHuman)
+					for _, forbid := range []string{"COORD", "ACTION", "Coordinator Action:", "optional: configure personal model mappings", "optional: tailor a repo/cache coordinator skill"} {
+						if strings.Contains(presetHuman, forbid) {
+							t.Errorf("F1 (%s) preset human should omit %q:\n%s", tc.mode, forbid, presetHuman)
+						}
+					}
+					if !strings.Contains(presetHuman, "coordinator") {
+						t.Errorf("F1 (%s) preset human should preserve coordinator domain row:\n%s", tc.mode, presetHuman)
 					}
 				} else if !strings.Contains(presetHuman, tc.wantActionSub) {
 					t.Errorf("F1 (%s) preset human missing %q:\n%s", tc.mode, tc.wantActionSub, presetHuman)
@@ -929,6 +1015,9 @@ func TestSkillsMatchCoordinatorModelRoutingModesAndFindingsEscalationCLI(t *test
 				if !strings.Contains(presetJSON, `"coordinator_model_routing": "`+tc.mode+`"`) {
 					t.Errorf("F1 (%s) preset JSON missing coordinator_model_routing:\n%s", tc.mode, presetJSON)
 				}
+				if tc.omitActionLine && strings.Contains(presetJSON, `"coordinator_recommendation"`) {
+					t.Errorf("F1 (%s) preset JSON should omit coordinator_recommendation:\n%s", tc.mode, presetJSON)
+				}
 
 				// 2. --from-diff human + JSON
 				code, diffHuman, diffErr := runCLI(t, nil, "skills", "match", "--from-diff", "--base", "main", "--repo", repo, "--cache-dir", cacheDir, "--home", home)
@@ -936,8 +1025,34 @@ func TestSkillsMatchCoordinatorModelRoutingModesAndFindingsEscalationCLI(t *test
 					t.Fatalf("from-diff human (%s) failed (%d): out=%s err=%s", tc.mode, code, diffHuman, diffErr)
 				}
 				if tc.omitActionLine {
-					if strings.Contains(diffHuman, "ACTION") || strings.Contains(diffHuman, "Coordinator Action:") {
-						t.Errorf("F1 (%s) from-diff human should omit ACTION coordinator row:\n%s", tc.mode, diffHuman)
+					for _, forbid := range []string{"COORD", "ACTION", "Coordinator Action:", "optional: configure personal model mappings", "optional: tailor a repo/cache coordinator skill"} {
+						if strings.Contains(diffHuman, forbid) {
+							t.Errorf("F1 (%s) from-diff human should omit %q:\n%s", tc.mode, forbid, diffHuman)
+						}
+					}
+					if !strings.Contains(diffHuman, "coordinator") {
+						t.Errorf("F1 (%s) from-diff human should preserve coordinator domain row:\n%s", tc.mode, diffHuman)
+					}
+
+					// With tier_map configured on a separate temp home, worker INFO tier_map row stays preserved while COORD/ACTION stay omitted.
+					tmHome := t.TempDir()
+					if c, o, e := runCLI(t, nil, "user-config", "init", "--home", tmHome, "--json"); c != 0 {
+						t.Fatalf("user-config init (%s): %d %s %s", tc.mode, c, o, e)
+					}
+					if c, o, e := runCLI(t, nil, "user-config", "set-tier", "--harness", "claude", "--tier", "flagship", "--model", "c-flagship", "--home", tmHome, "--json"); c != 0 {
+						t.Fatalf("user-config set-tier (%s): %d %s %s", tc.mode, c, o, e)
+					}
+					c, tmPresetHuman, tmPresetErr := runCLI(t, nil, "skills", "match", "--preset", "arena", "--repo", repo, "--cache-dir", cacheDir, "--home", tmHome)
+					if c != 0 && c != cli.ExitCodePauseRequired {
+						t.Fatalf("preset human with tier_map (%s) failed (%d): out=%s err=%s", tc.mode, c, tmPresetHuman, tmPresetErr)
+					}
+					for _, forbid := range []string{"COORD", "ACTION", "Coordinator Action:"} {
+						if strings.Contains(tmPresetHuman, forbid) {
+							t.Errorf("F1 (%s) preset human with tier_map should omit %q:\n%s", tc.mode, forbid, tmPresetHuman)
+						}
+					}
+					if !strings.Contains(tmPresetHuman, "INFO") || !strings.Contains(tmPresetHuman, "tier_map") || !strings.Contains(tmPresetHuman, "claude") {
+						t.Errorf("F1 (%s) preset human with tier_map should preserve worker INFO tier_map claude row:\n%s", tc.mode, tmPresetHuman)
 					}
 				} else if !strings.Contains(diffHuman, tc.wantActionSub) {
 					t.Errorf("F1 (%s) from-diff human missing %q:\n%s", tc.mode, tc.wantActionSub, diffHuman)
@@ -949,6 +1064,9 @@ func TestSkillsMatchCoordinatorModelRoutingModesAndFindingsEscalationCLI(t *test
 				}
 				if !strings.Contains(diffJSON, `"coordinator_model_routing": "`+tc.mode+`"`) {
 					t.Errorf("F1 (%s) from-diff JSON missing coordinator_model_routing:\n%s", tc.mode, diffJSON)
+				}
+				if tc.omitActionLine && strings.Contains(diffJSON, `"coordinator_recommendation"`) {
+					t.Errorf("F1 (%s) from-diff JSON should omit coordinator_recommendation:\n%s", tc.mode, diffJSON)
 				}
 			})
 		}
@@ -1178,6 +1296,213 @@ func TestSkillsMatchCoordinatorModelRoutingModesAndFindingsEscalationCLI(t *test
 				t.Fatalf("CR-2: expected non-escalated coordinator_recommendation in Global state_mode=chat, got %+v", payload.CoordinatorRecommendation)
 			}
 		})
+	})
+
+	// I7-2: user_config_masked warning propagates across CLI surfaces and suppresses tier_map unconfigured hints.
+	t.Run("i7_2_user_config_masked_propagates_and_suppresses_tier_map_hints", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("XDG_CONFIG_HOME temp-dir masking is POSIX-only")
+		}
+		home := t.TempDir()
+		xdgTmp, err := os.MkdirTemp("", "stewardkit-cli-xdg-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(xdgTmp) })
+		t.Setenv("XDG_CONFIG_HOME", xdgTmp)
+		t.Setenv("HOME", home)
+
+		repo := t.TempDir()
+		cacheDir := t.TempDir()
+		writeFixtureFile(t, repo, "go.mod", "module example.com/i72demo\n\ngo 1.26.0\n")
+		writeFixtureFile(t, repo, "docs/intent.md", "# Intent\n")
+		writeFixtureFile(t, repo, ".stewardkit.toml", "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\norchestration_mode = \"subagents\"\nharnesses = [\"claude\"]\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n")
+		writeFixtureFile(t, repo, "app.go", "package app\n")
+		initGitFixture(t, repo, "main")
+		runGitFixture(t, repo, "add", "-A")
+		runGitFixture(t, repo, "commit", "-m", "init")
+		runGitFixture(t, repo, "checkout", "-b", "feat/i7-2-masked")
+		writeFixtureFile(t, repo, "app.go", "package app\nfunc Run() int { return 42 }\n")
+		runGitFixture(t, repo, "add", "app.go")
+		runGitFixture(t, repo, "commit", "-m", "feat: run")
+
+		// 1. user-config show (JSON + table)
+		code, out, errOut := runCLI(t, nil, "user-config", "show", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("user-config show --json failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		if !strings.Contains(out, "user_config_masked") {
+			t.Fatalf("user-config show --json missing user_config_masked:\n%s", out)
+		}
+		code, out, errOut = runCLI(t, nil, "user-config", "show", "--home", home)
+		if code != 0 || !strings.Contains(out, "user_config_masked") {
+			t.Fatalf("user-config show table missing user_config_masked (%d): out=%s err=%s", code, out, errOut)
+		}
+
+		// 2. doctor (valid shared config with localMissing && !userConfigLoaded)
+		code, out, errOut = runCLI(t, nil, "doctor", repo, "--home", home, "--allow-missing-specialists", "--json")
+		if !strings.Contains(out, "user_config_masked") {
+			t.Fatalf("doctor (valid config) missing user_config_masked (%d): out=%s err=%s", code, out, errOut)
+		}
+
+		// 3. skills list / blueprints / blueprints --presets / match --from-diff / match --preset
+		for _, args := range [][]string{
+			{"skills", "list", repo, "--home", home, "--json"},
+			{"skills", "blueprints", "--repo", repo, "--cache-dir", cacheDir, "--home", home, "--json"},
+			{"skills", "blueprints", "--presets", "--repo", repo, "--cache-dir", cacheDir, "--home", home, "--json"},
+			{"skills", "blueprints", "--presets", "--repo", repo, "--cache-dir", cacheDir, "--home", home},
+		} {
+			code, out, errOut = runCLI(t, nil, args...)
+			if code != 0 {
+				t.Fatalf("%v failed (%d): out=%s err=%s", args, code, out, errOut)
+			}
+			if strings.Count(out, "user_config_masked") != 1 {
+				t.Fatalf("%v expected exactly 1 user_config_masked occurrence, got:\n%s", args, out)
+			}
+		}
+
+		for _, args := range [][]string{
+			{"skills", "match", "--from-diff", "--base", "main", "--repo", repo, "--cache-dir", cacheDir, "--home", home},
+			{"skills", "match", "--preset", "arena", "--repo", repo, "--cache-dir", cacheDir, "--home", home},
+		} {
+			code, out, errOut = runCLI(t, nil, args...)
+			if code != 0 && code != cli.ExitCodePauseRequired {
+				t.Fatalf("%v failed (%d): out=%s err=%s", args, code, out, errOut)
+			}
+			if !strings.Contains(out, "user_config_masked") {
+				t.Fatalf("%v missing user_config_masked:\n%s", args, out)
+			}
+			if strings.Contains(out, "optional: configure personal model mappings") {
+				t.Fatalf("%v should suppress tier_map unconfigured hint when user_config_masked is present:\n%s", args, out)
+			}
+		}
+
+		// 4. sweep-prep suppresses "specialists.tier_map is not configured" hint
+		outMD := filepath.Join(t.TempDir(), "sweep.md")
+		code, out, errOut = runCLI(t, nil, "sweep-prep", repo, "--base", "main", "--home", home, "--skip-checks", "--out", outMD, "--json")
+		if code != 0 && code != cli.ExitCodePauseRequired {
+			t.Fatalf("sweep-prep failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		bundleBytes, err := os.ReadFile(outMD)
+		if err != nil {
+			t.Fatalf("read sweep bundle: %v", err)
+		}
+		bundle := string(bundleBytes)
+		if !strings.Contains(bundle, "user_config_masked") {
+			t.Fatalf("sweep-prep bundle missing user_config_masked:\n%s", bundle)
+		}
+		if strings.Contains(bundle, "specialists.tier_map` is not configured") {
+			t.Fatalf("sweep-prep bundle should suppress tier_map unconfigured hint when user_config_masked is present")
+		}
+
+		// 5. doctor (broken shared config fallback)
+		writeFixtureFile(t, repo, ".stewardkit.toml", "[stewardkit\nbroken = true\n")
+		code, out, errOut = runCLI(t, nil, "doctor", repo, "--home", home, "--allow-missing-specialists", "--json")
+		if !strings.Contains(out, "user_config_masked") {
+			t.Fatalf("doctor (broken config fallback) missing user_config_masked (%d): out=%s err=%s", code, out, errOut)
+		}
+	})
+
+	t.Run("I7E_3_PresetMatchTablePauseValidationErrorsTailorReasonAndSingleAgent", func(t *testing.T) {
+		// 1. invalid_repo_skill emits TAILOR row with "; errors: ..." and WARN | pause row.
+		invRepo := t.TempDir()
+		invHome := t.TempDir()
+		invCache := t.TempDir()
+		writeFixtureFile(t, invRepo, "docs/intent.md", "# Intent\n")
+		writeFixtureFile(t, invRepo, ".stewardkit.toml", "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\norchestration_mode = \"subagents\"\nrequire_specialist_skills = true\nrecommended_specialist_catalog = \"example-cat\"\nharnesses = [\"claude\"]\n\n[stewardkit.specialists]\ntailor_missing = \"prompt\"\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n")
+		writeFixtureFile(t, invRepo, ".stewardkit/specialists/backend/SKILL.md", "broken without frontmatter\n")
+		code, invOut, invErr := runCLI(t, nil, "skills", "match", "--domain", "backend", "--domain", "frontend", "--repo", invRepo, "--cache-dir", invCache, "--home", invHome)
+		if code != cli.ExitCodePauseRequired {
+			t.Fatalf("expected pause exit code %d for invalid_repo_skill, got %d (out=%s err=%s)", cli.ExitCodePauseRequired, code, invOut, invErr)
+		}
+		for _, want := range []string{
+			"TAILOR",
+			"; errors:",
+			"WARN",
+			"pause",
+			"fail-closed invalid repo specialist(s) require owner review: backend",
+			"tailor_missing = prompt also requires approval for: coordinator, frontend",
+			"recommended catalog: example-cat",
+		} {
+			if !strings.Contains(invOut, want) {
+				t.Errorf("invalid_repo_skill preset table missing %q:\n%s", want, invOut)
+			}
+		}
+
+		// 2. tailor_missing = "off" with require_specialist_skills = true in auto vs. subagents.
+		for _, tc := range []struct {
+			orch string
+			want string
+		}{
+			{orch: "auto", want: "require_specialist_skills = true when delegating (not required under Phased Single-Agent Fallback) with unmatched domain(s): coordinator, backend"},
+			{orch: "subagents", want: "require_specialist_skills = true with unmatched domain(s): coordinator, backend"},
+		} {
+			r := t.TempDir()
+			h := t.TempDir()
+			ca := t.TempDir()
+			writeFixtureFile(t, r, "docs/intent.md", "# Intent\n")
+			writeFixtureFile(t, r, ".stewardkit.toml", "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\norchestration_mode = \""+tc.orch+"\"\nrequire_specialist_skills = true\nrecommended_specialist_catalog = \"my-cat\"\nharnesses = [\"claude\"]\n\n[stewardkit.specialists]\ntailor_missing = \"off\"\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n")
+			c, out, e := runCLI(t, nil, "skills", "match", "--domain", "backend", "--repo", r, "--cache-dir", ca, "--home", h)
+			if c != cli.ExitCodePauseRequired {
+				t.Fatalf("tailor_missing=off (%s) expected exit %d, got %d (out=%s err=%s)", tc.orch, cli.ExitCodePauseRequired, c, out, e)
+			}
+			for _, want := range []string{"WARN", "pause", tc.want, "recommended catalog: my-cat"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("tailor_missing=off (%s) missing %q:\n%s", tc.orch, want, out)
+				}
+			}
+		}
+
+		// 2b. tailor_missing = "off" with invalid repo specialist prints invalid_repo_skill alongside (query: ...).
+		invOffRepo := t.TempDir()
+		invOffHome := t.TempDir()
+		invOffCache := t.TempDir()
+		writeFixtureFile(t, invOffRepo, "docs/intent.md", "# Intent\n")
+		writeFixtureFile(t, invOffRepo, ".stewardkit.toml", "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\norchestration_mode = \"subagents\"\nrequire_specialist_skills = true\nharnesses = [\"claude\"]\n\n[stewardkit.specialists]\ntailor_missing = \"off\"\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n")
+		writeFixtureFile(t, invOffRepo, ".stewardkit/specialists/backend/SKILL.md", "broken without frontmatter\n")
+		code, invOffOut, invOffErr := runCLI(t, nil, "skills", "match", "--domain", "backend", "--repo", invOffRepo, "--cache-dir", invOffCache, "--home", invOffHome)
+		if code != cli.ExitCodePauseRequired {
+			t.Fatalf("tailor_missing=off invalid_repo_skill expected exit %d, got %d (out=%s err=%s)", cli.ExitCodePauseRequired, code, invOffOut, invOffErr)
+		}
+		if !strings.Contains(invOffOut, "invalid_repo_skill") || !strings.Contains(invOffOut, "(query:") {
+			t.Errorf("expected invalid_repo_skill unmatched row alongside (query: ...):\n%s", invOffOut)
+		}
+		for _, line := range strings.Split(invOffOut, "\n") {
+			if strings.Contains(line, "backend") && strings.Contains(line, "(query:") && strings.Contains(line, "unmatched") {
+				t.Errorf("expected backend unmatched row to show invalid_repo_skill instead of \"unmatched\": %q", line)
+			}
+		}
+
+		// 2c. Pure tailor_missing = "prompt" (no invalid_repo_skill) emits WARN | pause prompt approval message.
+		promptRepo := t.TempDir()
+		promptHome := t.TempDir()
+		promptCache := t.TempDir()
+		writeFixtureFile(t, promptRepo, "docs/intent.md", "# Intent\n")
+		writeFixtureFile(t, promptRepo, ".stewardkit.toml", "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\norchestration_mode = \"subagents\"\nharnesses = [\"claude\"]\n\n[stewardkit.specialists]\ntailor_missing = \"prompt\"\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n")
+		code, promptOut, promptErr := runCLI(t, nil, "skills", "match", "--domain", "backend", "--repo", promptRepo, "--cache-dir", promptCache, "--home", promptHome)
+		if code != cli.ExitCodePauseRequired {
+			t.Fatalf("pure tailor_missing=prompt expected exit %d, got %d (out=%s err=%s)", cli.ExitCodePauseRequired, code, promptOut, promptErr)
+		}
+		if !strings.Contains(promptOut, "WARN") || !strings.Contains(promptOut, "pause") || !strings.Contains(promptOut, "tailor_missing = prompt requires owner approval before tailoring/binding domain(s):") {
+			t.Errorf("pure tailor_missing=prompt missing expected WARN pause row:\n%s", promptOut)
+		}
+
+		// 3. single-agent --domain emits INFO | specialists advisory when SingleAgentNotes == "".
+		saRepo := t.TempDir()
+		saHome := t.TempDir()
+		saCache := t.TempDir()
+		writeFixtureFile(t, saRepo, "docs/intent.md", "# Intent\n")
+		writeFixtureFile(t, saRepo, ".stewardkit.toml", "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\norchestration_mode = \"single-agent\"\nharnesses = [\"claude\"]\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n")
+		c, saOut, saErr := runCLI(t, nil, "skills", "match", "--domain", "backend", "--repo", saRepo, "--cache-dir", saCache, "--home", saHome)
+		if c != 0 {
+			t.Fatalf("single-agent --domain failed (%d): out=%s err=%s", c, saOut, saErr)
+		}
+		if !strings.Contains(saOut, "advisory in single-agent mode; specialist skills not required") {
+			t.Errorf("single-agent --domain missing advisory row:\n%s", saOut)
+		}
+		if strings.Contains(saOut, "WARN") {
+			t.Errorf("single-agent --domain should not emit WARN pause row:\n%s", saOut)
+		}
 	})
 }
 

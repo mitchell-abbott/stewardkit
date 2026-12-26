@@ -17,6 +17,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
@@ -1694,6 +1695,201 @@ func TestHooksCompactReminderAndHarnessInstall(t *testing.T) {
 			}
 			if !foundPre {
 				t.Errorf("%s missing PreToolUse/BeforeTool spec", h)
+			}
+		}
+	})
+
+	t.Run("I7_5_HasInstalledSubagentSpawnHook_all_19_harnesses", func(t *testing.T) {
+		t.Parallel()
+		all := HarnessHookRegistry()
+		if len(all) != 19 {
+			t.Fatalf("expected 19 canonical harnesses, got %d", len(all))
+		}
+
+		subagentCapable := map[string]bool{
+			"antigravity": true,
+			"claude":      true,
+			"codex":       true,
+			"copilot":     true,
+			"junie":       true,
+			"qwen":        true,
+			"hermes":      true,
+			"gemini":      true,
+			"cline":       true,
+			"kiro":        true,
+			"factory":     true,
+		}
+		nonSubagent := map[string]bool{
+			"cursor":   true,
+			"windsurf": true,
+		}
+
+		capableCount := 0
+		for _, capEntry := range all {
+			ev := SubagentSpawnPreToolEvent(capEntry)
+			switch {
+			case subagentCapable[capEntry.ID]:
+				capableCount++
+				if ev == "" {
+					t.Errorf("harness %q expected non-empty SubagentSpawnPreToolEvent", capEntry.ID)
+				}
+			case nonSubagent[capEntry.ID]:
+				if ev != "" {
+					t.Errorf("non-subagent harness %q expected empty SubagentSpawnPreToolEvent, got %q", capEntry.ID, ev)
+				}
+			default:
+				if capEntry.Status != HarnessHookNotApplicable || ev != "" {
+					t.Errorf("not_applicable harness %q expected empty event, got status=%s ev=%q", capEntry.ID, capEntry.Status, ev)
+				}
+			}
+		}
+		if capableCount != 11 {
+			t.Fatalf("expected 11 subagent-capable harnesses, got %d", capableCount)
+		}
+
+		// Clean repo + home returns false with zero writes.
+		emptyRepo := t.TempDir()
+		emptyHome := t.TempDir()
+		emptyEnv := testEnv(emptyHome)
+		if HasInstalledSubagentSpawnHook(emptyRepo, emptyHome, emptyEnv, "") {
+			t.Fatalf("expected false when no hooks installed")
+		}
+		if entries, err := os.ReadDir(emptyRepo); err != nil || len(entries) != 0 {
+			t.Fatalf("HasInstalledSubagentSpawnHook mutated emptyRepo: entries=%v err=%v", entries, err)
+		}
+		if entries, err := os.ReadDir(emptyHome); err != nil || len(entries) != 0 {
+			t.Fatalf("HasInstalledSubagentSpawnHook mutated emptyHome: entries=%v err=%v", entries, err)
+		}
+
+		// Every subagent-capable harness returns true when installed in repo scope
+		// (and user scope when UserPathRel != "").
+		ctx := context.Background()
+		for _, capEntry := range all {
+			if !subagentCapable[capEntry.ID] {
+				continue
+			}
+			repoDir := t.TempDir()
+			homeDir := t.TempDir()
+			env := testEnv(homeDir)
+			cfg := defaultGlobalConfig()
+			if _, err := InstallHarnessHooks(ctx, repoDir, HarnessHookOptions{
+				Harness: capEntry.ID,
+				HomeDir: homeDir,
+				Env:     env,
+				Config:  cfg,
+			}); err != nil {
+				t.Fatalf("InstallHarnessHooks(repo, %s): %v", capEntry.ID, err)
+			}
+			if !HasInstalledSubagentSpawnHook(repoDir, homeDir, env, "") {
+				t.Errorf("expected HasInstalledSubagentSpawnHook=true for repo-installed %q", capEntry.ID)
+			}
+			if capEntry.UserPathRel != "" {
+				uRepo := t.TempDir()
+				uHome := t.TempDir()
+				uEnv := testEnv(uHome)
+				if _, err := InstallHarnessHooks(ctx, uRepo, HarnessHookOptions{
+					Harness:   capEntry.ID,
+					UserLevel: true,
+					HomeDir:   uHome,
+					Env:       uEnv,
+					Config:    cfg,
+				}); err != nil {
+					t.Fatalf("InstallHarnessHooks(user, %s): %v", capEntry.ID, err)
+				}
+				if !HasInstalledSubagentSpawnHook(uRepo, uHome, uEnv, "") {
+					t.Errorf("expected HasInstalledSubagentSpawnHook=true for user-installed %q", capEntry.ID)
+				}
+			}
+		}
+
+		// Non-subagent harnesses (cursor, windsurf) stay false even when installed.
+		for id := range nonSubagent {
+			repoDir := t.TempDir()
+			homeDir := t.TempDir()
+			env := testEnv(homeDir)
+			if _, err := InstallHarnessHooks(ctx, repoDir, HarnessHookOptions{
+				Harness: id,
+				HomeDir: homeDir,
+				Env:     env,
+				Config:  defaultGlobalConfig(),
+			}); err != nil {
+				t.Fatalf("InstallHarnessHooks(%s): %v", id, err)
+			}
+			if HasInstalledSubagentSpawnHook(repoDir, homeDir, env, "") {
+				t.Errorf("expected HasInstalledSubagentSpawnHook=false for non-subagent harness %q", id)
+			}
+		}
+
+		// I7B-2: bundled Antigravity plugin hooks.json probe (read-only) + grouped JSON matcher check.
+		agRepo := t.TempDir()
+		agHome := t.TempDir()
+		agEnv := testEnv(agHome)
+		agSpec, ok := harnesses.Lookup("antigravity")
+		if !ok {
+			t.Fatal("missing antigravity harness spec")
+		}
+		agPaths, err := harnesses.ResolveSpecPaths(agSpec, config.ResolveOptions{HomeDir: agHome, Env: agEnv})
+		if err != nil {
+			t.Fatalf("ResolveSpecPaths(antigravity): %v", err)
+		}
+		agPluginHooks := filepath.Join(agPaths.GlobalDir, "hooks.json")
+		writeTestFile(t, agPluginHooks, `{"stewardkit-guard":{"PreToolUse":[{"matcher":"Write|Edit|Bash","hooks":[{"type":"command","command":"stewardkit hooks guard --event PreToolUse --format antigravity"}]}]}}`, 0o644)
+		if HasInstalledSubagentSpawnHook(agRepo, agHome, agEnv, "") {
+			t.Errorf("expected HasInstalledSubagentSpawnHook=false for Write|Edit|Bash-only grouped matcher")
+		}
+		writeTestFile(t, agPluginHooks, `{"stewardkit-guard":{"PreToolUse":[{"matcher":"invoke_subagent|Bash","hooks":[{"type":"command","command":"stewardkit hooks guard --event PreToolUse --format antigravity"}]}]}}`, 0o644)
+		if !HasInstalledSubagentSpawnHook(agRepo, agHome, agEnv, "") {
+			t.Errorf("expected HasInstalledSubagentSpawnHook=true for bundled antigravity plugin hooks.json matching invoke_subagent")
+		}
+		// Claude Write|Edit|Bash-only grouped matcher must return false; wildcard/absent returns true.
+		clRepo := t.TempDir()
+		clHome := t.TempDir()
+		clEnv := testEnv(clHome)
+		writeTestFile(t, filepath.Join(clRepo, ".claude", "settings.json"), `{"hooks":{"PreToolUse":[{"matcher":"Write|Edit|Bash","hooks":[{"type":"command","command":"stewardkit hooks guard --event PreToolUse --format claude"}]}]}}`, 0o644)
+		if HasInstalledSubagentSpawnHook(clRepo, clHome, clEnv, "") {
+			t.Errorf("expected HasInstalledSubagentSpawnHook=false for claude Write|Edit|Bash-only matcher")
+		}
+		writeTestFile(t, filepath.Join(clRepo, ".claude", "settings.json"), `{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"stewardkit hooks guard --event PreToolUse --format claude"}]}]}}`, 0o644)
+		if !HasInstalledSubagentSpawnHook(clRepo, clHome, clEnv, "") {
+			t.Errorf("expected HasInstalledSubagentSpawnHook=true for claude '*' matcher")
+		}
+
+		// R4 I7B-2: symlinked Antigravity plugin dir returns true; leaf-symlink hooks.json returns false.
+		if runtime.GOOS != "windows" {
+			symRealDir := t.TempDir()
+			realHooksJSON := filepath.Join(symRealDir, "hooks.json")
+			writeTestFile(t, realHooksJSON, `{"stewardkit-guard":{"PreToolUse":[{"matcher":"invoke_subagent","hooks":[{"type":"command","command":"stewardkit hooks guard --event PreToolUse --format antigravity"}]}]}}`, 0o644)
+
+			agSymHome := t.TempDir()
+			agSymEnv := testEnv(agSymHome)
+			agSymPaths, err := harnesses.ResolveSpecPaths(agSpec, config.ResolveOptions{HomeDir: agSymHome, Env: agSymEnv})
+			if err != nil {
+				t.Fatalf("ResolveSpecPaths(agSym): %v", err)
+			}
+			if err := os.MkdirAll(filepath.Dir(agSymPaths.GlobalDir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(symRealDir, agSymPaths.GlobalDir); err != nil {
+				t.Fatal(err)
+			}
+			if !HasInstalledSubagentSpawnHook(t.TempDir(), agSymHome, agSymEnv, "") {
+				t.Errorf("expected HasInstalledSubagentSpawnHook=true for symlinked antigravity plugin dir")
+			}
+
+			agLeafHome := t.TempDir()
+			agLeafEnv := testEnv(agLeafHome)
+			agLeafPaths, err := harnesses.ResolveSpecPaths(agSpec, config.ResolveOptions{HomeDir: agLeafHome, Env: agLeafEnv})
+			if err != nil {
+				t.Fatalf("ResolveSpecPaths(agLeaf): %v", err)
+			}
+			if err := os.MkdirAll(agLeafPaths.GlobalDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(realHooksJSON, filepath.Join(agLeafPaths.GlobalDir, "hooks.json")); err != nil {
+				t.Fatal(err)
+			}
+			if HasInstalledSubagentSpawnHook(t.TempDir(), agLeafHome, agLeafEnv, "") {
+				t.Errorf("expected HasInstalledSubagentSpawnHook=false for leaf-symlink antigravity hooks.json")
 			}
 		}
 	})

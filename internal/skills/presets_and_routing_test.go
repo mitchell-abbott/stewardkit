@@ -1050,12 +1050,15 @@ func TestListBlueprintsAllFiveStatesAndSecurityBoundaries(t *testing.T) {
 
 	// Global Mode zero-footprint NEVER reads .stewardkit/specialists/ even if poisoned.
 	globalRepo := t.TempDir()
-	poisonDir := filepath.Join(globalRepo, ".stewardkit", "specialists", "security-audit")
-	if err := os.MkdirAll(poisonDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(poisonDir, "SKILL.md"), []byte(poisonSec), 0o644); err != nil {
-		t.Fatal(err)
+	for _, dom := range []string{"security-audit", "auditor"} {
+		poisonDir := filepath.Join(globalRepo, ".stewardkit", "specialists", dom)
+		if err := os.MkdirAll(poisonDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		doc := strings.ReplaceAll(poisonSec, "security-audit", dom)
+		if err := os.WriteFile(filepath.Join(poisonDir, "SKILL.md"), []byte(doc), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	globalRes, err := ListBlueprints(ctx, ListBlueprintsOptions{
 		RepoRoot:         globalRepo,
@@ -1071,7 +1074,7 @@ func TestListBlueprintsAllFiveStatesAndSecurityBoundaries(t *testing.T) {
 		t.Fatalf("expected ModeGlobal, got %q", globalRes.Mode)
 	}
 	for _, b := range globalRes.Blueprints {
-		if b.Domain == "security-audit" && b.Status == "invalid" {
+		if (b.Domain == "security-audit" || b.Domain == "auditor") && b.Status == "invalid" {
 			t.Fatalf("Global Mode must NEVER read .stewardkit/specialists/ (got %+v)", b)
 		}
 	}
@@ -1508,7 +1511,7 @@ storage = "cache"
 	}
 }
 
-func TestItem5CoordinatorEscalationSurfacesSubtreesAndStackDeps(t *testing.T) {
+func TestCoordinatorEscalationSurfacesSubtreesAndStackDeps(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
@@ -1805,5 +1808,231 @@ func TestAuditFixesVendorFrontmatterDuplicateTierAndPresetPhaseCoordinator(t *te
 				}
 			})
 		}
+	})
+
+	t.Run("i7b_slice_b_regressions", func(t *testing.T) {
+		// I7B-6: BuildSimplifyDomainsWithCoordinator & MatchSimplifySkills honor IncludeCoordinator.
+		simpDoms := BuildSimplifyDomainsWithCoordinator([]string{"app.go"}, true, true)
+		if len(simpDoms) != 3 || simpDoms[0].Domain != "coordinator" || simpDoms[1].Domain != "refactoring" || simpDoms[2].Domain != "triage" {
+			t.Fatalf("I7B-6: unexpected simplify domains with coordinator: %+v", simpDoms)
+		}
+		simpNoCoord := BuildSimplifyDomains([]string{"app.go"}, true)
+		if len(simpNoCoord) != 2 || simpNoCoord[0].Domain != "refactoring" || simpNoCoord[1].Domain != "triage" {
+			t.Fatalf("I7B-6: BuildSimplifyDomains backwards-compat broken: %+v", simpNoCoord)
+		}
+
+		// I7B-8: InferStackDomainsFromRepoContext normalizes non-canonical manifest languages.
+		for _, tc := range []struct {
+			lang string
+			want string
+		}{
+			{"JavaScript", "backend"},
+			{"TypeScript", "backend"},
+			{"C++", "systems-cli"},
+			{"GDScript", "game-dev"},
+			{"F#", "backend"},
+			{"Go", "systems-cli"},
+			{"Helm", "devops"},
+		} {
+			got := InferStackDomainsFromRepoContext(&RepoContextPacket{Languages: []string{tc.lang}})
+			if !slices.Contains(got, tc.want) {
+				t.Errorf("I7B-8: InferStackDomainsFromRepoContext(%q) = %v, want to contain %q", tc.lang, got, tc.want)
+			}
+		}
+
+		// I7B-9: ALL 7 canonical presets append explicit --domain <extra> into result.Phases.
+		extraDomain := "observability"
+		for _, presetName := range CanonicalSwarmPresetNames() {
+			repo := t.TempDir()
+			if err := os.WriteFile(filepath.Join(repo, config.ConfigFilename), []byte("[stewardkit]\nschema_version = 1\nprofile = \"standard\"\norchestration_mode = \"subagents\"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			res, err := MatchSkillsForPresetOrDomains(ctx, repo, PresetOrDomainsMatchOptions{
+				Preset:           presetName,
+				Domains:          []string{extraDomain},
+				HomeDir:          t.TempDir(),
+				CacheDirOverride: t.TempDir(),
+			})
+			if err != nil {
+				t.Fatalf("I7B-9 preset %q failed: %v", presetName, err)
+			}
+			foundInPhase := false
+			for _, ph := range res.Phases {
+				if slices.Contains(ph.Domains, extraDomain) {
+					foundInPhase = true
+					break
+				}
+			}
+			if !foundInPhase {
+				t.Errorf("I7B-9: preset %q did not append --domain %q into any phase: %+v", presetName, extraDomain, res.Phases)
+			}
+		}
+
+		// I7B-10 & I7B-11: Architect Spec Contract in code-review/triage/verifier; shippable leaks purged.
+		for _, dom := range []string{"code-review", "triage", "verifier"} {
+			bp := BlueprintForDomain(dom)
+			joined := strings.Join(bp.CoreMethodology, "\n")
+			if !strings.Contains(joined, "## Architect Spec Contract") {
+				t.Errorf("I7B-10: blueprint %q missing '## Architect Spec Contract' drift guidance", dom)
+			}
+		}
+		for _, dom := range CanonicalDomains {
+			bp := BlueprintForDomain(dom)
+			allText := strings.Join(append(append(append(append(append([]string{bp.Mission}, bp.CoreMethodology...), bp.FailureModes...), bp.SecurityPerfChecks...), bp.VerificationIdioms...), bp.WorkflowGuardrails...), "\n")
+			for _, forbidden := range []string{"docs/intent.md", "docs/how-it-works.md", "go test -race -count=1"} {
+				if strings.Contains(allText, forbidden) {
+					t.Errorf("I7B-11: blueprint %q still contains %q", dom, forbidden)
+				}
+			}
+		}
+
+		// I7B-11: architectHubNames generalized (embed.go removed, multi-language hub stems active) & 10 container roots.
+		if isArchitectHubPath("embed.go") {
+			t.Errorf("I7B-11: embed.go should not be a hardcoded architect hub path")
+		}
+		for _, p := range []string{"src/schema.ts", "app/config.py", "pkg/types.rs", "internal/interfaces.go"} {
+			if !isArchitectHubPath(p) {
+				t.Errorf("I7B-11: expected %q to match generalized architect hub stems", p)
+			}
+		}
+		for _, root := range []string{"internal", "pkg", "cmd", "src", "lib", "packages", "crates", "apps", "services", "modules"} {
+			if got := topLevelPackageSubtree(root + "/sub/file.go"); got != root+"/sub" {
+				t.Errorf("I7B-11: topLevelPackageSubtree(%q) = %q, want %q", root+"/sub/file.go", got, root+"/sub")
+			}
+		}
+
+		// I7B-11: audit_surfaces.go drops internal/version/ and assert_contained_path.
+		if hits := DetectReleaseSurfaces([]string{"internal/version/version_extra.go"}, ReleaseSurfaceOptions{}); len(hits.Triggers) != 0 {
+			t.Errorf("I7B-11: expected no hardcoded internal/version/ release surface hit, got %+v", hits)
+		}
+		diffAssert := "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -0,0 +1 @@\n+assert_contained_path(x)\n"
+		if hits := DetectSecuritySurfaces(nil, diffAssert, ""); len(hits) != 0 {
+			t.Errorf("I7B-11: expected no legacy assert_contained_path hit, got %+v", hits)
+		}
+
+		// I7B-18: Non-AGENTS/CLAUDE/GEMINI canonical rule file enters Policy.RuleFiles and changes RulesHash.
+		ruleRepo := t.TempDir()
+		if err := os.WriteFile(filepath.Join(ruleRepo, config.ConfigFilename), []byte("[stewardkit]\nschema_version = 1\nprofile = \"standard\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ruleCfg, err := config.Load(ctx, ruleRepo, config.LoadOptions{HomeDir: t.TempDir()})
+		if err != nil {
+			t.Fatalf("config.Load(ruleRepo): %v", err)
+		}
+		pktBefore, err := InspectRepoContext(ctx, ruleRepo, ruleCfg, TailorContextOptions{})
+		if err != nil {
+			t.Fatalf("InspectRepoContext before rule file: %v", err)
+		}
+		copilotDir := filepath.Join(ruleRepo, ".github")
+		if err := os.MkdirAll(copilotDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(copilotDir, "copilot-instructions.md"), []byte("# Copilot Rules\nAlways keep tests clean.\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		pktAfter, err := InspectRepoContext(ctx, ruleRepo, ruleCfg, TailorContextOptions{})
+		if err != nil {
+			t.Fatalf("InspectRepoContext after rule file: %v", err)
+		}
+		if !slices.Contains(pktAfter.Policy.RuleFiles, ".github/copilot-instructions.md") {
+			t.Errorf("I7B-18: expected Policy.RuleFiles to include .github/copilot-instructions.md, got %v", pktAfter.Policy.RuleFiles)
+		}
+		if pktBefore.Fingerprint.RulesHash == pktAfter.Fingerprint.RulesHash {
+			t.Errorf("I7B-18: expected RulesHash to change after adding .github/copilot-instructions.md")
+		}
+
+		// I7C-1: Separator-normalized vendor model token matching (body + frontmatter + negative controls).
+		for _, tc := range []struct {
+			name    string
+			body    []string
+			fm      []string
+			wantErr bool
+		}{
+			{"body_gpt_hyphen", []string{"Use gpt-5 for coding."}, nil, true},
+			{"body_gpt_underscore", []string{"Use gpt_5 for coding."}, nil, true},
+			{"body_gpt_space", []string{"Use gpt 5 for coding."}, nil, true},
+			{"body_gpt4_underscore", []string{"Use gpt_4 here."}, nil, true},
+			{"body_o3_pro_underscore", []string{"Prefer o3_pro."}, nil, true},
+			{"body_o3_pro_space", []string{"Prefer o3 pro."}, nil, true},
+			{"body_claude_mythos_hyphen", []string{"Switch to claude-mythos."}, nil, true},
+			{"body_claude_mythos_underscore", []string{"Switch to claude_mythos."}, nil, true},
+			{"body_claude_mythos_space", []string{"Switch to Claude Mythos."}, nil, true},
+			{"fm_claude_mythos_underscore", nil, []string{"Tailored for claude_mythos"}, true},
+			{"fm_gpt5_space", nil, []string{"Optimized for GPT  5"}, true},
+			{"neg_gpt500", []string{"Protocol gpt-500 frame."}, nil, false},
+			{"neg_gpt4000", []string{"Part number gpt-4000."}, nil, false},
+			{"neg_mythos_alone", []string{"The mythos of clean code."}, nil, false},
+			{"neg_abstract_tier", []string{"Use flagship / high tier."}, []string{"Backend specialist"}, false},
+		} {
+			got := 0
+			validateNoVendorModelNamesInBody(tc.body, tc.fm, func(code, _, _ string) {
+				if code == "vendor_model_name" {
+					got++
+				}
+			})
+			if tc.wantErr && got == 0 {
+				t.Errorf("I7C-1 %s: expected vendor_model_name error, got 0", tc.name)
+			}
+			if !tc.wantErr && got > 0 {
+				t.Errorf("I7C-1 %s: expected 0 errors, got %d", tc.name, got)
+			}
+		}
+	})
+
+	t.Run("i7d_10_preset_phase_injection_no_cross_phase_duplicates", func(t *testing.T) {
+		assertNoCrossPhaseDupes := func(label string, phases []SwarmPresetPhase) {
+			t.Helper()
+			seen := make(map[string]int)
+			for i, ph := range phases {
+				for _, d := range ph.Domains {
+					if prev, ok := seen[d]; ok {
+						t.Errorf("I7D-10 (%s): domain %q duplicated across phases %d and %d: %+v", label, d, prev, i, phases)
+					}
+					seen[d] = i
+				}
+			}
+		}
+
+		// 1. detectedStacks already present in another phase (e.g. "coordinator"/"architect" or detected domain).
+		repoFull := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repoFull, config.ConfigFilename), []byte("[stewardkit]\nschema_version = 1\nprofile = \"standard\"\norchestration_mode = \"subagents\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		resStack, err := MatchSkillsForPresetOrDomains(ctx, repoFull, PresetOrDomainsMatchOptions{
+			Preset:               "full-sdlc",
+			DetectedStackDomains: []string{"architect", "backend"},
+			Domains:              []string{"product-owner", "git-workflow"},
+			HomeDir:              t.TempDir(),
+			CacheDirOverride:     t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("MatchSkillsForPresetOrDomains(full-sdlc): %v", err)
+		}
+		assertNoCrossPhaseDupes("full-sdlc", resStack.Phases)
+
+		// 2. explicitDomains already present in a LATER phase (verifies pre-clone before injection).
+		resArena, err := MatchSkillsForPresetOrDomains(ctx, repoFull, PresetOrDomainsMatchOptions{
+			Preset:               "arena",
+			DetectedStackDomains: []string{"verifier", "backend"},
+			Domains:              []string{"triage", "git-workflow"},
+			HomeDir:              t.TempDir(),
+			CacheDirOverride:     t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("MatchSkillsForPresetOrDomains(arena): %v", err)
+		}
+		assertNoCrossPhaseDupes("arena", resArena.Phases)
+
+		// 3. explicit git-workflow placed into an earlier phase must NOT be duplicated into phases[len-1].
+		resDTB, err := MatchSkillsForPresetOrDomains(ctx, repoFull, PresetOrDomainsMatchOptions{
+			Preset:           "design-to-build",
+			Domains:          []string{"product-owner", "git-workflow"},
+			HomeDir:          t.TempDir(),
+			CacheDirOverride: t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("MatchSkillsForPresetOrDomains(design-to-build): %v", err)
+		}
+		assertNoCrossPhaseDupes("design-to-build", resDTB.Phases)
 	})
 }

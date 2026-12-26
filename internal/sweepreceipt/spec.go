@@ -255,13 +255,14 @@ func (r SpecValidationResult) MarshalJSON() ([]byte, error) {
 
 // SaveSpecOptions configures SaveBranchSpec.
 type SaveSpecOptions struct {
-	Reason      string                `json:"reason,omitempty"`
-	ModelTier   string                `json:"model_tier,omitempty"`
-	Effort      string                `json:"effort,omitempty"`
-	AgentID     string                `json:"agent_id,omitempty"`
-	DryRun      bool                  `json:"dry_run,omitempty"`
-	ResolveOpts config.ResolveOptions `json:"-"`
-	Now         func() time.Time      `json:"-"`
+	Reason                   string                `json:"reason,omitempty"`
+	ModelTier                string                `json:"model_tier,omitempty"`
+	Effort                   string                `json:"effort,omitempty"`
+	AgentID                  string                `json:"agent_id,omitempty"`
+	DryRun                   bool                  `json:"dry_run,omitempty"`
+	SubagentSpawnHooksActive *bool                 `json:"-"`
+	ResolveOpts              config.ResolveOptions `json:"-"`
+	Now                      func() time.Time      `json:"-"`
 }
 
 // RedactedCopy returns a non-mutating copy of SaveSpecOptions with secret
@@ -270,14 +271,20 @@ func (o *SaveSpecOptions) RedactedCopy() SaveSpecOptions {
 	if o == nil {
 		return SaveSpecOptions{}
 	}
+	var hooksActive *bool
+	if o.SubagentSpawnHooksActive != nil {
+		v := *o.SubagentSpawnHooksActive
+		hooksActive = &v
+	}
 	return SaveSpecOptions{
-		Reason:      sanitizeSpecInline(o.Reason),
-		ModelTier:   sanitizeSpecInline(o.ModelTier),
-		Effort:      sanitizeSpecInline(o.Effort),
-		AgentID:     truncateUTF8Runes(sanitizeSpecInline(o.AgentID), maxStampFieldRunes),
-		DryRun:      o.DryRun,
-		ResolveOpts: o.ResolveOpts,
-		Now:         o.Now,
+		Reason:                   sanitizeSpecInline(o.Reason),
+		ModelTier:                sanitizeSpecInline(o.ModelTier),
+		Effort:                   sanitizeSpecInline(o.Effort),
+		AgentID:                  truncateUTF8Runes(sanitizeSpecInline(o.AgentID), maxStampFieldRunes),
+		DryRun:                   o.DryRun,
+		SubagentSpawnHooksActive: hooksActive,
+		ResolveOpts:              o.ResolveOpts,
+		Now:                      o.Now,
 	}
 }
 
@@ -554,7 +561,7 @@ func ReadSpecFileBounded(filePath string) (string, error) {
 
 // ValidateArchitectSpec deterministically validates rawMarkdown against the
 // 6-section Architect Spec contract, secret scanner, repo policy globs,
-// new internal/ package detection, open decisions, and architect model floor.
+// new package/subsystem detection, open decisions, and architect model floor.
 func ValidateArchitectSpec(
 	repoRoot string,
 	cfg *config.Config,
@@ -652,13 +659,13 @@ func ValidateArchitectSpec(
 					safePath,
 				))
 			}
-			if blockedNewMatcher != nil && (blockedNewMatcher.Match(p) || (entry.isDir && blockedNewMatcher.Match(p+"/__probe__"))) {
+			if blockedNewMatcher != nil && (blockedNewMatcher.Match(p) || (entry.isDir && blockedNewMatcher.MatchDir(p))) {
 				res.OwnerCheckinReasons = append(res.OwnerCheckinReasons, fmt.Sprintf(
 					"proposed path %q matches bar.blocked_new_globs",
 					safePath,
 				))
 			}
-			if ratchetMatcher != nil && (ratchetMatcher.Match(p) || (entry.isDir && ratchetMatcher.Match(p+"/__probe__"))) {
+			if ratchetMatcher != nil && (ratchetMatcher.Match(p) || (entry.isDir && ratchetMatcher.MatchDir(p))) {
 				res.OwnerCheckinReasons = append(res.OwnerCheckinReasons, fmt.Sprintf(
 					"proposed path %q matches bar.ratchet_no_growth_globs",
 					safePath,
@@ -1204,7 +1211,7 @@ func detectNewPackagesOrSubsystemsForOS(
 			reasons = append(reasons, fmt.Sprintf(
 				"unable to verify existing package/subsystem directory %q (%s)",
 				safeRel,
-				prescreens.RedactSecretsInText(statErr.Error()),
+				prescreens.SanitizeSubprocessErrorText(statErr.Error()),
 			))
 		case fsutil.IsInfoSymlinkOrJunction(info) || !info.IsDir():
 			reasons = append(reasons, fmt.Sprintf(
@@ -1231,6 +1238,12 @@ func leadingIndentCols(line string) int {
 	return cols
 }
 
+func isListBullet(trimmed string) bool {
+	return len(trimmed) >= 2 &&
+		(trimmed[0] == '-' || trimmed[0] == '*' || trimmed[0] == '+') &&
+		(trimmed[1] == ' ' || trimmed[1] == '\t')
+}
+
 // extractLabeledSectionValue searches sectionBody (after stripping HTML
 // comments outside code via goldmark AST and skipping fenced/indented code
 // blocks via goldmark ParseGFM) for all lines matching labelLower followed by
@@ -1255,8 +1268,9 @@ func extractLabeledSectionValue(sectionBody, labelLower string) (string, bool) {
 			continue
 		}
 		// Strip leading Markdown list bullet (`- `, `* `, `+ `).
+		labelIsBullet := isListBullet(trimmed)
 		stripped := trimmed
-		if len(stripped) >= 2 && (stripped[0] == '-' || stripped[0] == '*' || stripped[0] == '+') && (stripped[1] == ' ' || stripped[1] == '\t') {
+		if labelIsBullet {
 			stripped = strings.TrimSpace(stripped[2:])
 		}
 		// Remove emphasis markers (`**`, `__`, `` ` ``) for label matching.
@@ -1280,24 +1294,42 @@ func extractLabeledSectionValue(sectionBody, labelLower string) (string, bool) {
 
 		val := rest
 		if val == "" {
-			// Collect strictly more-indented sub-bullets in O(N) by advancing i.
+			// Collect following list items in O(N) by advancing i.
+			// Bullet labels keep strict subIndent > labelIndent (preserving T2_3 sibling isolation);
+			// non-bullet labels also collect following bullets at subIndent >= labelIndent and tolerate
+			// leading blank lines before the first bullet.
 			labelIndent := leadingIndentCols(rawLine)
 			var allSub []string
 			var nonNoneSub []string
+			sawLeadingBlank := false
 			j := i + 1
 			for ; j < len(lines); j++ {
 				if j < len(codeMask) && codeMask[j] {
 					break
 				}
 				subLine := lines[j]
-				if strings.TrimSpace(subLine) == "" {
-					break
-				}
-				if leadingIndentCols(subLine) <= labelIndent {
-					break
-				}
 				subTrim := strings.TrimSpace(subLine)
-				if len(subTrim) >= 2 && (subTrim[0] == '-' || subTrim[0] == '*' || subTrim[0] == '+') && (subTrim[1] == ' ' || subTrim[1] == '\t') {
+				if subTrim == "" {
+					if !labelIsBullet && len(allSub) == 0 {
+						sawLeadingBlank = true
+						continue
+					}
+					break
+				}
+				subIndent := leadingIndentCols(subLine)
+				subIsBullet := isListBullet(subTrim)
+				if labelIsBullet {
+					if subIndent <= labelIndent {
+						break
+					}
+				} else if subIsBullet {
+					if subIndent < labelIndent {
+						break
+					}
+				} else if sawLeadingBlank || subIndent <= labelIndent {
+					break
+				}
+				if subIsBullet {
 					subTrim = strings.TrimSpace(subTrim[2:])
 				}
 				if subTrim != "" {

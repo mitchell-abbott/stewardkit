@@ -9,6 +9,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/hooks"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
@@ -63,6 +64,11 @@ func resolveSpecRepoContext(
 	}
 	if cfg.Mode == config.ModeExcluded {
 		return "", "", nil, "", fmt.Errorf("directory is excluded by user config (projectless.exclude_paths)")
+	}
+	if cfg.Mode == config.ModeGlobal {
+		if gitRoot := gitutil.FindGitRootPureFS(repo); gitRoot != "" {
+			repo = gitRoot
+		}
 	}
 	if requireBranch {
 		branch, err = resolveSpecBranch(ctx, repo, branchFlag)
@@ -122,13 +128,15 @@ func (a *App) newSpecSaveCommand() *cobra.Command {
 				return a.emitError("spec save", err, common.asJSON)
 			}
 
+			hooksActive := hooks.HasInstalledSubagentSpawnHook(repo, homeDir, nil, "")
 			res, err := sweepreceipt.SaveBranchSpec(cmd.Context(), repo, cfg, branch, rawMarkdown, sweepreceipt.SaveSpecOptions{
-				Reason:      reasonFlag,
-				ModelTier:   modelTierFlag,
-				Effort:      effortFlag,
-				AgentID:     agentIDFlag,
-				DryRun:      common.dryRun,
-				ResolveOpts: config.ResolveOptions{HomeDir: homeDir},
+				Reason:                   reasonFlag,
+				ModelTier:                modelTierFlag,
+				Effort:                   effortFlag,
+				AgentID:                  agentIDFlag,
+				DryRun:                   common.dryRun,
+				SubagentSpawnHooksActive: &hooksActive,
+				ResolveOpts:              config.ResolveOptions{HomeDir: homeDir},
 			})
 			if err != nil {
 				return a.emitError("spec save", err, common.asJSON)
@@ -184,6 +192,9 @@ func (a *App) newSpecValidateCommand() *cobra.Command {
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			flags := cmd.Flags()
+			if flags.Changed("file") && flags.Changed("branch") {
+				return a.emitUsageError("spec validate", fmt.Errorf("--file and --branch are mutually exclusive"), common.asJSON)
+			}
 			if flags.Changed("file") && strings.TrimSpace(fileFlag) == "" {
 				return a.emitUsageError("spec validate", fmt.Errorf("--file must be non-empty"), common.asJSON)
 			}
@@ -254,8 +265,8 @@ func (a *App) newSpecValidateCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&fileFlag, "file", "", "Optional path to an unsaved Architect Spec Markdown file to validate.")
-	cmd.Flags().StringVar(&branchFlag, "branch", "", "Explicit branch name when validating the active saved spec (required on detached HEAD or non-git directories).")
+	cmd.Flags().StringVar(&fileFlag, "file", "", "Optional path to an unsaved Architect Spec Markdown file to validate (mutually exclusive with --branch).")
+	cmd.Flags().StringVar(&branchFlag, "branch", "", "Explicit branch name when validating the active saved spec (mutually exclusive with --file; required on detached HEAD or non-git directories).")
 	common.bind(cmd.Flags(), "Output spec validation results as JSON.")
 	return cmd
 }
@@ -314,6 +325,17 @@ func (a *App) newSpecShowCommand() *cobra.Command {
 				)
 				if m.AuthorAgentID != "" {
 					rows = append(rows, [3]string{"INFO", "author_agent_id", m.AuthorAgentID})
+				}
+				if m.AuthorModelTier != "" || m.AuthorEffort != "" {
+					tierEffort := m.AuthorModelTier
+					if m.AuthorEffort != "" {
+						if tierEffort != "" {
+							tierEffort += "/" + m.AuthorEffort
+						} else {
+							tierEffort = m.AuthorEffort
+						}
+					}
+					rows = append(rows, [3]string{"INFO", "author_model", tierEffort})
 				}
 				rows = append(rows, ownerCheckinRow(m.OwnerCheckinRequired, m.OwnerCheckinReasons))
 				for _, rev := range m.Revisions {

@@ -592,6 +592,84 @@ func TestValidationErrors(t *testing.T) {
 	if !errors.As(err, &se) {
 		t.Fatalf("expected *SkillsError, got %T", err)
 	}
+
+	t.Run("RenderTailorBriefValidationCommand", func(t *testing.T) {
+		pkt := &RepoContextPacket{
+			RepoCacheID: "deadbeef01",
+			Policy:      RepoPolicyCues{Mode: config.ModeProject, Profile: "strict"},
+			Fingerprint: TailorFingerprint{
+				StewardKitVersion: "2.0.0",
+				StackManifestHash: "1111111111111111",
+				RulesHash:         "2222222222222222",
+			},
+		}
+		target := "/tmp/cache dir/stewardkit/tailored/deadbeef01/auditor/SKILL.md"
+		brief, err := RenderTailorBrief(TailorBriefOptions{
+			Domain:     "auditor",
+			Context:    pkt,
+			Storage:    TailoredStorageCache,
+			TargetPath: target,
+		})
+		if err != nil {
+			t.Fatalf("RenderTailorBrief: %v", err)
+		}
+		want := "stewardkit skills validate --domain auditor -- '" + target + "'"
+		if !strings.Contains(brief, want) {
+			t.Errorf("RenderTailorBrief missing quoted validation command %q:\n%s", want, brief)
+		}
+		noTarget, err := RenderTailorBrief(TailorBriefOptions{
+			Domain:  "coordinator",
+			Context: pkt,
+			Storage: TailoredStorageCache,
+		})
+		if err != nil {
+			t.Fatalf("RenderTailorBrief(no target): %v", err)
+		}
+		wantPlaceholder := "stewardkit skills validate --domain coordinator -- <target-skill-path>"
+		if !strings.Contains(noTarget, wantPlaceholder) {
+			t.Errorf("RenderTailorBrief(no target) missing placeholder command %q", wantPlaceholder)
+		}
+
+		// T2: filter SKILL.md entries (including Windows-separator paths) from ChangedFiles;
+		// omit Section 3 and keep sequential headings when TaskDesc == "" and only SKILL.md changed.
+		mixedBrief, err := RenderTailorBrief(TailorBriefOptions{
+			Domain:  "backend",
+			Context: pkt,
+			Storage: TailoredStorageCache,
+			ChangedFiles: []string{
+				"internal/app/run.go",
+				".stewardkit/specialists/backend/SKILL.md",
+				`skills\steward-orchestrate\skill.md`,
+			},
+		})
+		if err != nil {
+			t.Fatalf("RenderTailorBrief(mixed ChangedFiles): %v", err)
+		}
+		if !strings.Contains(mixedBrief, "internal/app/run.go") {
+			t.Errorf("mixed brief dropped non-SKILL.md file:\n%s", mixedBrief)
+		}
+		if strings.Contains(mixedBrief, ".stewardkit/specialists/backend/SKILL.md") || strings.Contains(mixedBrief, `skills\steward-orchestrate\skill.md`) {
+			t.Errorf("mixed brief leaked SKILL.md entry into ChangedFiles:\n%s", mixedBrief)
+		}
+		onlySkillBrief, err := RenderTailorBrief(TailorBriefOptions{
+			Domain:  "backend",
+			Context: pkt,
+			Storage: TailoredStorageCache,
+			ChangedFiles: []string{
+				".stewardkit/specialists/backend/SKILL.md",
+				`C:\repo\skills\steward-sweep\SKILL.MD`,
+			},
+		})
+		if err != nil {
+			t.Fatalf("RenderTailorBrief(only SKILL.md ChangedFiles): %v", err)
+		}
+		if strings.Contains(onlySkillBrief, "Active Task & Branch Focus Overlay") {
+			t.Errorf("expected Active Task & Branch Focus Overlay omitted when only SKILL.md changed:\n%s", onlySkillBrief)
+		}
+		if !strings.Contains(onlySkillBrief, "## 3. Embedded Domain Blueprint Rubric") {
+			t.Errorf("expected sequential heading '## 3. Embedded Domain Blueprint Rubric' when overlay omitted:\n%s", onlySkillBrief)
+		}
+	})
 }
 
 func TestInferDomainsAndOrchestrationModeMatrix(t *testing.T) {
@@ -1138,6 +1216,104 @@ func TestMatchSkillsFromDiffEndToEndAndAuditToggles(t *testing.T) {
 			t.Errorf("CollectTailorChangedFiles(icase monorepo) = %v, want auth.go and main.go", tailorChanged)
 		}
 	})
+
+	t.Run("R4_8_RepoAndHomeDirErrorsRedactSecrets", func(t *testing.T) {
+		ctx := context.Background()
+		secretTok := "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+		tmp := t.TempDir()
+		missingRepo := filepath.Join(tmp, "missing-"+secretTok)
+		fileRepo := filepath.Join(tmp, "file-"+secretTok)
+		if err := os.WriteFile(fileRepo, []byte("not a dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		assertRedactedErr := func(label string, err error) {
+			t.Helper()
+			if err == nil {
+				t.Fatalf("R4-8 %s: expected error, got nil", label)
+			}
+			var sErr *SkillsError
+			if !errors.As(err, &sErr) {
+				t.Fatalf("R4-8 %s: expected *SkillsError, got %T (%v)", label, err, err)
+			}
+			if strings.Contains(err.Error(), secretTok) {
+				t.Fatalf("R4-8 %s: error leaked raw secret token: %q", label, err.Error())
+			}
+		}
+
+		for _, tc := range []struct {
+			label string
+			repo  string
+		}{
+			{"missing", missingRepo},
+			{"regular_file", fileRepo},
+		} {
+			_, err := ListBlueprints(ctx, ListBlueprintsOptions{RepoRoot: tc.repo})
+			assertRedactedErr("ListBlueprints/"+tc.label, err)
+
+			_, err = MatchSkillsForPresetOrDomains(ctx, tc.repo, PresetOrDomainsMatchOptions{Preset: "arena"})
+			assertRedactedErr("MatchSkillsForPresetOrDomains/"+tc.label, err)
+
+			_, _, _, err = MatchSkillsFromDiff(ctx, tc.repo, MatchFromDiffOptions{})
+			assertRedactedErr("MatchSkillsFromDiff/"+tc.label, err)
+
+			_, err = DiscoverSkills(ctx, DiscoverOptions{RepoRoot: tc.repo})
+			assertRedactedErr("DiscoverSkills/"+tc.label, err)
+		}
+
+		if runtime.GOOS != "windows" {
+			validRepo := filepath.Join(tmp, "valid-repo")
+			if err := os.MkdirAll(validRepo, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			loopA := filepath.Join(tmp, "loop-a-"+secretTok)
+			loopB := filepath.Join(tmp, "loop-b-"+secretTok)
+			if err := os.Symlink(loopB, loopA); err != nil {
+				t.Skipf("os.Symlink unavailable: %v", err)
+			}
+			if err := os.Symlink(loopA, loopB); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err := ListBlueprints(ctx, ListBlueprintsOptions{RepoRoot: validRepo, HomeDir: loopA})
+			assertRedactedErr("ListBlueprints/cyclic_home", err)
+
+			_, err = MatchSkillsForPresetOrDomains(ctx, validRepo, PresetOrDomainsMatchOptions{Preset: "arena", HomeDir: loopA})
+			assertRedactedErr("MatchSkillsForPresetOrDomains/cyclic_home", err)
+
+			_, _, _, err = MatchSkillsFromDiff(ctx, validRepo, MatchFromDiffOptions{HomeDir: loopA})
+			assertRedactedErr("MatchSkillsFromDiff/cyclic_home", err)
+
+			_, err = DiscoverSkills(ctx, DiscoverOptions{HomeDir: loopA})
+			assertRedactedErr("DiscoverSkills/cyclic_home", err)
+
+			_, err = CollectTailorChangedFiles(ctx, loopA, nil, "main", true)
+			assertRedactedErr("CollectTailorChangedFiles/cyclic_repo", err)
+		}
+
+		// R5-3: Invalid --base ref redacts embedded secret across MatchSkillsFromDiff and CollectTailorChangedFiles.
+		gitRepo := filepath.Join(tmp, "r5-3-git")
+		initGitRepo(t, gitRepo)
+		if err := os.WriteFile(filepath.Join(gitRepo, "README.md"), []byte("# R5-3\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCmd(t, gitRepo, "add", "README.md")
+		runGitCmd(t, gitRepo, "commit", "-m", "init")
+		badBase := "refs/heads/bad.." + secretTok
+		_, _, _, err := MatchSkillsFromDiff(ctx, gitRepo, MatchFromDiffOptions{BaseRef: String(badBase), HomeDir: t.TempDir()})
+		assertRedactedErr("MatchSkillsFromDiff/invalid_base_ref", err)
+		_, err = CollectTailorChangedFiles(ctx, gitRepo, nil, badBase, true)
+		assertRedactedErr("CollectTailorChangedFiles/invalid_base_ref", err)
+
+		// R5-3: Direct *SkillsError constructors redact Msg while preserving errors.Is/Unwrap.
+		directErr := newSkillsError("raw token %s", secretTok)
+		assertRedactedErr("newSkillsError", directErr)
+		wrappedErr := wrapSkillsError(os.ErrPermission, "wrapped %s", secretTok)
+		assertRedactedErr("wrapSkillsError", wrappedErr)
+		if !errors.Is(wrappedErr, os.ErrPermission) {
+			t.Fatalf("R5-3 wrapSkillsError lost errors.Is(os.ErrPermission): %v", wrappedErr)
+		}
+	})
 }
 
 func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
@@ -1593,6 +1769,36 @@ func TestDetectAuditSurfacesPathAndHunkRules(t *testing.T) {
 			t.Errorf("binary patch falsely triggered: %+v", hits)
 		}
 
+		// I7C-7: Cross-language snake_case/camelCase strict supersets and negative controls.
+		for _, tc := range []struct {
+			path string
+			line string
+			want bool
+		}{
+			{"app/paths.py", "ensure_contained_path(root, target)", true},
+			{"app/io.py", "open_in_root(base, rel)", true},
+			{"app/fs.py", "check_symlinks(target)", true},
+			{"app/util.py", "validate_rel_path(rel)", true},
+			{"app/git.py", "validate_git_ref(ref)", true},
+			{"app/proc.py", "resolve_safe_executable(name)", true},
+			{"app/mode.py", "is_excluded_mode(cfg)", true},
+			{"app/log.py", "redact_credentials(msg)", true},
+			{"app/paths.py", "# ensure_contained_path(root, target)", false},
+			{"docs/security.md", "Always call ensure_contained_path and redact_credentials.", false},
+		} {
+			hits := DetectSecuritySurfaces(nil, buildDelDiff(tc.path, tc.line), "")
+			got := false
+			for _, h := range hits {
+				if h.Category == "removed_safety_guard" {
+					got = true
+					break
+				}
+			}
+			if got != tc.want {
+				t.Errorf("I7C-7 (%s %q): removed_safety_guard=%v, want %v (hits=%+v)", tc.path, tc.line, got, tc.want, hits)
+			}
+		}
+
 		// 5. SEC-3: Renaming a code file to .md while deleting a safety guard still fires
 		// removed_safety_guard attributed to the source .go path.
 		renameToMDDiff := strings.Join([]string{
@@ -1983,6 +2189,45 @@ func TestDiscoverSkillsProjectGlobalConfigAndHermesHome(t *testing.T) {
 	if !strings.Contains(string(emptyMatchBytes), `"matches":[]`) {
 		t.Fatalf("expected empty JSON array for matches, got %s", string(emptyMatchBytes))
 	}
+
+	t.Run("i7d_1_mode_excluded_and_repoless_control", func(t *testing.T) {
+		exclHome := t.TempDir()
+		exclRepo := t.TempDir()
+		writeSkillFixture(t, filepath.Join(exclHome, ".claude", "skills"), "excluded-should-not-scan", "excluded-should-not-scan", "Hidden", "")
+		ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ucOpts := config.DefaultUserConfigInitOptions()
+		ucOpts.ExcludePaths = []string{exclRepo}
+		if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+			t.Fatal(err)
+		}
+
+		// ModeExcluded via RepoRoot fails closed with *SkillsError.
+		invExcl, err := DiscoverSkills(context.Background(), DiscoverOptions{
+			RepoRoot: exclRepo,
+			HomeDir:  exclHome,
+		})
+		if err == nil {
+			t.Fatalf("expected DiscoverSkills to fail closed on ModeExcluded, got %+v", invExcl)
+		}
+		var skillsErr *SkillsError
+		if !errors.As(err, &skillsErr) || !strings.Contains(err.Error(), "excluded by user config") {
+			t.Fatalf("unexpected error for ModeExcluded: %T %v", err, err)
+		}
+
+		// Negative control: repo-less discovery (RepoRoot == "") continues to succeed.
+		invRepoless, err := DiscoverSkills(context.Background(), DiscoverOptions{
+			HomeDir: exclHome,
+		})
+		if err != nil {
+			t.Fatalf("repo-less DiscoverSkills failed unexpectedly: %v", err)
+		}
+		if len(invRepoless.Skills) == 0 {
+			t.Fatalf("expected repo-less DiscoverSkills to find installed skill")
+		}
+	})
 }
 
 func TestExtractDiffAndPorcelainExemptRenameSemantics(t *testing.T) {
@@ -2308,4 +2553,86 @@ func TestMatchSkillsFromDiffExcludedModeFailsClosed(t *testing.T) {
 	if paths != nil || inv != nil || len(routing.Domains) != 0 {
 		t.Fatalf("expected empty results on ModeExcluded failure, got paths=%v inv=%v routing=%+v", paths, inv, routing)
 	}
+
+	t.Run("user_config_masked_propagates_deduplicated", func(t *testing.T) {
+		maskedHome := filepath.Join(tmp, "masked-home")
+		if err := os.MkdirAll(maskedHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		xdgTmp, err := os.MkdirTemp("", "stewardkit-skills-xdg-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(xdgTmp) })
+		maskedEnv := map[string]string{
+			"HOME":            maskedHome,
+			"XDG_CONFIG_HOME": xdgTmp,
+		}
+		repo := filepath.Join(tmp, "masked-repo")
+		initGitRepo(t, repo)
+		if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# Masked\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCmd(t, repo, "add", "-A")
+		runGitCmd(t, repo, "commit", "-m", "initial")
+		if err := os.WriteFile(filepath.Join(repo, "app.go"), []byte("package app\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		assertMaskedOnce := func(label string, warnings []string) {
+			t.Helper()
+			count := 0
+			for _, w := range warnings {
+				if strings.Contains(w, "user_config_masked") {
+					count++
+				}
+			}
+			if count != 1 {
+				t.Fatalf("%s: expected exactly 1 user_config_masked warning, got %d in %v", label, count, warnings)
+			}
+		}
+
+		dInv, err := DiscoverSkills(context.Background(), DiscoverOptions{
+			RepoRoot: repo,
+			HomeDir:  maskedHome,
+			Env:      maskedEnv,
+			Platform: "linux",
+		})
+		if err != nil {
+			t.Fatalf("DiscoverSkills: %v", err)
+		}
+		assertMaskedOnce("DiscoverSkills", dInv.Warnings)
+
+		bpRes, err := ListBlueprints(context.Background(), ListBlueprintsOptions{
+			RepoRoot: repo,
+			HomeDir:  maskedHome,
+			Env:      maskedEnv,
+			Platform: "linux",
+		})
+		if err != nil {
+			t.Fatalf("ListBlueprints: %v", err)
+		}
+		assertMaskedOnce("ListBlueprints", bpRes.Warnings)
+
+		_, _, fdInv, err := MatchSkillsFromDiff(context.Background(), repo, MatchFromDiffOptions{
+			HomeDir:  maskedHome,
+			Env:      maskedEnv,
+			Platform: "linux",
+		})
+		if err != nil {
+			t.Fatalf("MatchSkillsFromDiff: %v", err)
+		}
+		assertMaskedOnce("MatchSkillsFromDiff", fdInv.Warnings)
+
+		pRes, err := MatchSkillsForPresetOrDomains(context.Background(), repo, PresetOrDomainsMatchOptions{
+			Preset:   "arena",
+			HomeDir:  maskedHome,
+			Env:      maskedEnv,
+			Platform: "linux",
+		})
+		if err != nil {
+			t.Fatalf("MatchSkillsForPresetOrDomains: %v", err)
+		}
+		assertMaskedOnce("MatchSkillsForPresetOrDomains", pRes.Warnings)
+	})
 }

@@ -7,8 +7,8 @@ recommended_model_tier: lightweight
 recommended_effort: medium
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "a31b2c2a440d4b9ab86c53532c2d7ea98941e4ed94cc0e56d9438bcb517ae917"
-generated_at: "2026-12-25T07:15:00Z"
+rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
+generated_at: "2026-12-26T02:55:00Z"
 ---
 
 # Technical Documentation Specialist (`documentation`)
@@ -19,7 +19,7 @@ generated_at: "2026-12-25T07:15:00Z"
 - **Dogfood Policy Context**: `.stewardkit.toml` configures Project Mode on `profile = "strict"`, `orchestration_mode = "auto"`, `require_specialist_skills = true`, `skills_mode = "global"`, `recommended_specialist_catalog = ""`, `bar.no_test_figures_in_docs = true`, `bar.require_tests_doc_parity = true`, `bar.protected_files = ["docs/intent.md"]`, and `bar.exempt_review_files = ["docs/findings.md", "docs/nits"]`.
 - **Documentation Surface Inventory**:
   - `docs/intent.md` (`[stewardkit.docs].intent`): Owner-confirmed product decisions and protected architectural source of truth.
-  - `docs/how-it-works.md` (`[stewardkit.docs].how_it_works`): Deep technical internals covering `embed.go`, `internal/` packages, harness resolution (`internal/harnesses`), static pre-screens (`internal/prescreens`, including advisory `dedup_prescreen` in `internal/prescreens/dedup.go`), Tier 2 lossless simplification (`internal/simplify`, `docs/intent.md` 1.27), 4-tier specialist routing and validation (`internal/skills`), and CI/release workflows.
+  - `docs/how-it-works.md` (`[stewardkit.docs].how_it_works`): Deep technical internals covering `embed.go` (`hooks.json`, `hooks/hooks.json`), `internal/` packages, `tools/check-docs-parity`, harness resolution (`internal/harnesses`), static pre-screens (`internal/prescreens`, including advisory `dedup_prescreen` in `internal/prescreens/dedup.go`), Tier 2 lossless simplification (`internal/simplify`, `docs/intent.md` 1.27), 4-tier specialist routing and validation (`internal/skills`), and CI/release workflows.
   - `docs/configuration.md`: Complete reference for the 4-layer config precedence (`profile -> user -> shared -> local`), Project/Global/Excluded mode matrix, shared `.stewardkit.toml` keys, gitignored `.stewardkit.local.toml` personal allowlist, user-level `~/.config/stewardkit/config.toml`, opt-in Bar gates, and every `stewardkit` CLI subcommand, flag, and `--json` schema.
   - `README.md`: Concise user-facing entrypoint covering hybrid distribution, quickstart, zero-tap static binary installs (`install.sh`, `install.ps1`, `go install`, `mise`, optional Homebrew tap), AI install/upgrade prompts (`stewardkit user-config backfill` and `stewardkit sync --backfill-config`), profiles, operating modes, harnesses, and links to `docs/configuration.md`.
   - `docs/tests.md` (`[stewardkit.docs].tests`): Exact 1:1 Go test inventory organized by `### <relative/path>` headings in source order with figure-free `- \`TestName\`: ...` descriptions.
@@ -55,7 +55,7 @@ generated_at: "2026-12-25T07:15:00Z"
 - **Stale flags, wrong defaults, or Python-era residue**: Documenting unimplemented flags, outdated defaults (such as a non-empty default `recommended_specialist_catalog` or removed PyPI/`uv` install steps), or stale JSON keys without cross-checking `internal/cli/` and `internal/config/`.
 - **Manually editing managed shim blocks or duplicating unmanaged rules**: Hand-editing content inside `` `<!-- stewardkit:start -->` `` / `` `<!-- stewardkit:end -->` `` markers, baking concrete `.stewardkit.toml` values into synced blocks, or duplicating unmanaged rules across `GEMINI.md` and `CLAUDE.md` instead of keeping them canonical in `AGENTS.md`.
 - **Advertising third-party specialist catalogs or copying third-party skills**: Promoting external skill marketplaces in `README.md` or instructing users to copy third-party skills into project repositories (violating `skills_mode = "global"` and `docs/intent.md` 1.3 and 1.6).
-- **Documenting out-of-bar Gate E NLP heuristics**: Writing docs or specs requesting semantic English NLP disambiguation in `internal/skills/validate.go` instead of rejecting such requests upfront under the `AGENTS.md` Hard Blocker.
+- **Documenting out-of-bar Gate E NLP heuristics or hand-rolled grammar parsers**: Writing docs or specs requesting semantic English NLP disambiguation in `internal/skills/validate.go` or custom hand-rolled grammar parsers instead of rejecting such requests upfront under the `AGENTS.md` Hard Blockers.
 - **Incomplete or contradictory language-coverage claims**: Documenting a language-aware subsystem as supporting only a partial subset of languages, omitting the 27 canonical languages (`testparsers.AllLanguageAdapters`) and 9 companion format families (`perfspecs.ExtraSurfacePerfSpecs`), or failing to note `testparsers.MatchesTestPath` and `TestUniversalLanguageParityContract` parity constraints.
 
 ## Security & Performance Pitfalls
@@ -108,6 +108,8 @@ generated_at: "2026-12-25T07:15:00Z"
   - Never authorize the Lead to edit repository files (not even `docs/findings.md` or a single-line typo fix) or run mutating git/PR commands when subagents are active; delegate edits and git mutations to matched specialists, and under `single-agent` / `auto` fallback switch hats sequentially without fabricating delegation.
   - Never push post-sweep code or test edits without a fresh re-sweep (`stewardkit sweep-prep` plus fresh read-only re-review or isolated clean-diff review), and never merge PRs before required CI/status checks pass.
   - Never skip independent triage (distinct `triage` specialist or Triage hat; skipped only in `light`) or Round 2+ pre-commit fix-verification triage (`stewardkit sweep-prep --pre-commit`).
+  - Re-read `steward-orchestrate`, `steward-sweep`, and the active `coordinator` `SKILL.md` on Turn 0, after context compaction, and before starting a new branch (Hard Ban #4).
+  - Whole-class sibling sweep: never patch or report a single hunk site of a multi-site failure class; require a `Sibling-Class Coverage Table` and fail closed in Round 2+ pre-commit fix-verify (`--siblings-checked <N>`) (Hard Ban #5).
   - Never modify `bar.protected_files` (`docs/intent.md`) without explicit owner approval, never narrow standing workflow rules, never weaken safety or containment guards, never force-push, and never stage `git.blocked_staged_globs` (`.env`, `.stewardkit.local.toml`, keys, or databases).
 - **Zero-Code/Test Sweep Rule & Read-Only Hygiene**: Pure documentation updates to sweep-exempt files (`docs/findings.md`, `docs/nits/`) do not trigger re-sweeps, whereas changes to product docs (`README.md`, `docs/intent.md`, `docs/how-it-works.md`, `docs/configuration.md`, `docs/tests.md`, `CHANGELOG.md`, `skills/`, `rules/`) undergo diff-scoped frozen review against `docs/intent.md` and actual Go code before delivery.
 - **Exit Criteria Before Reporting Done**: Confirm every modified doc aligns with `docs/intent.md` and compiled Go source in `internal/`, verify zero concrete test figures leaked (`stewardkit check-bar`), confirm 1:1 test parity when tests changed (`stewardkit check-tests`), verify managed shims stay clean (`stewardkit sync --check`), confirm no legacy third-party catalog or Python-runtime references were introduced, and confirm `docs/findings.md` preserves every `Dropped` row with its reason.

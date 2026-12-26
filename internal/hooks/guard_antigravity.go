@@ -868,11 +868,8 @@ func evaluateStopHook(
 	// Only lead Stop events (never subagentStop/subagent_stop, non-empty AgentType,
 	// non-lead Antigravity conversationId, or mismatched SessionID) may clear it.
 	canClearLatch := !input.isSubagentStop && !isSubagentStopEvent(opts.Event) && strings.TrimSpace(input.AgentType) == ""
-	if canClearLatch && effectiveFormat == HookFormatAntigravity {
-		leadConvID := strings.TrimSpace(lookupEnv(opts.Env, "STEWARDKIT_LEAD_CONVERSATION_ID"))
-		if leadConvID != "" && strings.TrimSpace(input.ConversationID) != leadConvID {
-			canClearLatch = false
-		}
+	if canClearLatch && effectiveFormat == HookFormatAntigravity && isAntigravityNonLeadWorker(opts.Env, input.ConversationID, false) {
+		canClearLatch = false
 	}
 	if canClearLatch {
 		resolveOpts := config.ResolveOptions{
@@ -886,10 +883,15 @@ func evaluateStopHook(
 			now = opts.Now().UTC()
 		}
 		pending, active, rerr := sweepreceipt.ReadCoordinatorAckPending(resolvedRoot, cfg.Mode, now, resolveOpts)
-		if rerr != nil {
+		if rerr != nil || !active {
 			canClearLatch = false
-		} else if active && pending != nil {
+		} else if pending != nil {
 			if pendingSID := strings.TrimSpace(pending.SessionID); pendingSID != "" && pendingSID != inputSessionID {
+				canClearLatch = false
+			}
+			pendingFmt := strings.ToLower(strings.TrimSpace(pending.Format))
+			normEffFmt := strings.ToLower(strings.TrimSpace(effectiveFormat))
+			if pendingFmt != "" && normEffFmt != "" && pendingFmt != normEffFmt {
 				canClearLatch = false
 			}
 		}

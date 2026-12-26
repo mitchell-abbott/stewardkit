@@ -145,14 +145,7 @@ func requiresLoadedSkill(cfg *config.Config) bool {
 	if strings.ToLower(strings.TrimSpace(cfg.OrchestrationMode)) == "single-agent" {
 		return false
 	}
-	switch effectiveStampProfile(cfg) {
-	case "strict":
-		return cfg.Mode == config.ModeProject || cfg.RequireSpecialistSkills
-	case "standard":
-		return cfg.RequireSpecialistSkills
-	default:
-		return false
-	}
+	return cfg.RequireSpecialistSkills
 }
 
 func isBundledStewardSkillRef(raw string) bool {
@@ -178,7 +171,7 @@ func evaluateStampLoadedSkill(pass string, st PassStamp, cfg *config.Config) str
 	loaded := strings.TrimSpace(st.LoadedSkill)
 	if loaded == "" {
 		return fmt.Sprintf(
-			"pass %s requires a non-empty --loaded-skill specialist reference under profile=%s (orchestration_mode=%s)",
+			"pass %s requires a non-empty --loaded-skill specialist reference when require_specialist_skills=true (profile=%s, orchestration_mode=%s)",
 			pass,
 			effectiveStampProfile(cfg),
 			cfg.OrchestrationMode,
@@ -1296,16 +1289,21 @@ func ReadReceipt(repoRoot, mode, treeHash string, opts ...config.ResolveOptions)
 }
 
 func loadObservedSpawnsFromStore(loc storeLocation) ([]ObservedSpawnEntry, error) {
+	entries, _, err := loadObservedSpawnsFromStoreWithPresence(loc)
+	return entries, err
+}
+
+func loadObservedSpawnsFromStoreWithPresence(loc storeLocation) ([]ObservedSpawnEntry, bool, error) {
 	rawText, fullPath, found, err := readFileFromStore(loc, spawnLogFileName, "observed spawn log")
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if !found {
-		return []ObservedSpawnEntry{}, nil
+		return []ObservedSpawnEntry{}, false, nil
 	}
 	var doc observedSpawnLog
 	if jerr := json.Unmarshal([]byte(rawText), &doc); jerr != nil {
-		return nil, wrapReceiptError(
+		return nil, true, wrapReceiptError(
 			jerr,
 			"corrupt observed spawn log JSON at %s: %s",
 			prescreens.RedactSecretsInText(fullPath),
@@ -1313,16 +1311,16 @@ func loadObservedSpawnsFromStore(loc storeLocation) ([]ObservedSpawnEntry, error
 		)
 	}
 	if doc.SchemaVersion != CurrentSchemaVersion {
-		return nil, newReceiptError(
+		return nil, true, newReceiptError(
 			"unsupported observed spawn log schema_version %d at %s",
 			doc.SchemaVersion,
 			prescreens.RedactSecretsInText(fullPath),
 		)
 	}
 	if doc.Entries == nil {
-		return []ObservedSpawnEntry{}, nil
+		return []ObservedSpawnEntry{}, true, nil
 	}
-	return doc.Entries, nil
+	return doc.Entries, true, nil
 }
 
 // RecordObservedSpawn appends a permitted subagent/swarm spawn entry to the
@@ -1330,8 +1328,20 @@ func loadObservedSpawnsFromStore(loc storeLocation) ([]ObservedSpawnEntry, error
 // the repository's sweeps state directory, serialized via `spawn_log.lock`.
 // Fails closed on config.ModeExcluded.
 func RecordObservedSpawn(repoRoot, mode string, entry ObservedSpawnEntry, opts ...config.ResolveOptions) error {
+	return RecordObservedSpawns(repoRoot, mode, []ObservedSpawnEntry{entry}, opts...)
+}
+
+// RecordObservedSpawns batch-appends permitted subagent/swarm spawn entries to
+// the bounded (<= 64 entries), os.Root-contained external `spawn_log.json`
+// under a single `spawn_log.lock` acquisition, read, and atomic write.
+// Returns nil immediately with zero disk I/O when newEntries is empty.
+// Fails closed on config.ModeExcluded.
+func RecordObservedSpawns(repoRoot, mode string, newEntries []ObservedSpawnEntry, opts ...config.ResolveOptions) error {
 	if mode == config.ModeExcluded {
 		return newReceiptError("directory is excluded by user config (projectless.exclude_paths)")
+	}
+	if len(newEntries) == 0 {
+		return nil
 	}
 	loc, _, err := resolveStoreLocationForMode(repoRoot, mode, firstResolveOpts(opts))
 	if err != nil {
@@ -1347,20 +1357,31 @@ func RecordObservedSpawn(repoRoot, mode string, entry ObservedSpawnEntry, opts .
 	if err != nil {
 		return err
 	}
-	redacted := entry.RedactedCopy()
-	norm := ObservedSpawnEntry{
-		Timestamp:      truncateUTF8Runes(strings.TrimSpace(redacted.Timestamp), maxTelemetryFieldRunes),
-		TreeHash:       truncateUTF8Runes(strings.TrimSpace(redacted.TreeHash), maxTelemetryFieldRunes),
-		Domain:         truncateUTF8Runes(strings.ToLower(strings.TrimSpace(redacted.Domain)), maxTelemetryFieldRunes),
-		LoadedSkill:    truncateUTF8Runes(strings.TrimSpace(redacted.LoadedSkill), maxTelemetryFieldRunes),
-		Model:          truncateUTF8Runes(strings.TrimSpace(redacted.Model), maxTelemetryFieldRunes),
-		ResolvedTier:   truncateUTF8Runes(strings.ToLower(strings.TrimSpace(redacted.ResolvedTier)), maxTelemetryFieldRunes),
-		ResolvedEffort: truncateUTF8Runes(strings.ToLower(strings.TrimSpace(redacted.ResolvedEffort)), maxTelemetryFieldRunes),
+	nowTS := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, entry := range newEntries {
+		redacted := entry.RedactedCopy()
+		var modelCapable *bool
+		if redacted.ModelCapable != nil {
+			v := *redacted.ModelCapable
+			modelCapable = &v
+		}
+		norm := ObservedSpawnEntry{
+			Timestamp:      truncateUTF8Runes(strings.TrimSpace(redacted.Timestamp), maxTelemetryFieldRunes),
+			TreeHash:       truncateUTF8Runes(strings.TrimSpace(redacted.TreeHash), maxTelemetryFieldRunes),
+			Domain:         truncateUTF8Runes(strings.ToLower(strings.TrimSpace(redacted.Domain)), maxTelemetryFieldRunes),
+			LoadedSkill:    truncateUTF8Runes(strings.TrimSpace(redacted.LoadedSkill), maxTelemetryFieldRunes),
+			Model:          truncateUTF8Runes(strings.TrimSpace(redacted.Model), maxTelemetryFieldRunes),
+			ResolvedTier:   truncateUTF8Runes(strings.ToLower(strings.TrimSpace(redacted.ResolvedTier)), maxTelemetryFieldRunes),
+			ResolvedEffort: truncateUTF8Runes(strings.ToLower(strings.TrimSpace(redacted.ResolvedEffort)), maxTelemetryFieldRunes),
+			Harness:        truncateUTF8Runes(strings.ToLower(strings.TrimSpace(redacted.Harness)), maxTelemetryFieldRunes),
+			ModelCapable:   modelCapable,
+			Source:         truncateUTF8Runes(strings.ToLower(strings.TrimSpace(redacted.Source)), maxTelemetryFieldRunes),
+		}
+		if norm.Timestamp == "" {
+			norm.Timestamp = nowTS
+		}
+		entries = append(entries, norm)
 	}
-	if norm.Timestamp == "" {
-		norm.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
-	}
-	entries = append(entries, norm)
 	if len(entries) > maxObservedSpawns {
 		entries = entries[len(entries)-maxObservedSpawns:]
 	}
@@ -1377,7 +1398,7 @@ func RecordObservedSpawn(repoRoot, mode string, entry ObservedSpawnEntry, opts .
 		encoded[i] = raw
 		totalBytes += len(raw)
 		if i > 0 {
-			totalBytes++ // comma separator
+			totalBytes++
 		}
 	}
 
@@ -1498,7 +1519,7 @@ func findMatchingObservedSpawn(pass, treeHash string, recCreatedAt time.Time, en
 	return ObservedSpawnEntry{}, false
 }
 
-func observedModelMatchesConfiguredTier(model, obsTier, stampTier, pass string, cfg *config.Config) bool {
+func observedModelMatchesConfiguredTier(model, harness, obsTier, stampTier, pass string, cfg *config.Config) bool {
 	if cfg == nil || len(cfg.Specialists.TierMap) == 0 {
 		return false
 	}
@@ -1515,13 +1536,19 @@ func observedModelMatchesConfiguredTier(model, obsTier, stampTier, pass string, 
 		return false
 	}
 	tierMeetsFloor := config.ModelTierMeetsFloor(stampTier, minTier)
-	for _, hm := range cfg.Specialists.TierMap {
-		for _, candidate := range hm.TierModels(stampTier) {
-			if strings.EqualFold(strings.TrimSpace(candidate), want) {
-				return true
+	checkHarnessMap := func(hm config.HarnessTierMap) bool {
+		inAnyTier := false
+		for _, tier := range config.ValidModelTiers {
+			for _, candidate := range hm.TierModels(tier) {
+				if strings.EqualFold(strings.TrimSpace(candidate), want) {
+					inAnyTier = true
+					if tier == stampTier {
+						return true
+					}
+				}
 			}
 		}
-		if tierMeetsFloor {
+		if !inAnyTier && tierMeetsFloor {
 			for _, candidate := range hm.Domains[pass] {
 				if strings.EqualFold(strings.TrimSpace(candidate), want) {
 					return true
@@ -1534,6 +1561,23 @@ func observedModelMatchesConfiguredTier(model, obsTier, stampTier, pass string, 
 					}
 				}
 			}
+		}
+		return false
+	}
+	normHarness := strings.ToLower(strings.TrimSpace(harness))
+	if normHarness != "" {
+		hm, ok := cfg.Specialists.TierMap[normHarness]
+		if !ok || hm.IsEmpty() {
+			return false
+		}
+		return checkHarnessMap(hm)
+	}
+	for _, hm := range cfg.Specialists.TierMap {
+		if hm.IsEmpty() {
+			continue
+		}
+		if checkHarnessMap(hm) {
+			return true
 		}
 	}
 	return false
@@ -1558,18 +1602,20 @@ func evaluateObservedSpawnMatch(pass string, st PassStamp, treeHash string, recC
 	stampEffort := strings.ToLower(strings.TrimSpace(st.Effort))
 
 	minTier, minEffort := skills.DomainMinFloor(passFloorDomain(pass))
-	belowFloorHint := fmt.Sprintf(
-		`re-run pass at >= %s/%s or stamp --model-tier fallback --effort fallback --fallback-reason "<reason>"`,
-		minTier,
-		minEffort,
-	)
+	formatBelowFloorHint := func() string {
+		return fmt.Sprintf(
+			`re-run pass at >= %s/%s or stamp --model-tier fallback --effort fallback --fallback-reason "<reason>"`,
+			minTier,
+			minEffort,
+		)
+	}
 
 	var issues []string
 	if obsTier != "" && config.IsValidModelTier(obsTier) && config.IsValidModelTier(stampTier) && stampTier != obsTier &&
-		!observedModelMatchesConfiguredTier(obs.Model, obsTier, stampTier, pass, cfg) {
+		!observedModelMatchesConfiguredTier(obs.Model, obs.Harness, obsTier, stampTier, pass, cfg) {
 		tierHint := fmt.Sprintf("re-stamp with --model-tier %s", obsTier)
 		if !config.ModelTierMeetsFloor(obsTier, minTier) {
-			tierHint = belowFloorHint
+			tierHint = formatBelowFloorHint()
 		}
 		issues = append(issues, fmt.Sprintf(
 			"pass %s stamped --model-tier %q contradicts observed spawn model %q (resolved tier %q); %s",
@@ -1583,7 +1629,7 @@ func evaluateObservedSpawnMatch(pass string, st PassStamp, treeHash string, recC
 	if obsEffort != "" && config.IsValidEffortLevel(obsEffort) && config.IsValidEffortLevel(stampEffort) && stampEffort != obsEffort {
 		effortHint := fmt.Sprintf("re-stamp with --effort %s", obsEffort)
 		if !config.EffortMeetsFloor(obsEffort, minEffort) {
-			effortHint = belowFloorHint
+			effortHint = formatBelowFloorHint()
 		}
 		issues = append(issues, fmt.Sprintf(
 			"pass %s stamped --effort %q contradicts observed spawn model %q (resolved effort %q); %s",
@@ -1611,6 +1657,7 @@ func WriteCoordinatorAckPending(repoRoot, mode string, pending CoordinatorAckPen
 	pending = pending.RedactedCopy()
 	pending.SchemaVersion = CurrentSchemaVersion
 	pending.SessionID = truncateUTF8Runes(strings.TrimSpace(pending.SessionID), maxTelemetryFieldRunes)
+	pending.Format = truncateUTF8Runes(strings.ToLower(strings.TrimSpace(pending.Format)), maxTelemetryFieldRunes)
 	pending.Event = truncateUTF8Runes(strings.TrimSpace(pending.Event), maxTelemetryFieldRunes)
 	pending.Phase = truncateUTF8Runes(strings.TrimSpace(pending.Phase), maxTelemetryFieldRunes)
 	pending.Tier = truncateUTF8Runes(strings.TrimSpace(pending.Tier), maxTelemetryFieldRunes)

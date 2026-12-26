@@ -94,14 +94,27 @@ func DomainQuery(domain string) string {
 // BuildSimplifyDomains constructs the ordered specialist domains (`refactoring`,
 // and optionally `triage`) for `stewardkit sweep-prep --simplify`.
 func BuildSimplifyDomains(paths []string, includeTriage bool) []InferredDomain {
+	return BuildSimplifyDomainsWithCoordinator(paths, includeTriage, false)
+}
+
+// BuildSimplifyDomainsWithCoordinator constructs the ordered specialist domains
+// (`coordinator` when includeCoordinator is true and paths is non-empty,
+// `refactoring`, and optionally `triage`) for `stewardkit sweep-prep --simplify`.
+func BuildSimplifyDomainsWithCoordinator(paths []string, includeTriage, includeCoordinator bool) []InferredDomain {
 	uniquePaths := dedupeNonEmptyStrings(paths)
-	domains := []InferredDomain{
-		{
-			Domain: "refactoring",
-			Query:  DomainQuery("refactoring"),
+	domains := make([]InferredDomain, 0, 3)
+	if includeCoordinator && len(uniquePaths) > 0 {
+		domains = append(domains, InferredDomain{
+			Domain: "coordinator",
+			Query:  DomainQuery("coordinator"),
 			Files:  slices.Clone(uniquePaths),
-		},
+		})
 	}
+	domains = append(domains, InferredDomain{
+		Domain: "refactoring",
+		Query:  DomainQuery("refactoring"),
+		Files:  slices.Clone(uniquePaths),
+	})
 	if includeTriage {
 		domains = append(domains, InferredDomain{
 			Domain: "triage",
@@ -194,13 +207,15 @@ var (
 	}
 
 	architectHubNames = map[string]bool{
-		"schema.go":        true,
-		"types.go":         true,
-		"config.go":        true,
-		"interfaces.go":    true,
-		"embed.go":         true,
 		".stewardkit.toml": true,
 		"schema.prisma":    true,
+	}
+
+	architectHubStems = map[string]bool{
+		"schema":     true,
+		"types":      true,
+		"config":     true,
+		"interfaces": true,
 	}
 )
 
@@ -440,6 +455,7 @@ type MatchFromDiffOptions struct {
 	SameSpotConflict     bool
 	KeptSecurityFindings bool
 	IsPlanning           bool
+	Config               *config.Config
 	IsBaseline           bool
 	ForceVerifierAudit   bool
 	ForceReleaseAudit    bool
@@ -684,6 +700,12 @@ func isArchitectHubPath(relPath string) bool {
 		return true
 	}
 	suffix := strings.ToLower(perfspecs.PosixSuffix(lowerName))
+	if suffix != "" {
+		stem := strings.TrimSuffix(lowerName, suffix)
+		if architectHubStems[stem] && languageExtDomain[suffix] != "" {
+			return true
+		}
+	}
 	if apiDesignExts[suffix] {
 		return true
 	}
@@ -719,6 +741,19 @@ func uniqueTriggerPaths[T any](triggers []T, getPath func(T) string, skipSynthet
 	return out
 }
 
+var canonicalContainerRoots = map[string]bool{
+	"internal": true,
+	"pkg":      true,
+	"cmd":      true,
+	"src":      true,
+	"lib":      true,
+	"packages": true,
+	"crates":   true,
+	"apps":     true,
+	"services": true,
+	"modules":  true,
+}
+
 func topLevelPackageSubtree(relPath string) string {
 	norm := normalizeMatchPath(relPath)
 	if norm == "" {
@@ -728,7 +763,7 @@ func topLevelPackageSubtree(relPath string) string {
 	if len(parts) < 3 {
 		return ""
 	}
-	if parts[0] == "internal" || parts[0] == "src" {
+	if canonicalContainerRoots[parts[0]] {
 		return parts[0] + "/" + parts[1]
 	}
 	return ""
@@ -1006,16 +1041,16 @@ func MatchSkillsFromPaths(
 	return MatchSkillsForDomains(inferred, inventory, opts)
 }
 
-// MatchSimplifySkills routes `refactoring` (and `triage` when opts.IncludeTriage is true)
-// through StewardKit's full 4-tier specialist precedence (`repo` > `installed` > `cache` >
-// `tailor_required`), honoring orchestration_mode, tailor_missing, invalid_repo_skill,
-// and require_specialist_skills.
+// MatchSimplifySkills routes `refactoring` (and optionally `coordinator` / `triage`
+// via opts.IncludeCoordinator / opts.IncludeTriage) through StewardKit's full 4-tier
+// specialist precedence (`repo` > `installed` > `cache` > `tailor_required`), honoring
+// orchestration_mode, tailor_missing, invalid_repo_skill, and require_specialist_skills.
 func MatchSimplifySkills(
 	paths []string,
 	inventory *SkillsInventory,
 	opts MatchFromPathsOptions,
 ) (DiffSkillRouting, error) {
-	domains := BuildSimplifyDomains(paths, opts.IncludeTriage)
+	domains := BuildSimplifyDomainsWithCoordinator(paths, opts.IncludeTriage, opts.IncludeCoordinator)
 	return MatchSkillsForDomains(domains, inventory, opts)
 }
 
@@ -1646,12 +1681,17 @@ func MatchSkillsForDomains(
 		}
 	}
 
+	coordModelRouting := ""
+	if opts.Config != nil {
+		coordModelRouting = strings.TrimSpace(opts.Config.Specialists.CoordinatorModelRouting)
+	}
+
 	// Compute deterministic coordinator recommendation whenever coordinator was
-	// routed or config/signals are available. When not already routed (e.g.,
-	// single-agent or light profile), probe existing coordinator skill read-only
-	// without adding to tailor_required_domains or triggering a pause.
+	// routed or config/signals are available (unless coordinator_model_routing is "off").
+	// When not already routed (e.g., single-agent or light profile), probe existing
+	// coordinator skill read-only without adding to tailor_required_domains or triggering a pause.
 	var coordRec *CoordinatorRecommendation
-	if coordBinding != nil || opts.IncludeCoordinator || opts.Config != nil {
+	if !strings.EqualFold(coordModelRouting, "off") && (coordBinding != nil || opts.IncludeCoordinator || opts.Config != nil) {
 		if coordBinding == nil && session.hasRepoRoot {
 			if probed, ok := session.probeExistingDomainReadOnly("coordinator"); ok {
 				enrichDomainMatchMetadata(&probed, filteredTierMap, opts.Harnesses)
@@ -1677,11 +1717,6 @@ func MatchSkillsForDomains(
 		len(unmatched),
 		len(tailorRequired),
 	)
-
-	coordModelRouting := ""
-	if opts.Config != nil {
-		coordModelRouting = strings.TrimSpace(opts.Config.Specialists.CoordinatorModelRouting)
-	}
 
 	return DiffSkillRouting{
 		Domains:                      domainMatches,
@@ -1904,46 +1939,23 @@ func MatchSkillsFromDiff(
 		return nil, DiffSkillRouting{}, nil, newSkillsError("limit must be >= 1")
 	}
 
-	expandedRepo, err := config.ExpandUser(repoRoot)
-	if err != nil {
-		return nil, DiffSkillRouting{}, nil, wrapSkillsError(err, "unable to resolve repository directory %s: %v", repoRoot, err)
-	}
-	root, err := fsutil.ResolvePathStrictCycles(expandedRepo)
-	if err != nil {
-		return nil, DiffSkillRouting{}, nil, wrapSkillsError(err, "unable to resolve repository directory %s: %v", repoRoot, err)
-	}
-	info, statErr := os.Stat(root)
-	if statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
-			return nil, DiffSkillRouting{}, nil, newSkillsError("repository directory does not exist: %s", repoRoot)
-		}
-		return nil, DiffSkillRouting{}, nil, wrapSkillsError(statErr, "unable to inspect repository directory %s: %v", repoRoot, statErr)
-	}
-	if !info.IsDir() {
-		return nil, DiffSkillRouting{}, nil, newSkillsError("repository path is not a directory: %s", root)
-	}
-
-	resolvedHome := ""
-	if opts.HomeDir != "" {
-		expandedHome, err := config.ExpandUser(opts.HomeDir)
-		if err != nil {
-			return nil, DiffSkillRouting{}, nil, wrapSkillsError(err, "unable to resolve home directory %s: %v", opts.HomeDir, err)
-		}
-		resolvedHome, err = fsutil.ResolvePathStrictCycles(expandedHome)
-		if err != nil {
-			return nil, DiffSkillRouting{}, nil, wrapSkillsError(err, "unable to resolve home directory %s: %v", opts.HomeDir, err)
-		}
-	}
-
-	resolvedCfg, err := config.ResolveWithSources(ctx, root, config.LoadOptions{
-		HomeDir:  resolvedHome,
-		Env:      opts.Env,
-		Platform: opts.Platform,
-	})
+	root, resolvedHome, err := resolveSkillsRepoAndHomeDirs(repoRoot, opts.HomeDir, false)
 	if err != nil {
 		return nil, DiffSkillRouting{}, nil, err
 	}
-	cfg := resolvedCfg.Config
+
+	cfg := opts.Config
+	if cfg == nil {
+		resolvedCfg, rerr := config.ResolveWithSources(ctx, root, config.LoadOptions{
+			HomeDir:  resolvedHome,
+			Env:      opts.Env,
+			Platform: opts.Platform,
+		})
+		if rerr != nil {
+			return nil, DiffSkillRouting{}, nil, rerr
+		}
+		cfg = resolvedCfg.Config
+	}
 	if cfg.Mode == config.ModeExcluded {
 		return nil, DiffSkillRouting{}, nil, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
 	}
@@ -1958,11 +1970,11 @@ func MatchSkillsFromDiff(
 	}
 	gitToplevel, err := fsutil.ResolvePathStrictCycles(toplevelStr)
 	if err != nil {
-		return nil, DiffSkillRouting{}, nil, wrapSkillsError(err, "unable to resolve git worktree for %s: %v", root, err)
+		return nil, DiffSkillRouting{}, nil, wrapSkillsError(err, "unable to resolve git worktree for %s: %s", prescreens.RedactSecretsInText(root), prescreens.RedactSecretsInText(err.Error()))
 	}
 	relSub, err := filepath.Rel(gitToplevel, root)
 	if err != nil || relSub == ".." || strings.HasPrefix(relSub, ".."+string(os.PathSeparator)) {
-		return nil, DiffSkillRouting{}, nil, newSkillsError("unable to resolve git worktree for %s", root)
+		return nil, DiffSkillRouting{}, nil, newSkillsError("unable to resolve git worktree for %s", prescreens.RedactSecretsInText(root))
 	}
 	repoSubpath := ""
 	if relSub != "." {
@@ -1976,7 +1988,7 @@ func MatchSkillsFromDiff(
 		effectiveBase = *opts.BaseRef
 	}
 	if err := gitutil.ValidateGitRef(effectiveBase); err != nil {
-		return nil, DiffSkillRouting{}, nil, wrapSkillsError(err, "invalid base ref %q: %v", prescreens.RedactSecretsInText(effectiveBase), err)
+		return nil, DiffSkillRouting{}, nil, wrapSkillsError(err, "invalid base ref %q: %s", prescreens.RedactSecretsInText(effectiveBase), prescreens.RedactSecretsInText(err.Error()))
 	}
 
 	headRes, err := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
@@ -1997,6 +2009,13 @@ func MatchSkillsFromDiff(
 		return nil, DiffSkillRouting{}, nil, newSkillsError("unexpected base commit OID for %q: %q", prescreens.RedactSecretsInText(effectiveBase), prescreens.RedactSecretsInText(baseSHA))
 	}
 
+	diffBaseSHA := baseSHA
+	if mbRes, mbErr := gitutil.RunGit(ctx, gitToplevel, "merge-base", baseSHA, headSHA); mbErr == nil && mbRes.ExitCode == 0 {
+		if mb := strings.TrimSpace(mbRes.Stdout); oidHexRE.MatchString(mb) {
+			diffBaseSHA = mb
+		}
+	}
+
 	nameStatusRes, err := gitutil.RunGit(
 		ctx,
 		gitToplevel,
@@ -2007,7 +2026,7 @@ func MatchSkillsFromDiff(
 		"--no-color",
 		"--name-status",
 		"-z",
-		baseSHA+".."+headSHA,
+		diffBaseSHA+".."+headSHA,
 		"--",
 		scope,
 	)
@@ -2064,7 +2083,7 @@ func MatchSkillsFromDiff(
 			"--no-color",
 			"--src-prefix=a/",
 			"--dst-prefix=b/",
-			baseSHA + ".." + headSHA,
+			diffBaseSHA + ".." + headSHA,
 			"--",
 			scope,
 		}
@@ -2227,11 +2246,11 @@ func CollectTailorChangedFiles(
 
 	expandedRepo, err := config.ExpandUser(repoRoot)
 	if err != nil {
-		return nil, wrapSkillsError(err, "unable to resolve repository directory %s: %v", repoRoot, err)
+		return nil, wrapSkillsError(err, "unable to resolve repository directory %s: %s", prescreens.RedactSecretsInText(repoRoot), prescreens.RedactSecretsInText(err.Error()))
 	}
 	root, err := fsutil.ResolvePathStrictCycles(expandedRepo)
 	if err != nil {
-		return nil, wrapSkillsError(err, "unable to resolve repository directory %s: %v", repoRoot, err)
+		return nil, wrapSkillsError(err, "unable to resolve repository directory %s: %s", prescreens.RedactSecretsInText(repoRoot), prescreens.RedactSecretsInText(err.Error()))
 	}
 
 	toplevelRes, err := gitutil.RunGit(ctx, root, "rev-parse", "--show-toplevel")
@@ -2247,14 +2266,14 @@ func CollectTailorChangedFiles(
 	gitToplevel, err := fsutil.ResolvePathStrictCycles(strings.TrimSpace(toplevelRes.Stdout))
 	if err != nil {
 		if explicitBase {
-			return nil, wrapSkillsError(err, "unable to resolve git worktree for %s: %v", root, err)
+			return nil, wrapSkillsError(err, "unable to resolve git worktree for %s: %s", prescreens.RedactSecretsInText(root), prescreens.RedactSecretsInText(err.Error()))
 		}
 		return []string{}, nil
 	}
 	relSub, err := filepath.Rel(gitToplevel, root)
 	if err != nil || relSub == ".." || strings.HasPrefix(relSub, ".."+string(os.PathSeparator)) {
 		if explicitBase {
-			return nil, newSkillsError("unable to resolve git worktree for %s", root)
+			return nil, newSkillsError("unable to resolve git worktree for %s", prescreens.RedactSecretsInText(root))
 		}
 		return []string{}, nil
 	}
@@ -2276,7 +2295,7 @@ func CollectTailorChangedFiles(
 	}
 	if explicitBase {
 		if err := gitutil.ValidateGitRef(effectiveBase); err != nil {
-			return nil, wrapSkillsError(err, "invalid base ref %q: %v", prescreens.RedactSecretsInText(effectiveBase), err)
+			return nil, wrapSkillsError(err, "invalid base ref %q: %s", prescreens.RedactSecretsInText(effectiveBase), prescreens.RedactSecretsInText(err.Error()))
 		}
 	}
 

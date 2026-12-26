@@ -763,4 +763,189 @@ func TestSpecCLIRound2Regressions(t *testing.T) {
 			t.Errorf("unexpected allow-once payload: %+v", res)
 		}
 	})
+
+	t.Run("I7_5_option_c_hookless_and_allow_once_dry_run", func(t *testing.T) {
+		t.Parallel()
+		// Hookless mode (isolated home with zero installed hooks, no spawn_log.json).
+		hlHome := filepath.Join(tmp, "i7_5_hl_home")
+		if err := os.MkdirAll(hlHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		hlRepo := filepath.Join(tmp, "i7_5_hl_repo")
+		setupSpecGitRepo(t, hlRepo, "feat/i7-5-hl", true)
+
+		// v1 without --agent-id fails closed.
+		code, out, _ := runCLI(t, nil, "spec", "save", hlRepo, "--file", specPath, "--home", hlHome, "--json")
+		if code != 1 || !strings.Contains(out, "--agent-id") || !strings.Contains(strings.ToLower(out), "spawn_log.json") {
+			t.Fatalf("hookless v1 without --agent-id expected exit 1 mentioning --agent-id and spawn_log.json, got code=%d out=%s", code, out)
+		}
+		// v1 with --agent-id succeeds with warning.
+		code, out, errOut := runCLI(t, nil, "spec", "save", hlRepo, "--file", specPath, "--agent-id", "arch-hookless-1", "--home", hlHome, "--json")
+		if code != 0 || !strings.Contains(out, "verified --agent-id only") {
+			t.Fatalf("hookless v1 with --agent-id expected exit 0 with warning, got code=%d out=%s err=%s", code, out, errOut)
+		}
+		// v2 without --reason fails closed.
+		code, out, _ = runCLI(t, nil, "spec", "save", hlRepo, "--file", specPath, "--agent-id", "arch-hookless-2", "--home", hlHome, "--json")
+		if code != 1 || !strings.Contains(out, "--reason") {
+			t.Fatalf("hookless v2 without --reason expected exit 1 mentioning --reason, got code=%d out=%s", code, out)
+		}
+		// v2 with --agent-id + --reason succeeds with warning.
+		code, out, errOut = runCLI(t, nil, "spec", "save", hlRepo, "--file", specPath, "--agent-id", "arch-hookless-2", "--reason", "updated contract", "--home", hlHome, "--json")
+		if code != 0 || !strings.Contains(out, `"revision": 2`) || !strings.Contains(out, "verified --agent-id only") {
+			t.Fatalf("hookless v2 with --agent-id and --reason expected exit 0, got code=%d out=%s err=%s", code, out, errOut)
+		}
+
+		// Active-hook mode: repo .claude/settings.json has stewardkit hooks guard -> enforces spawn_log.json.
+		actHome := filepath.Join(tmp, "i7_5_act_home")
+		if err := os.MkdirAll(actHome, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		actRepo := filepath.Join(tmp, "i7_5_act_repo")
+		setupSpecGitRepo(t, actRepo, "feat/i7-5-act", true)
+		writeFixtureFile(t, actRepo, ".claude/settings.json", `{"hooks":{"PreToolUse":[{"matcher":"Agent","hooks":[{"type":"command","command":"stewardkit hooks guard --event PreToolUse --format claude"}]}]}}`)
+
+		// Fails closed without spawn_log.json or allow-once.
+		code, out, _ = runCLI(t, nil, "spec", "save", actRepo, "--file", specPath, "--agent-id", "arch-1", "--home", actHome, "--json")
+		if code != 1 || !strings.Contains(strings.ToLower(out), "spawn_log.json") {
+			t.Fatalf("active-hook v1 without spawn log expected exit 1, got code=%d out=%s", code, out)
+		}
+		// Grant allow-once --action architect-spec.
+		code, out, errOut = runCLI(t, nil, "hooks", "allow-once", "--repo", actRepo, "--action", "architect-spec", "--reason", "approved override", "--home", actHome, "--json")
+		if code != 0 {
+			t.Fatalf("hooks allow-once failed (%d): out=%s err=%s", code, out, errOut)
+		}
+		// --dry-run succeeds WITHOUT consuming the token.
+		code, out, errOut = runCLI(t, nil, "spec", "save", actRepo, "--file", specPath, "--dry-run", "--home", actHome, "--json")
+		if code != 0 || !strings.Contains(out, "dry-run; token not consumed") {
+			t.Fatalf("active-hook --dry-run with allow-once expected exit 0 without consumption, got code=%d out=%s err=%s", code, out, errOut)
+		}
+		// Live save consumes the token and succeeds.
+		code, out, errOut = runCLI(t, nil, "spec", "save", actRepo, "--file", specPath, "--home", actHome, "--json")
+		if code != 0 || !strings.Contains(out, "single-use allow-once token") {
+			t.Fatalf("active-hook live save with allow-once expected exit 0 consuming token, got code=%d out=%s err=%s", code, out, errOut)
+		}
+		// Next save fails closed because token was consumed.
+		code, out, _ = runCLI(t, nil, "spec", "save", actRepo, "--file", specPath, "--reason", "no token", "--home", actHome, "--json")
+		if code != 1 {
+			t.Fatalf("expected subsequent save after token consumption to fail closed, got code=%d out=%s", code, out)
+		}
+	})
+
+	t.Run("i7b_16_validate_file_branch_mutual_exclusion_and_show_author_model", func(t *testing.T) {
+		t.Parallel()
+		repo := filepath.Join(tmp, "i7b_16_repo")
+		setupSpecGitRepo(t, repo, "feat/i7b-16", true)
+
+		code, out, _ := runCLI(t, nil, "spec", "validate", repo, "--file", specPath, "--branch", "feat/i7b-16", "--home", home, "--json")
+		if code != 2 || !strings.Contains(strings.ToLower(out), "mutually exclusive") {
+			t.Fatalf("expected exit 2 mutually exclusive error, got code=%d out=%s", code, out)
+		}
+
+		seedArchitectSpawn(t, repo, config.ModeProject, home)
+		code, saveOut, saveErr := runCLI(t, nil, "spec", "save", repo, "--file", specPath, "--model-tier", "flagship", "--effort", "high", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("spec save failed (%d): out=%s err=%s", code, saveOut, saveErr)
+		}
+		code, showOut, showErr := runCLI(t, nil, "spec", "show", repo, "--home", home)
+		if code != 0 {
+			t.Fatalf("spec show failed (%d): out=%s err=%s", code, showOut, showErr)
+		}
+		if !strings.Contains(showOut, "author_model") || !strings.Contains(showOut, "flagship/high") {
+			t.Errorf("expected human spec show to render author_model=flagship/high:\n%s", showOut)
+		}
+
+		// I7B-4: human user-config show prints specialists.architect_handoff when configured.
+		ucHome := t.TempDir()
+		if code, initOut, initErr := runCLI(t, nil, "user-config", "init", "--home", ucHome, "--architect-handoff", "always", "--json"); code != 0 {
+			t.Fatalf("user-config init failed (%d): out=%s err=%s", code, initOut, initErr)
+		}
+		code, ucShowOut, ucShowErr := runCLI(t, nil, "user-config", "show", "--home", ucHome)
+		if code != 0 {
+			t.Fatalf("user-config show failed (%d): out=%s err=%s", code, ucShowOut, ucShowErr)
+		}
+		if !strings.Contains(ucShowOut, "specialists.architect_handoff") || !strings.Contains(ucShowOut, "always") {
+			t.Errorf("expected human user-config show to print specialists.architect_handoff=always:\n%s", ucShowOut)
+		}
+	})
+
+	t.Run("i7c_4_global_mode_subdir_and_excluded_subdir", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		home := t.TempDir()
+		setupSpecGitRepo(t, repo, "feat/global-subdir", false)
+		subDir := filepath.Join(repo, "services", "api")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		specPath := filepath.Join(t.TempDir(), "spec.md")
+		if err := os.WriteFile(specPath, []byte(testValidArchitectSpec), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Save from nested subdir, then show/validate/clear from repo root (must resolve same git root!).
+		code, saveOut, saveErr := runCLI(t, nil, "spec", "save", subDir, "--file", specPath, "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("spec save from global subdir failed (%d): out=%s err=%s", code, saveOut, saveErr)
+		}
+		code, showOut, showErr := runCLI(t, nil, "spec", "show", repo, "--home", home, "--json")
+		if code != 0 || !strings.Contains(showOut, `"exists": true`) {
+			t.Fatalf("spec show from repo root did not find subdir-saved spec (%d): out=%s err=%s", code, showOut, showErr)
+		}
+		code, valOut, valErr := runCLI(t, nil, "spec", "validate", subDir, "--branch", "feat/global-subdir", "--home", home, "--json")
+		if code != 0 || !strings.Contains(valOut, `"ok": true`) {
+			t.Fatalf("spec validate from global subdir failed (%d): out=%s err=%s", code, valOut, valErr)
+		}
+		code, clrOut, clrErr := runCLI(t, nil, "spec", "clear", subDir, "--home", home, "--json")
+		if code != 0 || !strings.Contains(clrOut, `"removed_count": 2`) {
+			t.Fatalf("spec clear from global subdir failed (%d): out=%s err=%s", code, clrOut, clrErr)
+		}
+
+		// Excluded subdir inside a Global Mode git repo MUST fail closed (exit 1) before FindGitRootPureFS.
+		exclSub := filepath.Join(repo, "excluded-sub")
+		if err := os.MkdirAll(exclSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ucOpts := config.DefaultUserConfigInitOptions()
+		ucOpts.ExcludePaths = []string{exclSub}
+		if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+			t.Fatal(err)
+		}
+		code, exclOut, exclErr := runCLI(t, nil, "spec", "show", exclSub, "--home", home, "--json")
+		if code != 1 || !strings.Contains(exclOut+exclErr, "excluded") {
+			t.Fatalf("expected excluded subdir to fail closed (exit 1), got (%d): out=%s err=%s", code, exclOut, exclErr)
+		}
+	})
+
+	t.Run("i7d_3_sweep_prep_arch_spec_conflicts_exit_1", func(t *testing.T) {
+		t.Parallel()
+		repo := filepath.Join(tmp, "i7d_3_conflicts_repo")
+		setupSpecGitRepo(t, repo, "feat/i7d-3", true)
+		cases := []struct {
+			name string
+			args []string
+			want string
+		}{
+			{"arch_spec_baseline", []string{"--arch-spec", specPath, "--baseline"}, "cannot combine --arch-spec with --baseline"},
+			{"arch_spec_unfreeze", []string{"--arch-spec", specPath, "--unfreeze"}, "cannot combine --arch-spec with --unfreeze"},
+			{"arch_spec_scope", []string{"--arch-spec", specPath, "--simplify", "--scope", "src/app.go"}, "cannot combine --arch-spec with --scope"},
+			{"no_arch_spec_baseline", []string{"--no-arch-spec", "--baseline"}, "cannot combine --no-arch-spec with --baseline"},
+			{"no_arch_spec_unfreeze", []string{"--no-arch-spec", "--unfreeze"}, "cannot combine --no-arch-spec with --unfreeze"},
+			{"no_arch_spec_scope", []string{"--no-arch-spec", "--simplify", "--scope", "src/app.go"}, "cannot combine --no-arch-spec with --scope"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cmdArgs := append([]string{"sweep-prep", repo}, tc.args...)
+				cmdArgs = append(cmdArgs, "--home", home, "--json")
+				code, out, errOut := runCLI(t, nil, cmdArgs...)
+				if code != 1 || !strings.Contains(out+errOut, tc.want) {
+					t.Fatalf("sweep-prep %v expected exit 1 containing %q, got code=%d out=%s err=%s", tc.args, tc.want, code, out, errOut)
+				}
+			})
+		}
+	})
 }

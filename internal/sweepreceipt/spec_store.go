@@ -205,22 +205,110 @@ func shouldEnforceArchitectProvenance(cfg *config.Config) bool {
 	return archHandoff != "off"
 }
 
-func verifyArchitectSpawnProvenance(loc storeLocation, cfg *config.Config, existing *ArchitectSpecMetadata) error {
-	if !shouldEnforceArchitectProvenance(cfg) {
-		return nil
+func modelMaxTierForEntry(model, harness string, tierMap map[string]config.HarnessTierMap) (mapped bool, maxTier string) {
+	want := strings.TrimSpace(model)
+	if want == "" || len(tierMap) == 0 {
+		return false, ""
 	}
-	entries, err := loadObservedSpawnsFromStore(loc)
+	var (
+		inTier            bool
+		tierMaxTier       string
+		inArchitectDomain bool
+	)
+	checkHarnessMap := func(hm config.HarnessTierMap) {
+		for _, tier := range config.ValidModelTiers {
+			for _, candidate := range hm.TierModels(tier) {
+				if strings.EqualFold(strings.TrimSpace(candidate), want) {
+					inTier = true
+					if tierMaxTier == "" || config.ModelTierRank(tier) > config.ModelTierRank(tierMaxTier) {
+						tierMaxTier = tier
+					}
+				}
+			}
+		}
+		for _, candidate := range hm.Domains["architect"] {
+			if strings.EqualFold(strings.TrimSpace(candidate), want) {
+				inArchitectDomain = true
+			}
+		}
+	}
+	normHarness := strings.ToLower(strings.TrimSpace(harness))
+	if normHarness != "" {
+		hm, ok := tierMap[normHarness]
+		if !ok || hm.IsEmpty() {
+			return false, ""
+		}
+		checkHarnessMap(hm)
+	} else {
+		for _, hm := range tierMap {
+			if hm.IsEmpty() {
+				continue
+			}
+			checkHarnessMap(hm)
+		}
+	}
+	// When a model appears in any tier key (even alongside .domains.architect),
+	// conservatively return the highest tier-key rank so .domains.architect
+	// cannot bypass a below-floor TierModels mapping.
+	if inTier {
+		return true, tierMaxTier
+	}
+	if inArchitectDomain {
+		archMinTier, _ := skills.DomainMinFloor("architect")
+		return true, archMinTier
+	}
+	return false, ""
+}
+
+func verifyArchitectSpawnProvenance(
+	ctx context.Context,
+	repoRoot string,
+	loc storeLocation,
+	cfg *config.Config,
+	existing *ArchitectSpecMetadata,
+	opts SaveSpecOptions,
+) ([]string, error) {
+	if !shouldEnforceArchitectProvenance(cfg) {
+		return nil, nil
+	}
+	entries, spawnLogExists, err := loadObservedSpawnsFromStoreWithPresence(loc)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	minTier, minEffort := skills.DomainMinFloor("architect")
-	hasTierMap := len(cfg.Specialists.TierMap) > 0
+
+	hooksActive := true
+	if opts.SubagentSpawnHooksActive != nil {
+		hooksActive = *opts.SubagentSpawnHooksActive
+	}
+	if !hooksActive && !spawnLogExists {
+		if strings.TrimSpace(sanitizeSpecInline(opts.AgentID)) == "" {
+			if existing != nil {
+				return nil, newReceiptError(
+					"architect spec v%d requires --agent-id <id> and --reason <why> when spawn_log.json is unavailable (no subagent-spawn StewardKit hook installed)",
+					existing.Revision+1,
+				)
+			}
+			return nil, newReceiptError(
+				"architect spec v1 requires --agent-id <id> when spawn_log.json is unavailable (no subagent-spawn StewardKit hook installed)",
+			)
+		}
+		if existing != nil && strings.TrimSpace(sanitizeSpecInline(opts.Reason)) == "" {
+			return nil, newReceiptError(
+				"architect spec v%d requires --reason <why> when spawn_log.json is unavailable (no subagent-spawn StewardKit hook installed)",
+				existing.Revision+1,
+			)
+		}
+		return []string{
+			"strict architect provenance: spawn_log.json unavailable (no subagent-spawn StewardKit hook installed); verified --agent-id only",
+		}, nil
+	}
 
 	var existingUpdatedAt time.Time
 	if existing != nil {
 		ts, ok := parseObservedSpawnTimestamp(existing.UpdatedAt)
 		if !ok {
-			return newReceiptError(
+			return nil, newReceiptError(
 				"architect spec provenance check failed: existing updated_at %q is not a valid RFC3339 timestamp; re-run architect (>= %s/%s) and verify spec metadata",
 				sanitizeSpecInline(existing.UpdatedAt),
 				minTier,
@@ -246,28 +334,59 @@ func verifyArchitectSpawnProvenance(loc storeLocation, cfg *config.Config, exist
 		resolvedTier := strings.ToLower(strings.TrimSpace(entry.ResolvedTier))
 		resolvedEffort := strings.ToLower(strings.TrimSpace(entry.ResolvedEffort))
 
-		// Reject empty or "inherit" model unless ResolvedTier explicitly meets floor.
-		if model == "" || model == "inherit" {
-			if resolvedTier == "" || !config.ModelTierMeetsFloor(resolvedTier, minTier) {
-				continue
-			}
-		}
-		if resolvedTier != "" {
-			if !config.ModelTierMeetsFloor(resolvedTier, minTier) {
-				continue
-			}
-		} else if hasTierMap {
-			// When tier_map is configured, require a resolved tier to verify floor.
+		if resolvedTier != "" && !config.ModelTierMeetsFloor(resolvedTier, minTier) {
 			continue
 		}
 		if resolvedEffort != "" && !config.EffortMeetsFloor(resolvedEffort, minEffort) {
 			continue
 		}
-		return nil
+		if strings.EqualFold(strings.TrimSpace(entry.Source), "inherit_exempt") || (entry.ModelCapable != nil && !*entry.ModelCapable) {
+			return nil, nil
+		}
+		if model == "" || model == "inherit" {
+			if resolvedTier != "" {
+				return nil, nil
+			}
+			continue
+		}
+		if resolvedTier == "" {
+			if mapped, maxTier := modelMaxTierForEntry(model, entry.Harness, cfg.Specialists.TierMap); mapped && maxTier != "" && !config.ModelTierMeetsFloor(maxTier, minTier) {
+				continue
+			}
+		}
+		return nil, nil
+	}
+
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	if opts.DryRun {
+		valid, peekErr := peekAllowOnceValid(ctx, loc, AllowActionArchitectSpec, nowFn)
+		if peekErr != nil {
+			return nil, peekErr
+		}
+		if valid {
+			return []string{"strict architect provenance: allow-once override matched (dry-run; token not consumed)"}, nil
+		}
+	} else {
+		allowRes, allowErr := ConsumeAllowOnce(ctx, repoRoot, AllowActionArchitectSpec, AllowOnceOptions{
+			HomeDir:  opts.ResolveOpts.HomeDir,
+			Config:   cfg,
+			Env:      opts.ResolveOpts.Env,
+			Platform: opts.ResolveOpts.Platform,
+			Now:      opts.Now,
+		})
+		if allowErr != nil {
+			return nil, allowErr
+		}
+		if allowRes != nil && allowRes.Consumed {
+			return []string{"strict architect provenance: overridden via single-use allow-once token (architect-spec)"}, nil
+		}
 	}
 
 	if existing != nil {
-		return newReceiptError(
+		return nil, newReceiptError(
 			"architect spec v%d requires a fresh observed architect spawn (>= %s/%s) newer than %s before running 'stewardkit spec save'; invoke the architect specialist and retry",
 			existing.Revision+1,
 			minTier,
@@ -275,7 +394,7 @@ func verifyArchitectSpawnProvenance(loc storeLocation, cfg *config.Config, exist
 			sanitizeSpecInline(existing.UpdatedAt),
 		)
 	}
-	return newReceiptError(
+	return nil, newReceiptError(
 		"architect spec v1 requires a qualifying observed architect spawn (>= %s/%s) in spawn_log.json before running 'stewardkit spec save'; invoke the architect specialist and retry",
 		minTier,
 		minEffort,
@@ -403,9 +522,12 @@ func SaveBranchSpec(
 				existing = ex
 			}
 		}
-		if provErr := verifyArchitectSpawnProvenance(loc, cfg, existing); provErr != nil {
+		provWarnings, provErr := verifyArchitectSpawnProvenance(ctx, repoRoot, loc, cfg, existing, opts)
+		if provErr != nil {
 			return nil, provErr
 		}
+		warnings := append([]string(nil), valRes.Warnings...)
+		warnings = append(warnings, provWarnings...)
 		meta := buildMetadata(existing, nowFn())
 		return &SaveSpecResult{
 			OK:                   true,
@@ -420,7 +542,7 @@ func SaveBranchSpec(
 			OwnerCheckinReasons:  meta.OwnerCheckinReasons,
 			ProposedPaths:        meta.ProposedPaths,
 			HasOpenDecisions:     meta.HasOpenDecisions,
-			Warnings:             valRes.Warnings,
+			Warnings:             warnings,
 			Metadata:             meta,
 		}, nil
 	}
@@ -454,9 +576,12 @@ func SaveBranchSpec(
 	if found {
 		existing = ex
 	}
-	if provErr := verifyArchitectSpawnProvenance(loc, cfg, existing); provErr != nil {
+	provWarnings, provErr := verifyArchitectSpawnProvenance(ctx, repoRoot, loc, cfg, existing, opts)
+	if provErr != nil {
 		return nil, provErr
 	}
+	warnings := append([]string(nil), valRes.Warnings...)
+	warnings = append(warnings, provWarnings...)
 
 	meta := buildMetadata(existing, nowFn())
 
@@ -494,7 +619,7 @@ func SaveBranchSpec(
 		OwnerCheckinReasons:  meta.OwnerCheckinReasons,
 		ProposedPaths:        meta.ProposedPaths,
 		HasOpenDecisions:     meta.HasOpenDecisions,
-		Warnings:             valRes.Warnings,
+		Warnings:             warnings,
 		Metadata:             meta,
 	}, nil
 }

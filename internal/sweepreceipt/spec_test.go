@@ -882,19 +882,52 @@ func TestSpecStoreSaveLoadHasClearAndConcurrency(t *testing.T) {
 			t.Fatalf("expected failure with only inherit / below-floor architect spawns")
 		}
 
-		// 3. tier_map configured rejects empty ResolvedTier even with explicit model.
+		// 3. Active-harness tier_map scoping & Option-B unmapped concrete model acceptance.
 		cfgWithTierMap := *cfg
 		cfgWithTierMap.Specialists.TierMap = map[string]config.HarnessTierMap{
-			"antigravity": {Flagship: []string{"Neon"}},
+			"antigravity": {
+				Standard: []string{"FastModel"},
+				Flagship: []string{"Neon"},
+			},
 		}
-		seedArchitectSpawn(t, repoRoot, cfg.Mode, resolveOpts, t0.Add(4*time.Millisecond), "Neon", "", config.EffortHigh)
+		// Mapped below-floor model on matching harness is rejected.
+		if err := RecordObservedSpawn(repoRoot, cfg.Mode, ObservedSpawnEntry{
+			Timestamp:      t0.Add(4 * time.Millisecond).Format(time.RFC3339Nano),
+			Domain:         "architect",
+			LoadedSkill:    "architect",
+			Model:          "FastModel",
+			ResolvedEffort: config.EffortHigh,
+			Harness:        "antigravity",
+		}, resolveOpts); err != nil {
+			t.Fatalf("seed mapped below-floor spawn: %v", err)
+		}
 		if _, err := SaveBranchSpec(ctx, repoRoot, &cfgWithTierMap, branch, md, SaveSpecOptions{
 			ModelTier:   config.ModelTierFlagship,
 			Effort:      config.EffortHigh,
 			ResolveOpts: resolveOpts,
 			Now:         func() time.Time { return t0.Add(5 * time.Millisecond) },
 		}); err == nil {
-			t.Fatalf("expected failure when tier_map is set and ResolvedTier is empty")
+			t.Fatalf("expected failure when active harness tier_map maps model below flagship floor")
+		}
+		// Same model name on a different unmapped harness (cross-harness) or an unmapped concrete model (Option B) qualifies.
+		if err := RecordObservedSpawn(repoRoot, cfg.Mode, ObservedSpawnEntry{
+			Timestamp:      t0.Add(6 * time.Millisecond).Format(time.RFC3339Nano),
+			Domain:         "architect",
+			LoadedSkill:    "architect",
+			Model:          "FastModel",
+			ResolvedEffort: config.EffortHigh,
+			Harness:        "claude",
+		}, resolveOpts); err != nil {
+			t.Fatalf("seed cross-harness spawn: %v", err)
+		}
+		if _, err := SaveBranchSpec(ctx, repoRoot, &cfgWithTierMap, branch, md, SaveSpecOptions{
+			ModelTier:   config.ModelTierFlagship,
+			Effort:      config.EffortHigh,
+			DryRun:      true,
+			ResolveOpts: resolveOpts,
+			Now:         func() time.Time { return t0.Add(7 * time.Millisecond) },
+		}); err != nil {
+			t.Fatalf("expected cross-harness unmapped model to qualify under Option B, got %v", err)
 		}
 
 		// 4. Qualifying flagship/high spawn allows v1 save and persists redacted AuthorAgentID.
@@ -1575,6 +1608,451 @@ func TestArchitectSpecRound2Regressions(t *testing.T) {
 		resReal, err := ClearBranchSpec(context.Background(), repoRoot, config.ModeProject, "", true, false, resolveOpts)
 		if err != nil || !resReal.OK || resReal.RemovedCount != 0 {
 			t.Fatalf("ClearBranchSpec(clearAll) on empty specs dir = %+v err=%v", resReal, err)
+		}
+	})
+
+	t.Run("I7_5_non_model_capable_allow_once_and_hookless_option_c", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		cfg.Mode = config.ModeProject
+		md := validArchitectSpecMarkdown("", "")
+		t0 := time.Date(2026, 12, 25, 13, 0, 0, 0, time.UTC)
+
+		// (a) Non-model-capable spawn (ModelCapable=false / Source=inherit_exempt) qualifies.
+		repoCap, _, optsCap := makeSpecTestRepo(t)
+		notCapable := false
+		if err := RecordObservedSpawn(repoCap, cfg.Mode, ObservedSpawnEntry{
+			Timestamp:    t0.Format(time.RFC3339Nano),
+			Domain:       "architect",
+			LoadedSkill:  "architect",
+			Model:        "inherit",
+			ModelCapable: &notCapable,
+			Source:       "inherit_exempt",
+			Harness:      "cline",
+		}, optsCap); err != nil {
+			t.Fatalf("RecordObservedSpawn(inherit_exempt): %v", err)
+		}
+		if _, err := SaveBranchSpec(ctx, repoCap, cfg, "feat/i7-5-exempt", md, SaveSpecOptions{
+			ModelTier:   config.ModelTierFlagship,
+			Effort:      config.EffortHigh,
+			ResolveOpts: optsCap,
+			Now:         func() time.Time { return t0.Add(time.Second) },
+		}); err != nil {
+			t.Fatalf("expected inherit_exempt spawn to qualify, got %v", err)
+		}
+
+		// (b) allow-once --action architect-spec: --dry-run does not consume; live save consumes.
+		repoAO, _, optsAO := makeSpecTestRepo(t)
+		hooksTrue := true
+		if _, err := GrantAllowOnce(ctx, repoAO, AllowOnceOptions{
+			Action:   AllowActionArchitectSpec,
+			Reason:   "owner override",
+			HomeDir:  optsAO.HomeDir,
+			Env:      optsAO.Env,
+			Platform: optsAO.Platform,
+			Config:   cfg,
+			Now:      func() time.Time { return t0 },
+		}); err != nil {
+			t.Fatalf("GrantAllowOnce: %v", err)
+		}
+		dryAO, err := SaveBranchSpec(ctx, repoAO, cfg, "feat/i7-5-ao", md, SaveSpecOptions{
+			DryRun:                   true,
+			SubagentSpawnHooksActive: &hooksTrue,
+			ResolveOpts:              optsAO,
+			Now:                      func() time.Time { return t0.Add(time.Second) },
+		})
+		if err != nil || !strings.Contains(strings.Join(dryAO.Warnings, "\n"), "dry-run; token not consumed") {
+			t.Fatalf("expected dry-run allow-once pass without consumption, got res=%+v err=%v", dryAO, err)
+		}
+		liveAO, err := SaveBranchSpec(ctx, repoAO, cfg, "feat/i7-5-ao", md, SaveSpecOptions{
+			SubagentSpawnHooksActive: &hooksTrue,
+			ResolveOpts:              optsAO,
+			Now:                      func() time.Time { return t0.Add(2 * time.Second) },
+		})
+		if err != nil || !strings.Contains(strings.Join(liveAO.Warnings, "\n"), "single-use allow-once token") {
+			t.Fatalf("expected live allow-once save to succeed and consume token, got res=%+v err=%v", liveAO, err)
+		}
+		if _, err := SaveBranchSpec(ctx, repoAO, cfg, "feat/i7-5-ao", md, SaveSpecOptions{
+			SubagentSpawnHooksActive: &hooksTrue,
+			ResolveOpts:              optsAO,
+			Now:                      func() time.Time { return t0.Add(3 * time.Second) },
+		}); err == nil {
+			t.Fatalf("expected second save after token consumption to fail closed")
+		}
+
+		// (c) Option C hookless mode: v1 requires --agent-id; v2 requires --agent-id and --reason.
+		repoHL, _, optsHL := makeSpecTestRepo(t)
+		hooksFalse := false
+		if _, err := SaveBranchSpec(ctx, repoHL, cfg, "feat/i7-5-hl", md, SaveSpecOptions{
+			SubagentSpawnHooksActive: &hooksFalse,
+			ResolveOpts:              optsHL,
+			Now:                      func() time.Time { return t0 },
+		}); err == nil || !strings.Contains(err.Error(), "--agent-id") || !strings.Contains(err.Error(), "spawn_log.json") {
+			t.Fatalf("hookless v1 without --agent-id should fail, got %v", err)
+		}
+		hlV1, err := SaveBranchSpec(ctx, repoHL, cfg, "feat/i7-5-hl", md, SaveSpecOptions{
+			AgentID:                  "arch-hl-1",
+			SubagentSpawnHooksActive: &hooksFalse,
+			ResolveOpts:              optsHL,
+			Now:                      func() time.Time { return t0.Add(time.Second) },
+		})
+		if err != nil || !strings.Contains(strings.Join(hlV1.Warnings, "\n"), "verified --agent-id only") {
+			t.Fatalf("hookless v1 with --agent-id should pass with warning, got res=%+v err=%v", hlV1, err)
+		}
+		if _, err := SaveBranchSpec(ctx, repoHL, cfg, "feat/i7-5-hl", md, SaveSpecOptions{
+			AgentID:                  "arch-hl-2",
+			SubagentSpawnHooksActive: &hooksFalse,
+			ResolveOpts:              optsHL,
+			Now:                      func() time.Time { return t0.Add(2 * time.Second) },
+		}); err == nil || !strings.Contains(err.Error(), "--reason") {
+			t.Fatalf("hookless v2 without --reason should fail, got %v", err)
+		}
+		hlV2, err := SaveBranchSpec(ctx, repoHL, cfg, "feat/i7-5-hl", md, SaveSpecOptions{
+			AgentID:                  "arch-hl-2",
+			Reason:                   "refined contract",
+			SubagentSpawnHooksActive: &hooksFalse,
+			ResolveOpts:              optsHL,
+			Now:                      func() time.Time { return t0.Add(3 * time.Second) },
+		})
+		if err != nil || hlV2.Revision != 2 || !strings.Contains(strings.Join(hlV2.Warnings, "\n"), "verified --agent-id only") {
+			t.Fatalf("hookless v2 with --agent-id and --reason should pass with warning, got res=%+v err=%v", hlV2, err)
+		}
+	})
+
+	t.Run("T3_modelMaxTierForEntry_deterministic_tier_precedence", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		cfg.Mode = config.ModeProject
+		md := validArchitectSpecMarkdown("", "")
+		t0 := time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC)
+
+		cases := []struct {
+			name        string
+			tierMap     map[string]config.HarnessTierMap
+			model       string
+			harness     string
+			wantMapped  bool
+			wantMaxTier string
+			wantAccept  bool
+			iterations  int
+		}{
+			{
+				name: "a_single_harness_standard_and_domain_architect_rejected",
+				tierMap: map[string]config.HarnessTierMap{
+					"antigravity": {
+						Standard: []string{"DualModel"},
+						Domains:  map[string][]string{"architect": {"DualModel"}},
+					},
+				},
+				model:       "DualModel",
+				harness:     "antigravity",
+				wantMapped:  true,
+				wantMaxTier: config.ModelTierStandard,
+				wantAccept:  false,
+				iterations:  1,
+			},
+			{
+				name: "b_single_harness_domain_architect_only_accepted",
+				tierMap: map[string]config.HarnessTierMap{
+					"antigravity": {
+						Domains: map[string][]string{"architect": {"DomainOnlyArch"}},
+					},
+				},
+				model:       "DomainOnlyArch",
+				harness:     "antigravity",
+				wantMapped:  true,
+				wantMaxTier: config.ModelTierFlagship,
+				wantAccept:  true,
+				iterations:  1,
+			},
+			{
+				name: "c_legacy_empty_harness_standard_vs_domain_architect_deterministic_reject",
+				tierMap: map[string]config.HarnessTierMap{
+					"claude":      {Standard: []string{"SharedModel"}},
+					"antigravity": {Domains: map[string][]string{"architect": {"SharedModel"}}},
+				},
+				model:       "SharedModel",
+				harness:     "",
+				wantMapped:  true,
+				wantMaxTier: config.ModelTierStandard,
+				wantAccept:  false,
+				iterations:  32,
+			},
+			{
+				name: "d_legacy_empty_harness_standard_vs_flagship_accepted",
+				tierMap: map[string]config.HarnessTierMap{
+					"claude":      {Standard: []string{"SharedModel"}},
+					"antigravity": {Flagship: []string{"SharedModel"}},
+				},
+				model:       "SharedModel",
+				harness:     "",
+				wantMapped:  true,
+				wantMaxTier: config.ModelTierFlagship,
+				wantAccept:  true,
+				iterations:  1,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				caseCfg := *cfg
+				caseCfg.Specialists.TierMap = tc.tierMap
+				repo, _, opts := makeSpecTestRepo(t)
+				if err := RecordObservedSpawn(repo, cfg.Mode, ObservedSpawnEntry{
+					Timestamp:      t0.Format(time.RFC3339Nano),
+					Domain:         "architect",
+					LoadedSkill:    "architect",
+					Model:          tc.model,
+					ResolvedEffort: config.EffortHigh,
+					Harness:        tc.harness,
+				}, opts); err != nil {
+					t.Fatalf("seed spawn: %v", err)
+				}
+				for i := range tc.iterations {
+					if mapped, maxTier := modelMaxTierForEntry(tc.model, tc.harness, tc.tierMap); mapped != tc.wantMapped || maxTier != tc.wantMaxTier {
+						t.Fatalf("iter %d: modelMaxTierForEntry = (%v, %q), want (%v, %q)", i, mapped, maxTier, tc.wantMapped, tc.wantMaxTier)
+					}
+					_, err := SaveBranchSpec(ctx, repo, &caseCfg, "feat/t3-"+tc.name, md, SaveSpecOptions{
+						ModelTier:   config.ModelTierFlagship,
+						Effort:      config.EffortHigh,
+						DryRun:      true,
+						ResolveOpts: opts,
+						Now:         func() time.Time { return t0.Add(time.Second) },
+					})
+					if tc.wantAccept && err != nil {
+						t.Fatalf("iter %d: expected acceptance, got %v", i, err)
+					}
+					if !tc.wantAccept && err == nil {
+						t.Fatalf("iter %d: expected rejection", i)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("I7B_hookless_rejects_ansi_only_agent_id_and_reason", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		cfg.Mode = config.ModeProject
+		md := validArchitectSpecMarkdown("", "")
+		repo, _, opts := makeSpecTestRepo(t)
+		hooksFalse := false
+		t0 := time.Date(2026, 12, 25, 15, 0, 0, 0, time.UTC)
+
+		if _, err := SaveBranchSpec(ctx, repo, cfg, "feat/i7b-ansi", md, SaveSpecOptions{
+			AgentID:                  "\x1b[31m\x1b[0m\u202e",
+			SubagentSpawnHooksActive: &hooksFalse,
+			ResolveOpts:              opts,
+			Now:                      func() time.Time { return t0 },
+		}); err == nil || !strings.Contains(err.Error(), "--agent-id") {
+			t.Fatalf("expected ANSI-only --agent-id to fail closed, got %v", err)
+		}
+
+		if _, err := SaveBranchSpec(ctx, repo, cfg, "feat/i7b-ansi", md, SaveSpecOptions{
+			AgentID:                  "arch-valid-1",
+			SubagentSpawnHooksActive: &hooksFalse,
+			ResolveOpts:              opts,
+			Now:                      func() time.Time { return t0.Add(time.Second) },
+		}); err != nil {
+			t.Fatalf("expected v1 save with valid --agent-id to succeed, got %v", err)
+		}
+
+		if _, err := SaveBranchSpec(ctx, repo, cfg, "feat/i7b-ansi", md, SaveSpecOptions{
+			AgentID:                  "arch-valid-2",
+			Reason:                   "\x1b[32m\x1b[0m\r\n",
+			SubagentSpawnHooksActive: &hooksFalse,
+			ResolveOpts:              opts,
+			Now:                      func() time.Time { return t0.Add(2 * time.Second) },
+		}); err == nil || !strings.Contains(err.Error(), "--reason") {
+			t.Fatalf("expected ANSI-only --reason on v2 to fail closed, got %v", err)
+		}
+	})
+
+	t.Run("I7C_6_spec_validate_directory_globs_extensions_and_negation", func(t *testing.T) {
+		t.Parallel()
+		repoRoot, _, _ := makeSpecTestRepo(t)
+		minTier, minEffort := skills.DomainMinFloor("architect")
+
+		cases := []struct {
+			name        string
+			dirPath     string
+			blockedNew  []string
+			wantCheckin bool
+		}{
+			{"py_dir_glob_triggers_checkin", "gen/", []string{"gen/*.py"}, true},
+			{"ts_dir_glob_triggers_checkin", "web/components/", []string{"**/*.ts"}, true},
+			{"yml_dir_glob_triggers_checkin", "cfg/prod/", []string{"cfg/**/*.yml"}, true},
+			{"negated_py_dir_glob_allows", "gen/", []string{"gen/*.py", "!gen/*.py"}, false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				cfg, err := config.DefaultConfigForProfile("strict")
+				if err != nil {
+					t.Fatalf("DefaultConfigForProfile: %v", err)
+				}
+				cfg.Bar.BlockedNewGlobs = tc.blockedNew
+				md := validArchitectSpecMarkdown("- Edit `"+tc.dirPath+"`\n- New packages / subsystems: None\n", "")
+				res, err := ValidateArchitectSpec(repoRoot, cfg, md, ValidateSpecOptions{ModelTier: minTier, Effort: minEffort})
+				if err != nil || !res.OK {
+					t.Fatalf("ValidateArchitectSpec failed: res=%+v err=%v", res, err)
+				}
+				if res.OwnerCheckinRequired != tc.wantCheckin {
+					t.Errorf("OwnerCheckinRequired = %v (reasons=%v), want %v", res.OwnerCheckinRequired, res.OwnerCheckinReasons, tc.wantCheckin)
+				}
+			})
+		}
+	})
+
+	t.Run("I7F_4_non_bullet_col0_label_with_col0_bullets", func(t *testing.T) {
+		t.Parallel()
+		repoRoot, _, _ := makeSpecTestRepo(t)
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		minTier, minEffort := skills.DomainMinFloor("architect")
+
+		// 1. Open Decisions / Unvetted Dependencies: col-0 non-bullet + col-0 bullets (-, *, +), with & without blank line.
+		for _, tc := range []struct {
+			name        string
+			hbExtra     string
+			wantOpen    bool
+			wantCheckin bool
+		}{
+			{
+				name:        "open_decisions_col0_dash_no_blank",
+				hbExtra:     "**Open Decisions / Unvetted Dependencies:**\n- Adopt unvetted dep X\n\n- Trailing unrelated bullet\n",
+				wantOpen:    true,
+				wantCheckin: true,
+			},
+			{
+				name:        "open_decisions_col0_star_with_blank",
+				hbExtra:     "**Open Decisions / Unvetted Dependencies:**\n\n* Confirm API retention policy\n",
+				wantOpen:    true,
+				wantCheckin: true,
+			},
+			{
+				name:        "open_decisions_col0_plus_with_leading_none",
+				hbExtra:     "**Open Decisions / Unvetted Dependencies:**\n\n+ None\n+ Adopt dep Y\n",
+				wantOpen:    true,
+				wantCheckin: true,
+			},
+			{
+				name:        "open_decisions_col0_blank_then_none",
+				hbExtra:     "**Open Decisions / Unvetted Dependencies:**\n\n- None\n",
+				wantOpen:    false,
+				wantCheckin: false,
+			},
+			{
+				name:        "open_decisions_blank_then_code_fence_stops",
+				hbExtra:     "**Open Decisions / Unvetted Dependencies:**\n\n```\n- Fake decision inside code fence\n```\n",
+				wantOpen:    false,
+				wantCheckin: false,
+			},
+			{
+				name:        "open_decisions_blank_then_non_bullet_paragraph_stops",
+				hbExtra:     "**Open Decisions / Unvetted Dependencies:**\n\n  Indented paragraph is not a bullet\n",
+				wantOpen:    false,
+				wantCheckin: false,
+			},
+			{
+				name:        "open_decisions_blank_then_subsequent_label_preserved",
+				hbExtra:     "**New packages / subsystems:**\n\n**Open Decisions / Unvetted Dependencies:**\n- Need owner sign-off\n",
+				wantOpen:    true,
+				wantCheckin: true,
+			},
+			{
+				name:        "bullet_label_sibling_isolation_preserved_T2_3",
+				hbExtra:     "  - Open Decisions / Unvetted Dependencies:\n  - Sibling unrelated item\n",
+				wantOpen:    false,
+				wantCheckin: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				md := "## Component & File Map\n- Edit `internal/mdutil/mdutil.go`\n- New packages / subsystems: None\n\n" +
+					"## Interface & Invariant Contracts\n- Stable.\n\n" +
+					"## Statechart & Failure Modes\n- Stateless — N/A.\n\n" +
+					"## Sibling-Sink Inventory\n- Single file.\n\n" +
+					"## Hard-Blocker & Trust-Boundary Check\n- All Hard Blockers pass.\n" +
+					tc.hbExtra + "\n" +
+					"## Work Slices & Test Matrix\n- Run `go test ./...`.\n"
+				res, verr := ValidateArchitectSpec(repoRoot, cfg, md, ValidateSpecOptions{ModelTier: minTier, Effort: minEffort})
+				if verr != nil || !res.OK {
+					t.Fatalf("ValidateArchitectSpec failed: res=%+v err=%v", res, verr)
+				}
+				if res.HasOpenDecisions != tc.wantOpen {
+					t.Errorf("HasOpenDecisions = %v, want %v (reasons=%v)", res.HasOpenDecisions, tc.wantOpen, res.OwnerCheckinReasons)
+				}
+				if res.OwnerCheckinRequired != tc.wantCheckin {
+					t.Errorf("OwnerCheckinRequired = %v, want %v (reasons=%v)", res.OwnerCheckinRequired, tc.wantCheckin, res.OwnerCheckinReasons)
+				}
+			})
+		}
+
+		// 2. New packages / subsystems: col-0 non-bullet label + col-0 bullet (without and with blank line) vs. - None.
+		for _, tc := range []struct {
+			name        string
+			compExtra   string
+			wantCheckin bool
+		}{
+			{
+				name:        "new_packages_col0_no_blank",
+				compExtra:   "**New packages / subsystems:**\n- `internal/newpkg`\n",
+				wantCheckin: true,
+			},
+			{
+				name:        "new_packages_col0_with_blank",
+				compExtra:   "**New packages / subsystems:**\n\n- `pkg/billing`\n",
+				wantCheckin: true,
+			},
+			{
+				name:        "new_packages_col0_with_blank_none",
+				compExtra:   "**New packages / subsystems:**\n\n- None\n",
+				wantCheckin: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				md := validArchitectSpecMarkdown("- Edit `internal/mdutil/mdutil.go`\n"+tc.compExtra, "")
+				res, verr := ValidateArchitectSpec(repoRoot, cfg, md, ValidateSpecOptions{ModelTier: minTier, Effort: minEffort})
+				if verr != nil || !res.OK {
+					t.Fatalf("ValidateArchitectSpec failed: res=%+v err=%v", res, verr)
+				}
+				if res.OwnerCheckinRequired != tc.wantCheckin {
+					t.Errorf("OwnerCheckinRequired = %v, want %v (reasons=%v)", res.OwnerCheckinRequired, tc.wantCheckin, res.OwnerCheckinReasons)
+				}
+			})
+		}
+
+		// 3. Linear O(N) stress near 64 KiB cap.
+		var sb strings.Builder
+		sb.WriteString("## Hard-Blocker & Trust-Boundary Check\n")
+		for range 500 {
+			sb.WriteString("**Open Decisions / Unvetted Dependencies:**\n\n")
+		}
+		sb.WriteString("- Final item\n")
+		start := time.Now()
+		got, found := extractLabeledSectionValue(sb.String(), "open decisions / unvetted dependencies")
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("extractLabeledSectionValue stress took %v (> 2s)", elapsed)
+		}
+		if !found || got != "Final item" {
+			t.Fatalf("stress extractLabeledSectionValue = (%q, %v), want (\"Final item\", true)", got, found)
 		}
 	})
 }

@@ -591,16 +591,16 @@ var (
 	// safety guards across StewardKit's canonical languages.
 	removedSafetyGuardRules = []SecurityHunkRule{
 		secRule("removed_safety_guard", "deleted line removes os.OpenRoot containment guard", "OpenRoot", `\bos\.OpenRoot\b`),
-		secRule("removed_safety_guard", "deleted line removes EnsureContained containment guard", "EnsureContained", `\bEnsureContained\b`),
-		secRule("removed_safety_guard", "deleted line removes root-contained file I/O guard", "Root", `\b(?:OpenInRoot|OpenRegularInOpenRoot|ReadRegularUTF8In(?:Open)?Root|WriteFileAtomicInRoot)\b`),
-		secRule("removed_safety_guard", "deleted line removes symlink/junction guard", "Symlink", `\b(?:Is(?:Info)?SymlinkOrJunction|CheckSymlinks)\b`),
+		secRuleCI("removed_safety_guard", "deleted line removes path containment guard", "contain", `(?i)\b(?:ensure|assert|check|verify)_?contained(?:_?path)?\b`),
+		secRuleCI("removed_safety_guard", "deleted line removes root-contained file I/O guard", "root", `(?i)\b(?:open|read|write)[a-z0-9_]*in_?(?:open_?)?root\b`),
+		secRuleCI("removed_safety_guard", "deleted line removes symlink/junction guard", "symlink", `(?i)\b(?:is|check|reject|deny|assert|verify)[a-z0-9_]*symlinks?(?:_?or_?junction)?\b`),
 		secRuleAny("removed_safety_guard", "deleted line removes O_NOFOLLOW/reparse-point guard", []string{"O_NOFOLLOW", "FILE_FLAG_OPEN_REPARSE_POINT"}, `\b(?:O_NOFOLLOW|FILE_FLAG_OPEN_REPARSE_POINT)\b`),
-		secRule("removed_safety_guard", "deleted line removes ValidateRelPath guard", "ValidateRelPath", `\bValidateRelPath\b`),
-		secRule("removed_safety_guard", "deleted line removes ValidateGitRef guard", "ValidateGitRef", `\bValidateGitRef\b`),
-		secRule("removed_safety_guard", "deleted line removes ResolveSafeExecutable guard", "ResolveSafeExecutable", `\bResolveSafeExecutable\b`),
-		secRule("removed_safety_guard", "deleted line removes ModeExcluded fail-closed guard", "ModeExcluded", `\bModeExcluded\b`),
+		secRuleCI("removed_safety_guard", "deleted line removes relative-path validation guard", "path", `(?i)\b(?:validate|sanitize|check|verify)_?(?:rel_?|relative_?|safe_?)?path\b`),
+		secRuleCI("removed_safety_guard", "deleted line removes git-ref validation guard", "ref", `(?i)\b(?:validate|check|verify)_?git_?ref\b`),
+		secRuleCI("removed_safety_guard", "deleted line removes safe-executable resolution guard", "exec", `(?i)\b(?:resolve|validate|check|find)_?safe_?exec(?:utable)?\b`),
+		secRuleCI("removed_safety_guard", "deleted line removes fail-closed exclusion guard", "exclud", `(?i)\b(?:mode_?excluded|is_?excluded_?mode|check_?excluded)\b`),
 		secRuleCI("removed_safety_guard", "deleted line removes input validation guard", "validate", `(?i)\bvalidate_?input\b`),
-		secRule("removed_safety_guard", "deleted line removes secret redaction guard", "Redact", `\b(?:RedactSecrets(?:InText)?|RedactDocumentLine)\b`),
+		secRuleCI("removed_safety_guard", "deleted line removes secret redaction guard", "redact", `(?i)\bredact_?(?:secrets?(?:_?in_?text)?|document_?line|tokens?|credentials?|pii)\b`),
 		secRule("removed_safety_guard", "deleted line removes SetEscapeHTML encoding guard", "SetEscapeHTML", `\bSetEscapeHTML\b`),
 		secRuleCI("removed_safety_guard", "deleted line removes sanitize guard", "sanitize", `(?i)\bsanitize[A-Za-z0-9_]*\s*\(`),
 		secRule("removed_safety_guard", "deleted line removes io.LimitReader size cap guard", "LimitReader", `\bLimitReader\b`),
@@ -756,7 +756,6 @@ var (
 				{"added line matches O_NOFOLLOW", "O_NOFOLLOW", regexp.MustCompile(`\bO_NOFOLLOW\b`)},
 				{"added line matches symlink", "symlink", regexp.MustCompile(`\bsymlink(?:_to)?\b`)},
 				{"added line matches isjunction", "isjunction", regexp.MustCompile(`\bisjunction\b`)},
-				{"added line matches assert_contained_path", "assert_contained_path", regexp.MustCompile(`\bassert_contained_path\b`)},
 				{"added line matches chmod", "chmod", regexp.MustCompile(`\bchmod\b`)},
 				{"added line matches chown", "chown", regexp.MustCompile(`\bchown\b`)},
 				{"added line matches os.open", "os.open", regexp.MustCompile(`\bos\.open\b`)},
@@ -2245,7 +2244,6 @@ func detectPathReleaseCategories(relPath string) [][2]string {
 		name == "version" ||
 		name == "version.txt" ||
 		name == "version.go" ||
-		strings.HasPrefix(lowerNorm, "internal/version/") ||
 		lowerNorm == "plugin.json" ||
 		lowerNorm == ".claude-plugin/plugin.json" ||
 		lowerNorm == ".claude-plugin/marketplace.json" {

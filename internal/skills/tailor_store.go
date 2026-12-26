@@ -875,27 +875,15 @@ func ExceedsAgeDays(now, gen time.Time, maxDays int) bool {
 	return days == int64(maxDays) && (remSec > 0 || dNsec > 0)
 }
 
-// inspectStrictTierEffortFrontmatter parses the YAML frontmatter block with
+// inspectStrictTierEffortFrontmatterBody parses the YAML frontmatter block with
 // yaml.v4 to enforce Gate A's strict plain-scalar and symmetric pair rules for
 // recommended_model_tier / recommended_effort so store loading and skills validate
 // never disagree.
-func inspectStrictTierEffortFrontmatter(text string) (hasTier, hasEffort bool, errMsg string) {
-	cleaned := strings.TrimPrefix(text, "\ufeff")
-	lines := splitFrontmatterLines(cleaned)
-	if len(lines) == 0 || strings.TrimRight(lines[0], " \t") != "---" {
+func inspectStrictTierEffortFrontmatterBody(fmBody string) (hasTier, hasEffort bool, errMsg string) {
+	if strings.TrimSpace(fmBody) == "" {
 		return false, false, ""
 	}
-	endIdx := -1
-	for i := 1; i < len(lines); i++ {
-		if strings.TrimRight(lines[i], " \t") == "---" {
-			endIdx = i
-			break
-		}
-	}
-	if endIdx < 0 {
-		return false, false, ""
-	}
-	dec := yaml.NewDecoder(strings.NewReader(strings.Join(lines[1:endIdx], "\n")))
+	dec := yaml.NewDecoder(strings.NewReader(fmBody))
 	var doc yaml.Node
 	if err := dec.Decode(&doc); err != nil || doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
 		return false, false, ""
@@ -950,6 +938,10 @@ func evaluateTailoredContent(
 		return sanitizeTailoredMeta(m), freshness, sanitizeFact(reason)
 	}
 
+	_, _, _, fmBody, _, hasFM := splitYAMLFrontmatterBlock(text)
+	if !hasFM {
+		return finish(TailoredSkillMeta{}, FreshnessInvalid, "missing or malformed YAML frontmatter")
+	}
 	fm := ParseFrontmatter(text)
 	if fm == nil {
 		return finish(TailoredSkillMeta{}, FreshnessInvalid, "missing or malformed YAML frontmatter")
@@ -997,7 +989,7 @@ func evaluateTailoredContent(
 	if expectedDomain != "" && slug != expectedDomain {
 		return finish(meta, FreshnessInvalid, fmt.Sprintf("frontmatter domain %q does not match expected domain %q", prescreens.RedactSecretsInText(slug), prescreens.RedactSecretsInText(expectedDomain)))
 	}
-	if _, _, strictErr := inspectStrictTierEffortFrontmatter(text); strictErr != "" {
+	if _, _, strictErr := inspectStrictTierEffortFrontmatterBody(fmBody); strictErr != "" {
 		return finish(meta, FreshnessInvalid, strictErr)
 	}
 	minTier, minEffort := DomainMinFloor(slug)

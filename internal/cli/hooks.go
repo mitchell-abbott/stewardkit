@@ -332,49 +332,46 @@ func extractHookStdinMeta(raw []byte) hookStdinMeta {
 			probe.CamelWorkspaceRoots,
 		)
 	}
-	for _, cand := range []string{
+	if ev := firstNonEmptyTrimmedString(
 		probe.HookEventName,
 		probe.CamelHookEventName,
 		probe.Event,
 		probe.HookName,
 		probe.AgentActionName,
-	} {
-		if trimmed := strings.TrimSpace(cand); trimmed != "" {
-			probe.HookEventName = normalizeCompactStdinEvent(trimmed)
-			break
-		}
+	); ev != "" {
+		probe.HookEventName = normalizeCompactStdinEvent(ev)
 	}
-	for _, cand := range []string{
+	if sid := firstNonEmptyTrimmedString(
 		probe.SessionID,
 		probe.CamelSessionID,
 		probe.TrajectoryID,
 		probe.CamelTrajectoryID,
-	} {
-		if trimmed := strings.TrimSpace(cand); trimmed != "" {
-			probe.SessionID = trimmed
-			break
-		}
+	); sid != "" {
+		probe.SessionID = sid
 	}
-	for _, cand := range []string{
+	if cid := firstNonEmptyTrimmedString(
 		probe.ConversationID,
 		probe.CamelConversationID,
 		probe.SessionID,
-	} {
-		if trimmed := strings.TrimSpace(cand); trimmed != "" {
-			probe.ConversationID = trimmed
-			break
-		}
+	); cid != "" {
+		probe.ConversationID = cid
 	}
-	for _, cand := range []string{
+	if at := firstNonEmptyTrimmedString(
 		probe.AgentType,
 		probe.CamelAgentType,
-	} {
-		if trimmed := strings.TrimSpace(cand); trimmed != "" {
-			probe.AgentType = trimmed
-			break
-		}
+	); at != "" {
+		probe.AgentType = at
 	}
 	return probe
+}
+
+func firstNonEmptyTrimmedString(cands ...string) string {
+	for _, cand := range cands {
+		if trimmed := strings.TrimSpace(cand); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 func isTerminalReader(r io.Reader) bool {
@@ -522,9 +519,6 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 			if err != nil {
 				return a.emitError("hooks compact-reminder", err, common.asJSON)
 			}
-			if len(selectedHarnesses) == 0 && normFormat != "" && slices.Contains(config.ValidHarnesses, normFormat) {
-				selectedHarnesses = []string{normFormat}
-			}
 
 			effectiveRepo := repoFlag
 			cleanEvent := strings.TrimSpace(eventFlag)
@@ -554,6 +548,18 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 			compactFormat := normFormat
 			if compactFormat == "" && len(bytes.TrimSpace(rawStdin)) > 0 {
 				compactFormat = effectiveFormat
+			}
+			if len(selectedHarnesses) == 0 {
+				fallbackHarness := ""
+				switch {
+				case normFormat != "":
+					fallbackHarness = normFormat
+				case compactFormat != "" && compactFormat != hooks.HookFormatClaude:
+					fallbackHarness = compactFormat
+				}
+				if fallbackHarness != "" && slices.Contains(config.ValidHarnesses, fallbackHarness) {
+					selectedHarnesses = []string{fallbackHarness}
+				}
 			}
 
 			homeDir, repo, err := a.resolveOptionalRepoAndHome(cmd, args, effectiveRepo, common, "hooks compact-reminder")
@@ -609,7 +615,7 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 	cmd.Flags().StringVar(&eventFlag, "event", "", "Hook event name (PreCompact or SessionStart).")
 	cmd.Flags().StringVar(&baseFlag, "base", "", "Base git ref to check sweep receipt against (default: configured git.default_branch).")
 	cmd.Flags().StringVar(&formatFlag, "format", "", fmt.Sprintf("Hook wire format (%s; default: auto-detect from stdin).", supportedFormats))
-	cmd.Flags().StringArrayVar(&harnessFlags, "harness", nil, fmt.Sprintf("Filter rendered tier_map entries to specific harness ID(s) (%s; repeatable or comma-separated; falls back to STEWARDKIT_HARNESS).", strings.Join(config.ValidHarnesses, ", ")))
+	cmd.Flags().StringArrayVar(&harnessFlags, "harness", nil, fmt.Sprintf("Filter rendered tier_map entries to specific harness ID(s) (%s; repeatable or comma-separated; falls back to STEWARDKIT_HARNESS, explicit --format, or unambiguous auto-detected non-Claude stdin format).", strings.Join(config.ValidHarnesses, ", ")))
 	common.bind(cmd.Flags(), "Output compact-reminder payload as JSON (including hookSpecificOutput, additionalContext, and reminder_markdown).")
 	return cmd
 }

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"sort"
@@ -122,14 +123,107 @@ func coordinatorActionGuidanceCLI(profile, phase, coordModelRouting string) stri
 	}
 }
 
+func hasUserConfigVisibilityWarning(warnings []string) bool {
+	for _, w := range warnings {
+		low := strings.ToLower(w)
+		if strings.Contains(low, "user_config_masked") || strings.Contains(low, "user_config_inaccessible") {
+			return true
+		}
+	}
+	return false
+}
+
+const singleAgentSpecialistsAdvisory = "advisory in single-agent mode; specialist skills not required"
+
+type specialistPauseDomainRef struct {
+	domain       string
+	matched      bool
+	tailorReason string
+}
+
+func formatTailorRequiredDetail(
+	tailorReason, storage, tierTag, authTag, briefCommand string,
+	validationErrors []string,
+) string {
+	detail := fmt.Sprintf("%s (storage=%s)%s%s \u2014 run: %s",
+		sanitizeTerminalText(tailorReason),
+		sanitizeTerminalText(storage),
+		tierTag,
+		authTag,
+		sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(briefCommand)),
+	)
+	if len(validationErrors) > 0 {
+		detail += "; errors: " + sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(strings.Join(validationErrors, "; ")))
+	}
+	return detail
+}
+
+func formatUnmatchedDomainDetail(tailorReason, tierTag, authTag, query string) string {
+	if tailorReason != "" {
+		return fmt.Sprintf("%s%s%s (query: %s)", sanitizeTerminalText(tailorReason), tierTag, authTag, sanitizeTerminalText(query))
+	}
+	return fmt.Sprintf("unmatched%s%s (query: %s)", tierTag, authTag, sanitizeTerminalText(query))
+}
+
+func appendSpecialistPauseRow(
+	rows [][3]string,
+	pauseRequired bool,
+	orchestrationMode, tailorMissing, catalog string,
+	unmatchedDomains []string,
+	domains []specialistPauseDomainRef,
+) [][3]string {
+	if !pauseRequired {
+		return rows
+	}
+	unmatchedCSV := strings.Join(unmatchedDomains, ", ")
+	var (
+		invalidRepoDomains []string
+		otherUnmatched     []string
+	)
+	for _, d := range domains {
+		if d.tailorReason == "invalid_repo_skill" {
+			invalidRepoDomains = append(invalidRepoDomains, d.domain)
+		} else if !d.matched {
+			otherUnmatched = append(otherUnmatched, d.domain)
+		}
+	}
+	var pauseDetail string
+	switch {
+	case len(invalidRepoDomains) > 0:
+		pauseDetail = fmt.Sprintf("fail-closed invalid repo specialist(s) require owner review: %s", strings.Join(invalidRepoDomains, ", "))
+		if tailorMissing == "prompt" && len(otherUnmatched) > 0 {
+			pauseDetail += fmt.Sprintf("; tailor_missing = prompt also requires approval for: %s", strings.Join(otherUnmatched, ", "))
+		}
+	case tailorMissing == "prompt":
+		pauseDetail = fmt.Sprintf("tailor_missing = prompt requires owner approval before tailoring/binding domain(s): %s", unmatchedCSV)
+	default:
+		if orchestrationMode == "auto" {
+			pauseDetail = fmt.Sprintf(
+				"require_specialist_skills = true when delegating (not required under Phased Single-Agent Fallback) with unmatched domain(s): %s",
+				unmatchedCSV,
+			)
+		} else {
+			pauseDetail = fmt.Sprintf(
+				"require_specialist_skills = true with unmatched domain(s): %s",
+				unmatchedCSV,
+			)
+		}
+	}
+	if safeCatalog := sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(catalog)); safeCatalog != "" {
+		pauseDetail += "; recommended catalog: " + safeCatalog
+	}
+	return append(rows, [3]string{"WARN", "pause", pauseDetail})
+}
+
 func appendCoordinatorGuidanceRows(
 	rows [][3]string,
 	rec *skills.CoordinatorRecommendation,
 	profile string,
 	coordModelRouting string,
 	hasTierMap bool,
+	warnings []string,
 ) [][3]string {
-	if rec == nil {
+	if rec == nil || strings.EqualFold(strings.TrimSpace(coordModelRouting), "off") {
 		return rows
 	}
 	redRec := rec.RedactedCopy()
@@ -141,7 +235,7 @@ func appendCoordinatorGuidanceRows(
 	if action := coordinatorActionGuidanceCLI(profile, redRec.Phase, coordModelRouting); action != "" {
 		rows = append(rows, [3]string{"ACTION", "coordinator", action})
 	}
-	if !hasTierMap && len(redRec.TierMapModels) == 0 {
+	if !hasTierMap && len(redRec.TierMapModels) == 0 && !hasUserConfigVisibilityWarning(warnings) {
 		rows = append(rows, [3]string{
 			"INFO",
 			"tier_map",
@@ -194,6 +288,7 @@ func collectSimplifyCandidateFiles(rep *simplify.SimplifyReport) []string {
 }
 
 func augmentDiffRoutingWithSimplify(
+	ctx context.Context,
 	repo string,
 	cfg *config.Config,
 	changedPaths []string,
@@ -212,14 +307,19 @@ func augmentDiffRoutingWithSimplify(
 			return
 		}
 	}
+	caseInsensitive := false
+	if icRes, icErr := gitutil.RunGit(ctx, repo, "config", "--bool", "core.ignorecase"); icErr == nil && icRes.ExitCode == 0 {
+		caseInsensitive = strings.EqualFold(strings.TrimSpace(icRes.Stdout), "true")
+	}
 	rep, err := simplify.Analyze(repo, simplify.Options{
-		ScopeKind:      simplify.ScopeDiff,
-		ScopePaths:     changedPaths,
-		MinLines:       cfg.Simplify.MinLines,
-		TestMinLines:   cfg.Simplify.TestMinLines,
-		MinTokens:      cfg.Simplify.MinTokens,
-		IgnoreGlobs:    cfg.Simplify.IgnoreGlobs,
-		ExemptPatterns: cfg.Bar.ExemptReviewFiles,
+		ScopeKind:       simplify.ScopeDiff,
+		ScopePaths:      changedPaths,
+		MinLines:        cfg.Simplify.MinLines,
+		TestMinLines:    cfg.Simplify.TestMinLines,
+		MinTokens:       cfg.Simplify.MinTokens,
+		IgnoreGlobs:     cfg.Simplify.IgnoreGlobs,
+		ExemptPatterns:  cfg.Bar.ExemptReviewFiles,
+		CaseInsensitive: caseInsensitive,
 	})
 	if err != nil || rep == nil {
 		return
@@ -443,6 +543,12 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 						return a.emitError("skills match", err, common.asJSON)
 					}
 				}
+				var preCfg *config.Config
+				profile := "standard"
+				if resolvedCfg, cerr := config.ResolveWithSources(cmd.Context(), repo, config.LoadOptions{HomeDir: homeDir}); cerr == nil && resolvedCfg != nil && resolvedCfg.Config != nil {
+					preCfg = resolvedCfg.Config
+					profile = preCfg.Profile
+				}
 				res, err := skills.MatchSkillsForPresetOrDomains(cmd.Context(), repo, skills.PresetOrDomainsMatchOptions{
 					Preset:           presetFlag,
 					Domains:          requestedDomains,
@@ -450,6 +556,7 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 					HomeDir:          homeDir,
 					Limit:            skills.Int(effectiveLimit),
 					CacheDirOverride: strings.TrimSpace(cacheDirFlag),
+					Config:           preCfg,
 				})
 				if err != nil {
 					return a.emitError("skills match", err, common.asJSON)
@@ -463,10 +570,6 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 						return err
 					}
 					return pauseExitErr
-				}
-				profile := "standard"
-				if resolvedCfg, cerr := config.ResolveWithSources(cmd.Context(), repo, config.LoadOptions{HomeDir: homeDir}); cerr == nil && resolvedCfg != nil && resolvedCfg.Config != nil {
-					profile = resolvedCfg.Config.Profile
 				}
 				a.renderPresetMatchTable(res, profile)
 				return pauseExitErr
@@ -491,6 +594,7 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 					Round:                roundFlag,
 					SameSpotConflict:     sameSpotConflictFlag,
 					KeptSecurityFindings: keptSecurityFindingsFlag,
+					Config:               cfg,
 				}
 				applyChangedFlag(cmd.Flags(), "base", baseFlag, &opts.BaseRef)
 				if cfg != nil && cfg.Mode != config.ModeExcluded && strings.ToLower(strings.TrimSpace(cfg.Profile)) != "light" && findings.HasActiveLedger(cfg) {
@@ -519,6 +623,7 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 				}
 				if cfg != nil {
 					augmentDiffRoutingWithSimplify(
+						cmd.Context(),
 						repo,
 						cfg,
 						changedPaths,
@@ -548,7 +653,7 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 				}
 
 				rows := make([][3]string, 0, len(routing.Domains)+len(inventory.Warnings)+8)
-				rows = appendCoordinatorGuidanceRows(rows, routing.CoordinatorRecommendation, profile, coordModelRouting, len(routing.TierMap) > 0)
+				rows = appendCoordinatorGuidanceRows(rows, routing.CoordinatorRecommendation, profile, coordModelRouting, len(routing.TierMap) > 0, inventory.Warnings)
 				if len(routing.Domains) == 0 {
 					rows = append(rows, [3]string{"INFO", "from-diff", "no reviewable changed files found"})
 				} else {
@@ -557,7 +662,7 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 						rows = append(rows, [3]string{
 							"INFO",
 							"specialists",
-							"advisory in single-agent mode; specialist skills not required",
+							singleAgentSpecialistsAdvisory,
 						})
 					}
 					for _, dom := range routing.Domains {
@@ -599,67 +704,35 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 								status = "INFO"
 							}
 							tr := tailorByDomain[dom.Domain]
-							detail := fmt.Sprintf("%s (storage=%s)%s \u2014 run: %s",
-								sanitizeTerminalText(dom.TailorReason),
-								sanitizeTerminalText(tr.Storage),
-								tierTag,
-								sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(tr.BriefCommand)),
-							)
-							if len(tr.ValidationErrors) > 0 {
-								detail += "; errors: " + sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(strings.Join(tr.ValidationErrors, "; ")))
-							}
+							detail := formatTailorRequiredDetail(dom.TailorReason, tr.Storage, tierTag, "", tr.BriefCommand, tr.ValidationErrors)
 							rows = append(rows, [3]string{status, dom.Domain, detail})
 						default:
 							status := "WARN"
 							if isSingleAgent {
 								status = "INFO"
 							}
-							detail := fmt.Sprintf("unmatched%s (query: %s)", tierTag, sanitizeTerminalText(dom.Query))
-							if dom.TailorReason != "" {
-								detail = fmt.Sprintf("%s%s (query: %s)", sanitizeTerminalText(dom.TailorReason), tierTag, sanitizeTerminalText(dom.Query))
-							}
+							detail := formatUnmatchedDomainDetail(dom.TailorReason, tierTag, "", dom.Query)
 							rows = append(rows, [3]string{status, dom.Domain, detail})
 						}
 					}
 					if routing.PauseRequired && !isSingleAgent {
-						unmatchedCSV := strings.Join(routing.UnmatchedDomains, ", ")
-						var (
-							invalidRepoDomains []string
-							otherUnmatched     []string
+						pauseRefs := make([]specialistPauseDomainRef, len(routing.Domains))
+						for i, d := range routing.Domains {
+							pauseRefs[i] = specialistPauseDomainRef{
+								domain:       d.Domain,
+								matched:      d.Matched,
+								tailorReason: d.TailorReason,
+							}
+						}
+						rows = appendSpecialistPauseRow(
+							rows,
+							routing.PauseRequired,
+							routing.OrchestrationMode,
+							routing.TailorMissing,
+							routing.RecommendedSpecialistCatalog,
+							routing.UnmatchedDomains,
+							pauseRefs,
 						)
-						for _, d := range routing.Domains {
-							if d.TailorReason == "invalid_repo_skill" {
-								invalidRepoDomains = append(invalidRepoDomains, d.Domain)
-							} else if !d.Matched {
-								otherUnmatched = append(otherUnmatched, d.Domain)
-							}
-						}
-						var pauseDetail string
-						switch {
-						case len(invalidRepoDomains) > 0:
-							pauseDetail = fmt.Sprintf("fail-closed invalid repo specialist(s) require owner review: %s", strings.Join(invalidRepoDomains, ", "))
-							if routing.TailorMissing == "prompt" && len(otherUnmatched) > 0 {
-								pauseDetail += fmt.Sprintf("; tailor_missing = prompt also requires approval for: %s", strings.Join(otherUnmatched, ", "))
-							}
-						case routing.TailorMissing == "prompt":
-							pauseDetail = fmt.Sprintf("tailor_missing = prompt requires owner approval before tailoring/binding domain(s): %s", unmatchedCSV)
-						default:
-							if routing.OrchestrationMode == "auto" {
-								pauseDetail = fmt.Sprintf(
-									"require_specialist_skills = true when delegating (not required under Phased Single-Agent Fallback) with unmatched domain(s): %s",
-									unmatchedCSV,
-								)
-							} else {
-								pauseDetail = fmt.Sprintf(
-									"require_specialist_skills = true with unmatched domain(s): %s",
-									unmatchedCSV,
-								)
-							}
-						}
-						if catalog := sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(routing.RecommendedSpecialistCatalog)); catalog != "" {
-							pauseDetail += "; recommended catalog: " + catalog
-						}
-						rows = append(rows, [3]string{"WARN", "pause", pauseDetail})
 					}
 				}
 				rows = appendSkillWarningRows(rows, inventory.Warnings)
@@ -735,7 +808,7 @@ func (a *App) renderPresetMatchTable(res skills.PresetMatchResult, profile strin
 			sanitizeTerminalText(red.PresetDescription),
 		})
 	}
-	rows = appendCoordinatorGuidanceRows(rows, red.CoordinatorRecommendation, profile, red.CoordinatorModelRouting, len(red.TierMap) > 0)
+	rows = appendCoordinatorGuidanceRows(rows, red.CoordinatorRecommendation, profile, red.CoordinatorModelRouting, len(red.TierMap) > 0, red.Warnings)
 	for _, ph := range red.Phases {
 		rows = append(rows, [3]string{
 			"PHASE",
@@ -807,13 +880,7 @@ func (a *App) renderPresetMatchTable(res skills.PresetMatchResult, profile strin
 			rows = append(rows, [3]string{
 				st,
 				dom.Domain,
-				fmt.Sprintf("%s (storage=%s)%s%s \u2014 run: %s",
-					sanitizeTerminalText(dom.TailorReason),
-					sanitizeTerminalText(tr.Storage),
-					tierTag,
-					authTag,
-					sanitizeTerminalText(tr.BriefCommand),
-				),
+				formatTailorRequiredDetail(dom.TailorReason, tr.Storage, tierTag, authTag, tr.BriefCommand, tr.ValidationErrors),
 			})
 		default:
 			st := "WARN"
@@ -823,12 +890,33 @@ func (a *App) renderPresetMatchTable(res skills.PresetMatchResult, profile strin
 			rows = append(rows, [3]string{
 				st,
 				dom.Domain,
-				fmt.Sprintf("unmatched%s%s (query: %s)", tierTag, authTag, sanitizeTerminalText(dom.Query)),
+				formatUnmatchedDomainDetail(dom.TailorReason, tierTag, authTag, dom.Query),
 			})
 		}
 	}
+	if red.PauseRequired && !isSingleAgent {
+		pauseRefs := make([]specialistPauseDomainRef, len(red.Domains))
+		for i, d := range red.Domains {
+			pauseRefs[i] = specialistPauseDomainRef{
+				domain:       d.Domain,
+				matched:      d.Matched,
+				tailorReason: d.TailorReason,
+			}
+		}
+		rows = appendSpecialistPauseRow(
+			rows,
+			red.PauseRequired,
+			red.OrchestrationMode,
+			red.TailorMissing,
+			red.RecommendedSpecialistCatalog,
+			red.UnmatchedDomains,
+			pauseRefs,
+		)
+	}
 	if red.SingleAgentNotes != "" {
 		rows = append(rows, [3]string{"INFO", "single_agent", sanitizeTerminalText(red.SingleAgentNotes)})
+	} else if isSingleAgent {
+		rows = append(rows, [3]string{"INFO", "specialists", singleAgentSpecialistsAdvisory})
 	}
 	rows = appendSkillWarningRows(rows, red.Warnings)
 	printTable(a.Stdout, rows)

@@ -9,11 +9,11 @@ Milestones, sequencing, and scope below reflect our current direction and may ev
 
 ## Upcoming — `v2.1.0`
 
-### 37-Domain SDLC Specialists, Model/Effort Tier Routing, & `/swarm` Playbooks *(merged to `release/next`)*
+### 38-Domain SDLC Specialists, Model/Effort Tier Routing, & `/swarm` Playbooks *(merged to `release/next`)*
 
-Expanded specialist routing across the full software development lifecycle with configurable 4-tier model and 4-level effort recommendations, personal and local multi-vendor `tier_map` overrides, tailored `coordinator` guidance, seven named `/swarm` SDLC presets, and conditional `verifier` and `release-manager` sweep gates.
+Expanded specialist routing across the full software development lifecycle (including the on-demand `auditor` role) with configurable 4-tier model and 4-level effort recommendations, personal and local multi-vendor `tier_map` overrides, tailored `coordinator` guidance, seven named `/swarm` SDLC presets, and conditional `verifier` and `release-manager` sweep gates.
 
-### Architect-First Planning & Design Workflow *(planned for `v2.1.0`)*
+### Architect-First Planning & Design Workflow *(merged to `release/next`)*
 
 Structured upfront design, invariant modeling, and architecture review before implementation begins—helping teams catch boundary and design flaws early while keeping diffs smaller and easier to verify.
 

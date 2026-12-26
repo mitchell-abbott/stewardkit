@@ -724,7 +724,6 @@ func SyncRepoSpecialistsMetadata(ctx context.Context, opts SyncMetadataOptions) 
 		allPlanned = append(allPlanned, item)
 		if len(item.floorBumps) > 0 {
 			res.FloorBumps = append(res.FloorBumps, item.floorBumps...)
-			res.Warnings = append(res.Warnings, item.floorBumps...)
 		}
 		if item.changed {
 			res.UpdatedFiles = append(res.UpdatedFiles, item.relPath)

@@ -1550,8 +1550,8 @@ func parseMarkdownTailoredBody(bodyLines []string) parsedMarkdownBody {
 	return res
 }
 
-// concreteVendorModelTokens is the closed list of concrete vendor model names
-// banned from committed/tailored SKILL.md Markdown bodies (Spec §1/§2).
+// concreteVendorModelTokens is the closed list of space-normalized concrete vendor
+// model names banned from committed/tailored SKILL.md Markdown bodies and frontmatter.
 var concreteVendorModelTokens = []string{
 	"gemini neon",
 	"gemini helium",
@@ -1561,9 +1561,36 @@ var concreteVendorModelTokens = []string{
 	"claude sonnet",
 	"claude haiku",
 	"claude fable",
-	"gpt-5",
-	"gpt-4",
-	"o3-pro",
+	"claude mythos",
+	"gpt 5",
+	"gpt 4",
+	"o3 pro",
+}
+
+// normalizeVendorModelScanText lowercases s, maps ASCII '-' and '_' to ' ', and
+// collapses consecutive space/tab runs into a single ' ' (preserving '\n') in O(N).
+func normalizeVendorModelScanText(s string) string {
+	lower := strings.ToLower(s)
+	var b strings.Builder
+	b.Grow(len(lower))
+	prevSpace := false
+	for i := 0; i < len(lower); i++ {
+		c := lower[i]
+		switch c {
+		case '-', '_', ' ', '\t':
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+		case '\n':
+			b.WriteByte('\n')
+			prevSpace = false
+		default:
+			b.WriteByte(c)
+			prevSpace = false
+		}
+	}
+	return b.String()
 }
 
 func validateNoVendorModelNamesInBody(
@@ -1574,18 +1601,18 @@ func validateNoVendorModelNamesInBody(
 	if len(bodyLines) == 0 && len(fmValues) == 0 {
 		return
 	}
-	lowerBody := ""
+	normBody := ""
 	if len(bodyLines) > 0 {
-		lowerBody = strings.ToLower(strings.Join(bodyLines, "\n"))
+		normBody = normalizeVendorModelScanText(strings.Join(bodyLines, "\n"))
 	}
-	lowerFM := make([]string, 0, len(fmValues))
+	normFM := make([]string, 0, len(fmValues))
 	for _, v := range fmValues {
 		if strings.TrimSpace(v) != "" {
-			lowerFM = append(lowerFM, strings.ToLower(v))
+			normFM = append(normFM, normalizeVendorModelScanText(v))
 		}
 	}
 	for _, tok := range concreteVendorModelTokens {
-		if lowerBody != "" && containsTokenFold(lowerBody, tok) {
+		if normBody != "" && containsTokenFold(normBody, tok) {
 			addErr(
 				"vendor_model_name",
 				"",
@@ -1593,7 +1620,7 @@ func validateNoVendorModelNamesInBody(
 			)
 			continue
 		}
-		for _, val := range lowerFM {
+		for _, val := range normFM {
 			if containsTokenFold(val, tok) {
 				addErr(
 					"vendor_model_name",

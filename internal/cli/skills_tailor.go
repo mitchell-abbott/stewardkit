@@ -19,10 +19,11 @@ import (
 )
 
 type blueprintsPresetsJSONPayload struct {
-	OK      bool                 `json:"ok"`
-	Mode    string               `json:"mode"`
-	Count   int                  `json:"count"`
-	Presets []skills.SwarmPreset `json:"presets"`
+	OK       bool                 `json:"ok"`
+	Mode     string               `json:"mode"`
+	Count    int                  `json:"count"`
+	Presets  []skills.SwarmPreset `json:"presets"`
+	Warnings []string             `json:"warnings"`
 }
 
 func (a *App) newSkillsBlueprintsCommand() *cobra.Command {
@@ -49,20 +50,25 @@ func (a *App) newSkillsBlueprintsCommand() *cobra.Command {
 					return a.emitError("skills blueprints", err, common.asJSON)
 				}
 				presets := skills.CanonicalSwarmPresets()
+				warnings := prescreens.RedactStringSlice(mergeUniqueStrings(cfg.ConfigWarnings, nil))
 				if common.asJSON {
 					return a.emitCommandJSON("skills blueprints", blueprintsPresetsJSONPayload{
-						OK:      true,
-						Mode:    cfg.Mode,
-						Count:   len(presets),
-						Presets: presets,
+						OK:       true,
+						Mode:     cfg.Mode,
+						Count:    len(presets),
+						Presets:  presets,
+						Warnings: warnings,
 					})
 				}
-				rows := make([][3]string, 0, len(presets)+1)
+				rows := make([][3]string, 0, len(presets)+len(warnings)+1)
 				for _, p := range presets {
 					detail := fmt.Sprintf("%s | domains: %s", sanitizeTerminalText(p.Description), strings.Join(p.Domains, ", "))
 					rows = append(rows, [3]string{"PRESET", p.Name, detail})
 				}
 				rows = append(rows, [3]string{"INFO", "summary", fmt.Sprintf("%d /swarm preset(s)", len(presets))})
+				for _, w := range warnings {
+					rows = append(rows, [3]string{"WARN", "warning", sanitizeTerminalText(w)})
+				}
 				printTable(a.Stdout, rows)
 				return nil
 			}

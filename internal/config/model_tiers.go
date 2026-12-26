@@ -475,14 +475,21 @@ func ValidateTierMapModels(values []string, fieldName string) ([]string, error) 
 	cleaned := make([]string, 0, len(values))
 	seen := make(map[string]bool, len(values))
 	for i, raw := range values {
-		safeRaw := prescreens.RedactSecretsInText(raw)
+		if !utf8.ValidString(raw) {
+			return nil, newConfigError(
+				"%s[%d] must be valid UTF-8 (got %q)",
+				fieldName,
+				i,
+				prescreens.RedactSecretsInText(raw),
+			)
+		}
 		for _, r := range raw {
 			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) || !unicode.IsPrint(r) {
 				return nil, newConfigError(
 					"%s[%d] must be a printable single-line string without control or Unicode BiDi characters (got %q)",
 					fieldName,
 					i,
-					safeRaw,
+					prescreens.RedactSecretsInText(raw),
 				)
 			}
 		}
@@ -607,9 +614,8 @@ func ParseTierMapRaw(raw any) (map[string]HarnessTierMap, error) {
 			}
 		}
 
-		if err := hm.Validate(h); err != nil {
-			return nil, err
-		}
+		// All tier lists, domain counts, domain keys, and domain model lists were
+		// already validated above; skip redundant hm.Validate(h).
 		if !hm.IsEmpty() {
 			out[h] = hm
 		}

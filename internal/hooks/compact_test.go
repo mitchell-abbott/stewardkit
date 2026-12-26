@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
+	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
 
@@ -525,6 +527,49 @@ func TestHooksCompactReminderHardeningRegressions(t *testing.T) {
 			t.Fatalf("BuildCompactReminder(global git repo) expected non-empty reminder, got %+v", gitRem)
 		}
 	})
+
+	t.Run("I7D_2_collectCompactUserConfigWarnings_temp_xdg_and_dedup", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		xdgTmp, err := os.MkdirTemp("", "stewardkit-xdg-i7d2-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(xdgTmp) })
+
+		opts := CompactReminderOptions{
+			HomeDir:  tmpHome,
+			Platform: "linux",
+			Env: map[string]string{
+				"HOME":            tmpHome,
+				"XDG_CONFIG_HOME": xdgTmp,
+			},
+		}
+
+		// 1. Temp XDG without config.toml and no prior diagnostic -> emits user_config_masked.
+		gotAbsent := collectCompactUserConfigWarnings(&config.Config{}, opts)
+		if len(gotAbsent) != 1 || !strings.Contains(gotAbsent[0], "user_config_masked") {
+			t.Fatalf("temp XDG without config.toml = %v, want single user_config_masked", gotAbsent)
+		}
+
+		// 2. user_config_inaccessible already present -> preserves it without adding duplicate user_config_masked.
+		inaccWarn := "user_config_inaccessible: permission denied reading stewardkit/config.toml"
+		gotInacc := collectCompactUserConfigWarnings(&config.Config{
+			ConfigWarnings: []string{inaccWarn},
+		}, opts)
+		if len(gotInacc) != 1 || gotInacc[0] != inaccWarn {
+			t.Fatalf("with user_config_inaccessible = %v, want [%q]", gotInacc, inaccWarn)
+		}
+
+		// 3. Temp XDG WITH existing config.toml (and cfg.UserConfigPath set or unset) -> returns empty.
+		ucPath := filepath.Join(xdgTmp, "stewardkit", config.UserConfigFilename)
+		writeTestFile(t, ucPath, "[stewardkit]\nschema_version = 1\n", 0o600)
+		if gotExists := collectCompactUserConfigWarnings(&config.Config{}, opts); len(gotExists) != 0 {
+			t.Fatalf("temp XDG with existing config.toml = %v, want empty", gotExists)
+		}
+		if gotLoaded := collectCompactUserConfigWarnings(&config.Config{UserConfigPath: ucPath}, opts); len(gotLoaded) != 0 {
+			t.Fatalf("with cfg.UserConfigPath set = %v, want empty", gotLoaded)
+		}
+	})
 }
 
 func TestCompactReminderModelRoutingCoordinatorAndHarnessFilter(t *testing.T) {
@@ -971,20 +1016,22 @@ flagship = "opus"
 		}
 
 		// 1b. Canonicalized macOS /private/tmp/... XDG_CONFIG_HOME also triggers user_config_masked.
-		resPrivTmp, err := BuildCompactReminder(ctx, mRepo, CompactReminderOptions{
-			Event:    GuardEventSessionStart,
-			HomeDir:  mHome,
-			Env:      map[string]string{"HOME": mHome, "XDG_CONFIG_HOME": "/private/tmp/stewardkit-nonexistent-xdg"},
-			Platform: "darwin",
-		})
-		if err != nil {
-			t.Fatalf("BuildCompactReminder(private/tmp): %v", err)
-		}
-		if !strings.Contains(resPrivTmp.ReminderMarkdown, "user_config_masked") {
-			t.Errorf("expected user_config_masked for /private/tmp XDG_CONFIG_HOME:\n%s", resPrivTmp.ReminderMarkdown)
-		}
-		if strings.Contains(resPrivTmp.ReminderMarkdown, mHome) || strings.Contains(resPrivTmp.AdditionalContext, mHome) {
-			t.Errorf("user_config_masked warning (/private/tmp path) must not leak raw HOME path %q:\n%s", mHome, resPrivTmp.ReminderMarkdown)
+		if runtime.GOOS != "windows" {
+			resPrivTmp, err := BuildCompactReminder(ctx, mRepo, CompactReminderOptions{
+				Event:    GuardEventSessionStart,
+				HomeDir:  mHome,
+				Env:      map[string]string{"HOME": mHome, "XDG_CONFIG_HOME": "/private/tmp/stewardkit-nonexistent-xdg"},
+				Platform: "darwin",
+			})
+			if err != nil {
+				t.Fatalf("BuildCompactReminder(private/tmp): %v", err)
+			}
+			if !strings.Contains(resPrivTmp.ReminderMarkdown, "user_config_masked") {
+				t.Errorf("expected user_config_masked for /private/tmp XDG_CONFIG_HOME:\n%s", resPrivTmp.ReminderMarkdown)
+			}
+			if strings.Contains(resPrivTmp.ReminderMarkdown, mHome) || strings.Contains(resPrivTmp.AdditionalContext, mHome) {
+				t.Errorf("user_config_masked warning (/private/tmp path) must not leak raw HOME path %q:\n%s", mHome, resPrivTmp.ReminderMarkdown)
+			}
 		}
 
 		// 1c. Pre-loaded opts.Config fallback path in collectCompactUserConfigWarnings also
@@ -1325,10 +1372,18 @@ func TestCompactReminder_CoordinatorModelRoutingActionMatrix(t *testing.T) {
 			if err != nil {
 				t.Fatalf("BuildCompactReminder(%s/%s): %v", tc.routing, tc.profile, err)
 			}
-			hasAction := strings.Contains(res.ReminderMarkdown, "**Coordinator Action:**")
 			if tc.wantOmit {
-				if hasAction {
-					t.Errorf("%s/%s: expected Coordinator Action to be omitted:\n%s", tc.routing, tc.profile, res.ReminderMarkdown)
+				if res.CoordinatorRecommendation != nil {
+					t.Errorf("%s/%s: expected CoordinatorRecommendation == nil, got %+v", tc.routing, tc.profile, res.CoordinatorRecommendation)
+				}
+				for _, bad := range []string{
+					"**Coordinator Recommendation:**",
+					"**Coordinator Tier Map Models:**",
+					"**Coordinator Action:**",
+				} {
+					if strings.Contains(res.ReminderMarkdown, bad) {
+						t.Errorf("%s/%s: expected %q to be omitted:\n%s", tc.routing, tc.profile, bad, res.ReminderMarkdown)
+					}
 				}
 				return
 			}
@@ -1344,6 +1399,113 @@ func TestCompactReminder_CoordinatorModelRoutingActionMatrix(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("I7E_2_CoordinatorModelRoutingOffPreservesHardBan4CitationAndTierMap", func(t *testing.T) {
+		toml := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1) +
+			"\n[stewardkit.specialists]\ncoordinator_model_routing = \"off\"\n"
+		repo, home, env := initTestGitRepo(t, toml)
+		writeTestFile(t, filepath.Join(repo, ".stewardkit", "specialists", "coordinator", "SKILL.md"),
+			makeValidGuardSpecialistSkill("coordinator", "stewardkit-tailored-coordinator", "flagship", "high"), 0o644)
+		ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.UserConfigPath: %v", err)
+		}
+		writeTestFile(t, ucPath, `[stewardkit]
+schema_version = 1
+[stewardkit.specialists.tier_map.claude]
+lightweight = ["haiku"]
+standard = ["sonnet"]
+frontier = ["opus"]
+flagship = ["opus-max"]
+`, 0o644)
+
+		res, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+			Event:   GuardEventSessionStart,
+			Format:  HookFormatClaude,
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder: %v", err)
+		}
+		if res.CoordinatorRecommendation != nil {
+			t.Fatalf("CoordinatorRecommendation = %+v, want nil", res.CoordinatorRecommendation)
+		}
+		rawJSON, err := json.Marshal(res)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		if strings.Contains(string(rawJSON), `"coordinator_recommendation"`) {
+			t.Fatalf("JSON unexpectedly included coordinator_recommendation: %s", rawJSON)
+		}
+		for _, bad := range []string{
+			"**Coordinator Recommendation:**",
+			"**Coordinator Tier Map Models:**",
+			"**Coordinator Action:**",
+		} {
+			if strings.Contains(res.ReminderMarkdown, bad) {
+				t.Errorf("ReminderMarkdown unexpectedly contained %q:\n%s", bad, res.ReminderMarkdown)
+			}
+		}
+		wantCoordPath := ".stewardkit/specialists/coordinator/SKILL.md"
+		wantCiteLine := "- **Coordinator Skill:** `" + wantCoordPath + "` — re-cite `Loaded skill: stewardkit-tailored-coordinator (" + wantCoordPath + ") [tailored]`"
+		if !strings.Contains(res.ReminderMarkdown, wantCiteLine) {
+			t.Errorf("missing Hard Ban #4 Coordinator Skill citation line:\nwant: %s\ngot:\n%s", wantCiteLine, res.ReminderMarkdown)
+		}
+		foundCoordRead := false
+		for _, p := range res.RequiredReads {
+			if p == wantCoordPath {
+				foundCoordRead = true
+				break
+			}
+		}
+		if !foundCoordRead {
+			t.Errorf("RequiredReads %v missing coordinator SKILL.md %q", res.RequiredReads, wantCoordPath)
+		}
+		if !strings.Contains(res.ReminderMarkdown, "- **Tier Map (`claude`):**") {
+			t.Errorf("ReminderMarkdown missing worker Tier Map (`claude`):\n%s", res.ReminderMarkdown)
+		}
+		_, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, config.ModeProject, time.Now().UTC(), config.ResolveOptions{HomeDir: home, Env: env})
+		if err != nil || active {
+			t.Fatalf("expected no active coordinator ack latch when off, got active=%v err=%v", active, err)
+		}
+
+		// Direct formatter call with "off" + non-nil recommendation still suppresses recommendation/action
+		// while falling back to recommendation.Binding for Hard Ban #4 citation.
+		directMD := formatCompactReminderMarkdown(&CompactReminderResult{
+			Event:                   GuardEventSessionStart,
+			Mode:                    config.ModeProject,
+			Profile:                 "strict",
+			OrchestrationMode:       "subagents",
+			CoordinatorModelRouting: "off",
+			CoordinatorSkillPath:    wantCoordPath,
+			CoordinatorRecommendation: &skills.CoordinatorRecommendation{
+				Phase:  "escalated",
+				Tier:   config.ModelTierFlagship,
+				Effort: config.EffortHigh,
+				Reason: "should not render",
+				Binding: &skills.DomainSkillMatchJSON{
+					TailoredSkill: &skills.TailoredSkillBinding{
+						Name: "stewardkit-tailored-coordinator",
+						Path: wantCoordPath,
+					},
+				},
+			},
+		}, nil)
+		for _, bad := range []string{
+			"**Coordinator Recommendation:**",
+			"**Coordinator Tier Map Models:**",
+			"**Coordinator Action:**",
+			"should not render",
+		} {
+			if strings.Contains(directMD, bad) {
+				t.Errorf("direct formatCompactReminderMarkdown unexpectedly contained %q:\n%s", bad, directMD)
+			}
+		}
+		if !strings.Contains(directMD, wantCiteLine) {
+			t.Errorf("direct formatCompactReminderMarkdown missing fallback citation:\nwant: %s\ngot:\n%s", wantCiteLine, directMD)
+		}
+	})
 }
 
 func TestBuildCompactReminder_KeptSecurityFindingsEscalation(t *testing.T) {
@@ -1782,6 +1944,150 @@ func TestBuildCompactReminder_ArchitectSpecReinjection(t *testing.T) {
 		}
 		if exclRem.Mode != config.ModeExcluded || exclRem.ArchitectSpec != nil || exclRem.ReminderMarkdown != "" {
 			t.Errorf("ModeExcluded should return empty silently, got %+v", exclRem)
+		}
+	})
+
+	t.Run("I7B_7_IsLeadStopCapableFormat_I7B_12_hint_and_I7B_19_five_hard_bans", func(t *testing.T) {
+		t.Parallel()
+		wantLeadStop := map[string]bool{
+			"antigravity": true,
+			"codex":       true,
+			"copilot":     true,
+			"junie":       true,
+			"qwen":        true,
+			"cursor":      true,
+			"windsurf":    true,
+			"factory":     true,
+		}
+		for _, capEntry := range HarnessHookRegistry() {
+			if capEntry.Status != HarnessHookSupported {
+				continue
+			}
+			got := IsLeadStopCapableFormat(capEntry.WireFormat)
+			if got != wantLeadStop[capEntry.ID] {
+				t.Errorf("IsLeadStopCapableFormat(%q / %s) = %v, want %v", capEntry.WireFormat, capEntry.ID, got, wantLeadStop[capEntry.ID])
+			}
+		}
+		md := formatCompactReminderMarkdown(&CompactReminderResult{
+			OK:                      true,
+			Mode:                    config.ModeProject,
+			Event:                   GuardEventSessionStart,
+			Profile:                 "strict",
+			OrchestrationMode:       "subagents",
+			ModelRouting:            "recommended",
+			CoordinatorModelRouting: "advisory",
+		}, nil)
+		for _, want := range []string{
+			"5. **Whole-class sibling sweep:**",
+			"### Standing Guardrails",
+			"require_specialist_skills = true",
+			"stewardkit user-config init",
+		} {
+			if !strings.Contains(md, want) {
+				t.Errorf("compact reminder missing %q:\n%s", want, md)
+			}
+		}
+		if strings.Contains(md, "\n6. **") {
+			t.Errorf("expected exactly 5 numbered Hard Bans, found item 6:\n%s", md)
+		}
+		if !strings.Contains(md, "(pausing and verifying when `Coordinator Action` above requires it)") {
+			t.Errorf("expected I7C-14 aligned Zero-Memory Delegation wording:\n%s", md)
+		}
+
+		// I7C-3: verify syncCoordinatorAckLatch persists Format on Stop-capable harnesses.
+		repo, home, env := initTestGitRepo(t, strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1)+"\n[stewardkit.specialists]\ncoordinator_model_routing = \"advisory\"\n")
+		ctx := context.Background()
+		if _, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+			Event:     GuardEventSessionStart,
+			Format:    HookFormatAntigravity,
+			SessionID: "fmt-sess-1",
+			HomeDir:   home,
+			Env:       env,
+		}); err != nil {
+			t.Fatalf("BuildCompactReminder(antigravity): %v", err)
+		}
+		pending, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, config.ModeProject, time.Now().UTC(), config.ResolveOptions{HomeDir: home, Env: env})
+		if err != nil || !active || pending == nil {
+			t.Fatalf("expected active CoordinatorAckPending, got (pending=%+v active=%v err=%v)", pending, active, err)
+		}
+		if pending.Format != HookFormatAntigravity {
+			t.Errorf("pending.Format = %q, want %q", pending.Format, HookFormatAntigravity)
+		}
+	})
+
+	t.Run("I7H_1_DetachedHEADSkipsBranchSpecAndFindingsLookup", func(t *testing.T) {
+		ctx := context.Background()
+		tomlCfg := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1) +
+			"\n[stewardkit.docs]\nfindings = \"docs/findings\"\n" +
+			"\n[stewardkit.specialists]\narchitect_handoff = \"auto\"\n"
+		repo, home, env := initTestGitRepo(t, tomlCfg)
+		// Create a second commit so we can detach HEAD cleanly.
+		writeTestFile(t, filepath.Join(repo, "file.txt"), "hello\n", 0o644)
+		runTestGit(t, repo, "add", "file.txt")
+		runTestGit(t, repo, "commit", "-m", "chore: seed commit")
+		runTestGit(t, repo, "checkout", "--detach", "HEAD")
+
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		// Seed a literal "HEAD" branch spec in the external store to prove detached HEAD never probes it.
+		nowFn := func() time.Time { return time.Date(2026, 12, 26, 7, 15, 0, 0, time.UTC) }
+		if err := sweepreceipt.RecordObservedSpawn(repo, cfg.Mode, sweepreceipt.ObservedSpawnEntry{
+			Timestamp:      nowFn().UTC().Format(time.RFC3339Nano),
+			Domain:         "architect",
+			Model:          "opus-high",
+			ResolvedTier:   config.ModelTierFlagship,
+			ResolvedEffort: config.EffortHigh,
+		}, config.ResolveOptions{HomeDir: home, Env: env}); err != nil {
+			t.Fatalf("RecordObservedSpawn(architect): %v", err)
+		}
+		if _, err := sweepreceipt.SaveBranchSpec(ctx, repo, cfg, "HEAD", sampleValidCompactArchitectSpec, sweepreceipt.SaveSpecOptions{
+			ResolveOpts: config.ResolveOptions{HomeDir: home, Env: env},
+			Now:         nowFn,
+		}); err != nil {
+			t.Fatalf("SaveBranchSpec(HEAD): %v", err)
+		}
+		// In per-branch directory mode (docs.findings = "docs/findings"), seed docs/findings/head.md
+		// to prove detached HEAD leaves listOpts.Branch nil and never loads a literal "HEAD" branch ledger.
+		writeTestFile(t, filepath.Join(repo, "docs", "findings", "head.md"), "# Findings & Sweep Log\n\n## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n| `F-HEAD` | Keep | Bar #1 | Open | bogus head finding |\n", 0o644)
+
+		res, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+			Event:   GuardEventSessionStart,
+			Format:  HookFormatClaude,
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder(detached HEAD): %v", err)
+		}
+		if res.ArchitectSpec != nil {
+			t.Fatalf("expected res.ArchitectSpec == nil on detached HEAD, got %+v", res.ArchitectSpec)
+		}
+		rawJSON, err := json.Marshal(res)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		if strings.Contains(string(rawJSON), `"architect_spec"`) {
+			t.Fatalf("JSON unexpectedly included architect_spec on detached HEAD: %s", rawJSON)
+		}
+		if !strings.Contains(res.ReminderMarkdown, "- **Git State:** branch `(detached)` @ ") {
+			t.Errorf("expected detached Git State line, got:\n%s", res.ReminderMarkdown)
+		}
+		if strings.Contains(res.ReminderMarkdown, "- **Git State:** branch `HEAD` @ ") {
+			t.Errorf("Git State line should not render literal branch `HEAD`:\n%s", res.ReminderMarkdown)
+		}
+		for _, bad := range []string{
+			"**Architect Spec:**",
+			"WARNING (Architect Spec)",
+			"stewardkit spec save",
+		} {
+			if strings.Contains(res.ReminderMarkdown, bad) {
+				t.Errorf("detached HEAD markdown unexpectedly contained %q:\n%s", bad, res.ReminderMarkdown)
+			}
+		}
+		if res.OpenFindingsCount != 0 {
+			t.Errorf("expected OpenFindingsCount == 0 on detached HEAD (must not load docs/findings/head.md), got %d", res.OpenFindingsCount)
 		}
 	})
 }

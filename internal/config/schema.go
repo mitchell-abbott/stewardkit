@@ -399,11 +399,11 @@ func (e *ConfigError) Unwrap() error {
 }
 
 func newConfigError(format string, args ...any) error {
-	return &ConfigError{Msg: fmt.Sprintf(format, args...)}
+	return &ConfigError{Msg: prescreens.RedactSecretsInText(fmt.Sprintf(format, args...))}
 }
 
 func wrapConfigError(err error, format string, args ...any) error {
-	return &ConfigError{Msg: fmt.Sprintf(format, args...), Err: err}
+	return &ConfigError{Msg: prescreens.RedactSecretsInText(fmt.Sprintf(format, args...)), Err: err}
 }
 
 // GitConfig represents [stewardkit.git].
@@ -1963,6 +1963,7 @@ func (u *UserConfig) FlatItems() []KeyValue {
 		"min_match_score",
 		"ttl_days",
 		"installed_stale_days",
+		"architect_handoff",
 		"model_routing",
 		"coordinator_model_routing",
 		"tier_map",

@@ -7,8 +7,8 @@ recommended_model_tier: frontier
 recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "a31b2c2a440d4b9ab86c53532c2d7ea98941e4ed94cc0e56d9438bcb517ae917"
-generated_at: "2026-12-25T22:05:00Z"
+rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
+generated_at: "2026-12-26T10:52:00Z"
 ---
 
 # Independent Systems & Conformance Auditor Specialist (`auditor`) — StewardKit
@@ -55,7 +55,7 @@ Execute high-intelligence adversarial audits systematically across all **5 Stewa
 
 ## Security & Performance Pitfalls
 
-- **Cross-Seam Trust-Boundary Audits:** Inspect subsystem seams end-to-end rather than isolated functions — trace `os.Root` containment (`internal/fsutil`), symlink/NTFS-junction and non-blocking FIFO refusal, `gitutil.ValidateGitRef` + `ResolveSafeExecutable`, pre-emission `prescreens.RedactSecretsInText` + `sanitizeTerminalText` + `safeBacktickFence`, `ModeExcluded` fail-closed guards, and `invalid_repo_skill` / `specialist_generated_at` enforcement across CLI, hooks, and native Git hook boundaries.
+- **Cross-Seam Trust-Boundary Audits:** Inspect subsystem seams end-to-end rather than isolated functions — trace `os.Root` containment (`internal/fsutil`), symlink/NTFS-junction and non-blocking FIFO refusal, `gitutil.ValidateGitRef` + `ResolveSafeExecutable`, pre-emission `prescreens.RedactSecretsInText` + `sanitizeTerminalText` + `mdutil.SafeBacktickFence`, `ModeExcluded` fail-closed guards, and `invalid_repo_skill` / `specialist_generated_at` enforcement across CLI, hooks, and native Git hook boundaries.
 - **Cross-Subsystem Complexity & Workflow Latency:** Audit multi-package paths (`sweep-prep`, `check-bar`, `hooks guard`, `skills validate`, `simplify`, `prescreens`) for hidden quadratic scans, redundant git subprocesses, unbounded file/buffer reads (`maxBytes+1` overflow checks), `hooks guard` latency regressions past its `<10ms` budget, and stale or duplicated gate execution adding friction across sweeps.
 - **Protected-File & Guardrail Anti-Weakening:** Flag any proposal, code path, or doc drift that weakens `bar.protected_files` (`docs/intent.md`), bypasses `secret_scan` or `git.blocked_staged_globs`, allows personal/local-only keys (`specialists.tier_map`, `hygiene.allow_agent_allow_once`) in shared `.stewardkit.toml`, or leaks concrete test figures into `.md` files (`bar.no_test_figures_in_docs = true`).
 
@@ -76,7 +76,7 @@ Ground every audit finding in deterministic code, contract-test, and read-only v
 
 ## Workflow & Bar Guardrails
 
-- **Strict Read-Only & On-Demand Posture (Hard Ban Fidelity):** Never edit repository files, never run mutating git/PR commands, never inspect `.git/` directly, and never enter routine diff-scoped PR sweep passes (`required_review_passes` / `sweep-verify`). Uphold all StewardKit Hard Bans unconditionally (Lead delegation boundary, no un-swept post-sweep pushes, mandatory independent triage + Round 2+ pre-commit fix-verification triage, Turn-0/post-compaction re-read).
+- **Strict Read-Only & On-Demand Posture (Hard Ban Fidelity):** Never edit repository files, never run mutating git/PR commands, never inspect `.git/` directly, and never enter routine diff-scoped PR sweep passes (`required_review_passes` / `sweep-verify`). Uphold all 5 StewardKit Hard Bans unconditionally (Lead delegation boundary, no un-swept post-sweep pushes, mandatory independent triage + Round 2+ pre-commit fix-verification triage, Turn-0/post-compaction re-read of `steward-orchestrate`/`steward-sweep`/active `coordinator` `SKILL.md`, and whole-class sibling sweep with `Sibling-Class Coverage Table` + `--siblings-checked <N>`).
 - **Mandatory Independent Triage Hand-Off:** Every audit report MUST be handed off to an independent `triage` specialist before any remediation begins so valid Bar findings (7-item Bar) are separated cleanly from explicit non-goals, duplicates, owner design calls, and categorized nits (`docs/nits/<category>.md`). Never alter `bar.protected_files` (`docs/intent.md`) or recommend bypassing Hard Blockers without explicit owner approval; never embed concrete test figures in Markdown (`bar.no_test_figures_in_docs = true`).
 - **Required Output Contract:**
   1. Begin with `Loaded skill: stewardkit-tailored-auditor (.stewardkit/specialists/auditor/SKILL.md) [tailored]`.

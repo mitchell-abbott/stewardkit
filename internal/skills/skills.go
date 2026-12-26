@@ -87,11 +87,11 @@ func (e *SkillsError) Unwrap() error {
 }
 
 func newSkillsError(format string, args ...any) error {
-	return &SkillsError{Msg: fmt.Sprintf(format, args...)}
+	return &SkillsError{Msg: prescreens.RedactSecretsInText(fmt.Sprintf(format, args...))}
 }
 
 func wrapSkillsError(err error, format string, args ...any) error {
-	return &SkillsError{Msg: fmt.Sprintf(format, args...), Err: err}
+	return &SkillsError{Msg: prescreens.RedactSecretsInText(fmt.Sprintf(format, args...)), Err: err}
 }
 
 // DiscoveredSkill represents a single specialist (or managed) skill discovered on disk.
@@ -1138,6 +1138,87 @@ func DiscoverSkills(ctx context.Context, opts DiscoverOptions) (*SkillsInventory
 	return discoverSkillsWithConfig(ctx, opts, nil)
 }
 
+func resolveSkillsRepoDir(repoRoot string, defaultDot bool) (string, error) {
+	rawRepo := repoRoot
+	if defaultDot {
+		rawRepo = strings.TrimSpace(repoRoot)
+		if rawRepo == "" {
+			rawRepo = "."
+		}
+	}
+	expanded, err := config.ExpandUser(rawRepo)
+	if err != nil {
+		return "", wrapSkillsError(
+			err,
+			"unable to resolve repository directory %s: %s",
+			prescreens.RedactSecretsInText(rawRepo),
+			prescreens.RedactSecretsInText(err.Error()),
+		)
+	}
+	resolved, err := fsutil.ResolvePathStrictCycles(expanded)
+	if err != nil {
+		return "", wrapSkillsError(
+			err,
+			"unable to resolve repository directory %s: %s",
+			prescreens.RedactSecretsInText(rawRepo),
+			prescreens.RedactSecretsInText(err.Error()),
+		)
+	}
+	info, statErr := os.Stat(resolved)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return "", newSkillsError("repository directory does not exist: %s", prescreens.RedactSecretsInText(rawRepo))
+		}
+		return "", wrapSkillsError(
+			statErr,
+			"unable to inspect repository directory %s: %s",
+			prescreens.RedactSecretsInText(rawRepo),
+			prescreens.RedactSecretsInText(statErr.Error()),
+		)
+	}
+	if !info.IsDir() {
+		return "", newSkillsError("repository path is not a directory: %s", prescreens.RedactSecretsInText(resolved))
+	}
+	return resolved, nil
+}
+
+func resolveSkillsHomeDir(homeDir string) (string, error) {
+	if homeDir == "" {
+		return "", nil
+	}
+	expanded, err := config.ExpandUser(homeDir)
+	if err != nil {
+		return "", wrapSkillsError(
+			err,
+			"unable to resolve home directory %s: %s",
+			prescreens.RedactSecretsInText(homeDir),
+			prescreens.RedactSecretsInText(err.Error()),
+		)
+	}
+	resolved, err := fsutil.ResolvePathStrictCycles(expanded)
+	if err != nil {
+		return "", wrapSkillsError(
+			err,
+			"unable to resolve home directory %s: %s",
+			prescreens.RedactSecretsInText(homeDir),
+			prescreens.RedactSecretsInText(err.Error()),
+		)
+	}
+	return resolved, nil
+}
+
+func resolveSkillsRepoAndHomeDirs(repoRoot, homeDir string, defaultDot bool) (string, string, error) {
+	root, err := resolveSkillsRepoDir(repoRoot, defaultDot)
+	if err != nil {
+		return "", "", err
+	}
+	resolvedHome, err := resolveSkillsHomeDir(homeDir)
+	if err != nil {
+		return "", "", err
+	}
+	return root, resolvedHome, nil
+}
+
 func discoverSkillsWithConfig(
 	ctx context.Context,
 	opts DiscoverOptions,
@@ -1154,6 +1235,7 @@ func discoverSkillsWithConfig(
 	hasSpecialistsCfg := false
 	repoMode := ""
 	var cfgHarnesses []string
+	var cfgWarnings []string
 
 	applyCfg := func(c *config.Config) {
 		if c == nil {
@@ -1163,6 +1245,7 @@ func discoverSkillsWithConfig(
 		recommendedCatalog = c.RecommendedSpecialistCatalog
 		orchestrationMode = c.OrchestrationMode
 		cfgHarnesses = c.Harnesses
+		cfgWarnings = slices.Clone(c.ConfigWarnings)
 		specCfg = c.Specialists
 		if specCfg.TailorMissing == "" {
 			specCfg.TailorMissing = config.DefaultSpecialistsTailorMissing
@@ -1177,29 +1260,20 @@ func discoverSkillsWithConfig(
 		hasSpecialistsCfg = true
 	}
 
+	resolvedHome, err := resolveSkillsHomeDir(opts.HomeDir)
+	if err != nil {
+		return nil, err
+	}
+
 	if preResolvedCfg != nil {
 		applyCfg(preResolvedCfg)
 	} else if opts.RepoRoot != "" {
-		expanded, err := config.ExpandUser(opts.RepoRoot)
-		if err != nil {
-			return nil, wrapSkillsError(err, "unable to resolve repository directory %s: %v", opts.RepoRoot, err)
-		}
-		resolvedRepo, err := fsutil.ResolvePathStrictCycles(expanded)
-		if err != nil {
-			return nil, wrapSkillsError(err, "unable to resolve repository directory %s: %v", opts.RepoRoot, err)
-		}
-		info, statErr := os.Stat(resolvedRepo)
-		if statErr != nil {
-			if errors.Is(statErr, os.ErrNotExist) {
-				return nil, newSkillsError("repository directory does not exist: %s", opts.RepoRoot)
-			}
-			return nil, wrapSkillsError(statErr, "unable to inspect repository directory %s: %v", opts.RepoRoot, statErr)
-		}
-		if !info.IsDir() {
-			return nil, newSkillsError("repository path is not a directory: %s", resolvedRepo)
+		resolvedRepo, rerr := resolveSkillsRepoDir(opts.RepoRoot, false)
+		if rerr != nil {
+			return nil, rerr
 		}
 		resolved, err := config.ResolveWithSources(ctx, resolvedRepo, config.LoadOptions{
-			HomeDir:  opts.HomeDir,
+			HomeDir:  resolvedHome,
 			Env:      opts.Env,
 			Platform: opts.Platform,
 		})
@@ -1207,6 +1281,9 @@ func discoverSkillsWithConfig(
 			return nil, err
 		}
 		applyCfg(resolved.Config)
+	}
+	if repoMode == config.ModeExcluded {
+		return nil, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
 	}
 
 	canonicalIDs := harnesses.CanonicalIDs()
@@ -1244,6 +1321,11 @@ func discoverSkillsWithConfig(
 		if !seenWarnings[msg] {
 			seenWarnings[msg] = true
 			warnings = append(warnings, msg)
+		}
+	}
+	for _, cw := range cfgWarnings {
+		if cw != "" {
+			warn(cw)
 		}
 	}
 
@@ -1381,7 +1463,7 @@ func discoverSkillsWithConfig(
 	}
 
 	resolveOpts := config.ResolveOptions{
-		HomeDir:  opts.HomeDir,
+		HomeDir:  resolvedHome,
 		Env:      opts.Env,
 		Platform: opts.Platform,
 	}
