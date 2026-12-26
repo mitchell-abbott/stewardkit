@@ -8,7 +8,7 @@ recommended_effort: medium
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
-generated_at: "2026-12-26T02:55:00Z"
+generated_at: "2026-12-26T10:36:00Z"
 ---
 
 # Backend Architecture & Systems Specialist (`stewardkit`)
@@ -81,7 +81,7 @@ generated_at: "2026-12-26T02:55:00Z"
   - Strip ANSI/CSI/OSC/C1 escapes, line-break controls, and Unicode bidi override characters via `sanitizeTerminalText` / `sanitizeFact` on all untrusted filenames, git refs, skill metadata, and error text rendered to terminals or reports.
 - **Memory & I/O Bounds:**
   - Enforce explicit byte caps on every read and subprocess buffer: `config.MaxConfigBytes` (`1 MiB`), `installer.MaxManagedFileBytes` (`4 MiB`), `skills.MaxSkillReadBytes`, `gitutil.DefaultMaxStdoutBytes` (`64 MiB`), and `gitutil.DefaultMaxStderrBytes` (`4 MiB`).
-  - Stream large diffs with `gitutil.DiffToWriter` and `limitedBuffer` (canceling the subprocess on `onExceed`) rather than buffering unbounded output into memory.
+  - Stream large diffs with `gitutil.DiffToWriter` and `gitutil.LimitedBuffer` (canceling the subprocess on `onExceed`) rather than buffering unbounded output into memory.
 - **Linear-Time Parsing & Allocation Discipline:**
   - Rely strictly on Go stdlib RE2 (`regexp`) compiled once at package init — never compile regexes inside file/line loops in `internal/prescreens`, `internal/testparsers`, `internal/skills`, or `internal/markers`.
   - Keep lookback and scanning windows O(1)-bounded (as in `clauseNegationWindowBytes` in `internal/skills/validate.go`) and reuse compiled segment matchers and DP scratch buffers (`gitutil.CompileBlockedStagedGlobs` / `BlockedGlobMatcher`) on repeated path checks.

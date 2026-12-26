@@ -8,7 +8,7 @@ recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
-generated_at: "2026-12-26T02:55:00Z"
+generated_at: "2026-12-26T10:35:00Z"
 ---
 
 # Performance Audit Specialist (`stewardkit` — Go `1.26`, Strict Profile)
@@ -58,9 +58,9 @@ Also verify **`perf_prescreen` advisory escalation & linear-time `dedup_prescree
 
 Every untrusted or repository-controlled read, directory walk, cache, and subprocess output MUST enforce explicit upper bounds:
 
-- **Skill & Manifest Reads**: `skills.MaxSkillReadBytes` (`65_536` / 64 KiB) via `io.LimitReader(f, MaxSkillReadBytes+1)` (`readSkillTextBounded` in `internal/skills/read_unix.go` / `read_windows.go`) and `readVerifiedRegularSkillFile` (`internal/skills/validate.go`); `maxManifestReadBytes` (`128 * 1024` / 128 KiB), `maxInspectedManifests` (`24`), `maxRootDirScanEntries` (`256`), `maxWildcardProjectFiles` (`8`), `maxExtractedDeps` (`24`), `maxExtractedScripts` (`12`), `maxPolicyExcerptChars` (`1200`) in `internal/skills/tailor_context.go`.
+- **Skill & Manifest Reads**: `skills.MaxSkillReadBytes` (`65_536` / 64 KiB) via `io.LimitReader(f, MaxSkillReadBytes+1)` (`ReadSkillTextBounded` in `internal/skills/read_unix.go` / `read_windows.go`) and `readVerifiedRegularSkillFile` (`internal/skills/validate.go`); `maxManifestReadBytes` (`128 * 1024` / 128 KiB), `maxInspectedManifests` (`24`), `maxRootDirScanEntries` (`256`), `maxWildcardProjectFiles` (`8`), `maxExtractedDeps` (`24`), `maxExtractedScripts` (`12`), `maxPolicyExcerptChars` (`1200`) in `internal/skills/tailor_context.go`.
 - **Filesystem Discovery & Test Parsers**: `detect.MaxDetectReadBytes` (1 MiB), `MaxWalkFiles` (`5_000`), `MaxWalkDirs` (`2_000`), `MaxWalkEntries` (`10_000`), `MaxWalkDepth` (`8`), `GitDetectTimeout` (`10s`) in `internal/detect/detect.go`; `testparsers.MaxParserReadBytes` (10 MiB) and `MaxDiscoveredTestBytes` (`4 * MaxParserReadBytes`) in `internal/testparsers/types.go`; `fsutil.maxSymlinkHops` (`40`) and `fsutil.ReadRegularUTF8Bounded` / `ReadRegularUTF8InOpenRoot` / `ReadRegularUTF8InRoot`.
-- **Pre-Screens, Git & Sweep-Prep Caps**: `prescreens` per-run `.py` `pySourceCache` (`maxCachedPySourceBytes = 20 MiB`, `maxCachedPySourceEntries = 4096`), `maxFindingsPerCategory = 50`, `maxPyScopeDepth = 256`, `maxPyPerfFStrDepth = 128`; `gitutil` `DefaultTimeout` (`30s`), `DefaultWaitDelay` (`2s`), `DefaultMaxStdoutBytes` (`64 MiB`), `DefaultMaxStderrBytes` (`4 MiB`) via `limitedBuffer`; `sweepprep` `maxAutoSymbols` (`20`), `maxGrepLinesPerQuery` (`25`), `maxGrepLineChars` (`512`), `maxGrepRawLineBytes` (`4096`), `grepQueryTimeout` (`15s`), `maxInteractionRefBytes` (`32_768`), `maxTestOutputBytes` (`16_384`), `defaultBaselineMaxByte` (`100_000`).
+- **Pre-Screens, Git & Sweep-Prep Caps**: `prescreens` per-run `.py` `pySourceCache` (`maxCachedPySourceBytes = 20 MiB`, `maxCachedPySourceEntries = 4096`), `maxFindingsPerCategory = 50`, `maxPyScopeDepth = 256`; `gitutil` `DefaultTimeout` (`30s`), `DefaultWaitDelay` (`2s`), `DefaultMaxStdoutBytes` (`64 MiB`), `DefaultMaxStderrBytes` (`4 MiB`) via `gitutil.LimitedBuffer`; `sweepprep` `maxAutoSymbols` (`20`), `maxGrepLinesPerQuery` (`25`), `maxGrepLineChars` (`512`), `maxGrepRawLineBytes` (`4096`), `grepQueryTimeout` (`15s`), `maxInteractionRefBytes` (`32_768`), `maxTestOutputBytes` (`16_384`), `defaultBaselineMaxByte` (`100_000`).
 
 ### 4. Deterministic Code-First & Config-Matrix Parity Rules
 
@@ -76,18 +76,18 @@ Flag these concrete failure modes when auditing diffs or baseline chunks in `ste
 1. **In-Loop Compilation, Parsing, or Repeated Disk Walks**: Calling `regexp.MustCompile`, `regexp.Compile`, `toml.Unmarshal`, `config.Load`, or `os.ReadDir` / `filepath.WalkDir` inside per-line, per-hunk, or per-file loops instead of hoisting compilation to package init or caching bounded per-run reads (as `pySourceCache` does in `internal/prescreens/runner.go`).
 2. **Hidden Quadratic ($O(N^2)$) String, Slice, or Line Operations**:
    - Building large diffs, markdown bundles, or sanitized payloads with `s += chunk` or repeated `fmt.Sprintf` in loops instead of `strings.Builder` with `.Grow(...)` or pre-sized `make([]T, 0, n)`.
-   - Re-scanning prefixes/suffixes from index `0` inside a loop over tokens, lines, or brackets (e.g., unindexed matching-bracket searches instead of linear `buildMatchingBrackets`, or rescanning full diff text per rule instead of single-pass `walkDiffAddedLines`).
+   - Re-scanning prefixes/suffixes from index `0` inside a loop over tokens, lines, or brackets (e.g., unindexed matching-bracket searches instead of linear `testparsers.PrecomputeDelims` / `simplify.buildMatchingDelimMaps`, or rescanning full diff text per rule instead of single-pass `walkDiffAddedLines`).
    - Unbounded slice deduplication via nested loops over large lists instead of `map[K]bool` or sorted deduplication.
 3. **Unbounded File, Stream, or Subprocess Buffering**:
-   - Calling `os.ReadFile` or bare `io.ReadAll(r)` on repository files, manifests, `SKILL.md` files, or subprocess pipes without `io.LimitReader`, `fsutil.ReadRegularUTF8Bounded`, `fsutil.ReadRegularUTF8InOpenRoot`, or `gitutil.limitedBuffer`.
+   - Calling `os.ReadFile` or bare `io.ReadAll(r)` on repository files, manifests, `SKILL.md` files, or subprocess pipes without `io.LimitReader`, `fsutil.ReadRegularUTF8Bounded`, `fsutil.ReadRegularUTF8InOpenRoot`, or `gitutil.LimitedBuffer`.
    - Omitting directory entry, file count, or BFS depth caps on repository walkers (risking OOM or stall on monorepos / `node_modules` / `.git` / cyclic symlinks).
 4. **File Descriptor & `os.Root` Handle Leaks**:
    - Opening `*os.Root` (`os.OpenRoot` / `openVerifiedDirRoot`) or `*os.File` without immediately scheduling `defer root.Close()` / `defer f.Close()` before any error return.
    - Placing `defer f.Close()` or `defer root.Close()` **inside a `for` loop** over hundreds/thousands of files, holding every FD open until the enclosing function returns and exhausting `RLIMIT_NOFILE` (`EMFILE`). Always hoist per-iteration open/read/close into a dedicated helper function.
-5. **Recursive Stack Overflow on Adversarial Input**: Using unbounded Go call-stack recursion over untrusted source/markdown/regex nesting (e.g., nested Python f-strings, parentheses, or JSON/TOML structures) instead of an explicit heap stack with depth bounds (`maxPyScopeDepth`, `maxPyPerfFStrDepth`).
+5. **Recursive Stack Overflow on Adversarial Input**: Using unbounded Go call-stack recursion over untrusted source/markdown/regex nesting (e.g., nested Python f-strings, parentheses, or JSON/TOML structures) instead of an explicit heap stack with depth bounds (`maxPyScopeDepth`).
 6. **Shared-State Data Races & Lock Contention**:
    - Mutating package-level lookup maps (`extToHunkRules`, `PerformanceDomainGuidance`, etc.) after `init()`, or lazily initializing caches without `sync.Once` / `sync.Mutex` (compare `SkillsInventory`'s `sync.Once` index in `internal/skills/skills.go`).
-   - Holding a `sync.Mutex` across I/O, subprocess waits, or user callbacks (`gitutil.limitedBuffer.Write` deliberately releases `b.mu.Unlock()` before invoking `onExceed()`).
+   - Holding a `sync.Mutex` across I/O, subprocess waits, or user callbacks (`gitutil.LimitedBuffer.Write` deliberately releases `b.mu.Unlock()` before invoking `onExceed()`).
 7. **Unbounded Goroutine Fan-Out & Orphaned Subprocesses**: Spawning per-file or per-query goroutines without a bounded worker pool / semaphore or `context.Context` cancellation, or running `exec.Command` without `CommandContext`, timeout, and `WaitDelay` (risking leaked child processes holding open stdout/stderr pipes).
 8. **Missing Language-Registry, `perfspecs`, or Domain Routing Parity**: Adding a new language adapter, companion format, hunk trigger, `perf_prescreen` rule, or language-aware scanner with an unlinked ad-hoc extension map or duplicated test-file classifier instead of delegating to `testparsers.MatchesTestPath`, registering an explicit capability registry for all 27 canonical languages (`testparsers.AllLanguageAdapters`) and 9 companion format families (`perfspecs.ExtraSurfacePerfSpecs`), and wiring `PerfCategoryToDomain` / `prescreenRuleToPerfDomain` / `Needle` precheck / linear-time predicate, causing either silent dead triggers or $O(N^2)$ scan regressions.
 
@@ -97,12 +97,12 @@ In `stewardkit`, algorithmic complexity and resource-exhaustion bugs are **simul
 
 - **Adversarial 32–64 KiB Payloads (`MaxSkillReadBytes` & Diff Hunks)**: Every scanner in `internal/skills/validate.go`, `internal/prescreens/`, `internal/perfspecs/`, and `internal/markers/` must handle worst-case 32–64 KiB adversarial inputs (repeated `<script ` / `<img` tags, deeply nested `((...))+` regexes, deeply nested f-strings, thousands of unclosed `type a[` lines, repeated indented YAML continuations, long wildcard patterns `a*a*a*...`, and backtick/HTML-comment floods) in strictly linear time with bounded heap allocations and zero stack overflow.
 - **Memory & Symlink Amplification Traps**:
-  - Reading a symlinked FIFO, device node, or multi-gigabyte file before verifying `Mode().IsRegular()` and size/limit caps causes indefinite hangs or OOM—verify `O_NONBLOCK | O_NOFOLLOW` (`readSkillTextBounded`) or `os.Root` + `Lstat` + `ReadRegularUTF8InOpenRoot` with explicit byte limits (`MaxSkillReadBytes`, `maxManifestReadBytes`, `MaxDetectReadBytes`, `MaxParserReadBytes`).
+  - Reading a symlinked FIFO, device node, or multi-gigabyte file before verifying `Mode().IsRegular()` and size/limit caps causes indefinite hangs or OOM—verify `O_NONBLOCK | O_NOFOLLOW` (`ReadSkillTextBounded`) or `os.Root` + `Lstat` + `ReadRegularUTF8InOpenRoot` with explicit byte limits (`MaxSkillReadBytes`, `maxManifestReadBytes`, `MaxDetectReadBytes`, `MaxParserReadBytes`).
   - Unbounded symlink traversal can loop infinitely; verify `fsutil.ResolveDirStrictCycles` / `maxSymlinkHops` (`40`) is preserved on every new path helper.
 - **Allocation & GC Pressure Under `-race`**:
   - Under `go test -race`, per-character string allocations, un-grown `strings.Builder` chains, or repeated `[]byte(str)` / `string(buf)` conversions in inner loops amplify latency and memory usage sharply. Inspect inner loops over `content`, `diffText`, and `tokens` for unnecessary copies, slice re-allocations, or map allocations per line.
   - Watch for sub-slice memory pinning: retaining a tiny slice or substring extracted from a multi-megabyte `diffText` or file buffer in a long-lived struct (`PrescreenFinding.Snippet`, cached metadata) can keep the entire backing buffer alive unless copied via `strings.Clone` or bounded slices when appropriate.
-- **Subprocess & Timeout Guards**: Every `git` or external test command invocation must propagate `context.Context` with a bounded timeout (`gitutil.DefaultTimeout`, `detect.GitDetectTimeout`, `sweepprep.grepQueryTimeout`), set `WaitDelay`, and cap stdout/stderr memory (`limitedBuffer`). Never trade away containment checks, secret redaction, or size limits in the name of speed.
+- **Subprocess & Timeout Guards**: Every `git` or external test command invocation must propagate `context.Context` with a bounded timeout (`gitutil.DefaultTimeout`, `detect.GitDetectTimeout`, `sweepprep.grepQueryTimeout`), set `WaitDelay`, and cap stdout/stderr memory (`gitutil.LimitedBuffer`). Never trade away containment checks, secret redaction, or size limits in the name of speed.
 
 ## Testing & Verification Idioms
 
