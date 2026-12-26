@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `fix/item7-spec-audit-closures` | — | Completed (Dec 25, 2026, 6:01 PM CST) | Item 7 unified spec audit closures (I7-1..I7-7, Round 1 T1..T3, Round 2 S1) completed and verified with 0 remaining gaps |
+| `fix/item7-spec-audit-closures` | — | Completed (Dec 25, 2026, 6:01 PM CST) | Unified spec & hardening audit closures (Round 1 T1..T3, Round 2 S1) completed and verified with 0 remaining gaps |
 
 ## Active Branch Steps & Kept Findings
 
@@ -43,20 +43,21 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `R8-D1` | Dropped | — | Dropped | Candidate duplicate inline sanitizer consolidation — Dropped: Fails Rule-of-Three (<3 sites): only 2 inline sanitizers across distinct packages (internal/sweepprep vs internal/sweepreceipt). (Dec 25, 2026, 2:27 PM CST) |
 | `R8-3` | Dropped | — | Dropped | Out-of-bar constant-factor micro-optimization (~1-2us on empty paths, zero O(N^2)/I/O/unbounded allocation); avoids needless churn on guard_subagent.go (touched in R6 and R8). (Dec 25, 2026, 11:35 PM CST) |
 | `I7F-5` | Dropped | — | Dropped | Out-of-bar false positive: compact-reminder is an informational workflow reminder honoring explicit owner opt-in to architect_handoff in light profile (matching docs/configuration.md:1342 and docs/how-it-works.md:437 while stewardkit spec save and sweep-prep remain usable in light). (Dec 26, 2026, 12:11 AM CST) |
-| `I7G-4` | Dropped | — | Dropped | Out-of-bar: ROADMAP.local.md:3 restricts private tracker IDs in public docs (ROADMAP.md, README.md, docs/*, CHANGELOG.md), not internal Go source comments; dropping avoids unnecessary Go code churn. (Dec 26, 2026, 12:43 AM CST) |
+| `I7G-4` | Dropped | — | Dropped | Out-of-bar: private local roadmap policy restricts private tracker IDs in public docs (ROADMAP.md, README.md, docs/*, CHANGELOG.md), not internal Go source comments; dropping avoids unnecessary Go code churn. (Dec 26, 2026, 12:43 AM CST) |
 | `I7G-5` | Dropped | — | Dropped | Out-of-bar false positive: docs/how-it-works.md:512 is a historically accurate v1.1.0 Track 6 milestone note (15 blueprints shipped in v1.1.0); live sections at lines 359 and 366 accurately report 38 blueprints. (Dec 26, 2026, 12:43 AM CST) |
 | `I7H-2` | Dropped | — | Dropped | Out-of-bar DX polish: sweep-prep/skills match emit an informational optional coordinator hint only on explicit on-demand runs when coordinator_model_routing != off (never pausing or mutating JSON/tailor_required_domains), whereas compact-reminder intentionally trims hook-injected hints under light/single-agent; neither docs/intent.md nor docs/configuration.md requires suppressing it. (Dec 26, 2026, 1:14 AM CST) |
-| `P8-D3` | Dropped | — | Dropped | Internal Go comment and subtest tracker IDs — Dropped: Duplicate of settled I7G-4 (docs/findings.md); ROADMAP.local.md restricts private tracker IDs in public docs (enforced via D-2), not internal Go comments/t.Run subtests, with zero Bar #1-#7 defect and zero docs/tests.md leak (Dec 26, 2026, 1:50 AM CST) |
+| `P8-D3` | Dropped | — | Dropped | Internal Go comment and subtest tracker IDs — Dropped: Duplicate of settled I7G-4 (docs/findings.md); private local roadmap policy restricts private tracker IDs in public docs (enforced via D-2), not internal Go comments/t.Run subtests, with zero Bar #1-#7 defect and zero docs/tests.md leak (Dec 26, 2026, 1:50 AM CST) |
 | `P8-DN3` | Dropped | — | Dropped | Non-exhaustive parenthetical list in coordinator/SKILL.md:48 — Dropped: Out-of-bar prose polish: .stewardkit/specialists/coordinator/SKILL.md:48 is a non-exhaustive parenthetical list while line 59 explicitly mandates deriving all per-domain floors dynamically from live skills.DomainMinFloor CLI outputs (Dec 26, 2026, 1:50 AM CST) |
+| `P9-LD-N2` | Dropped | — | Dropped | Non-exhaustive prose lists in specialists and sweep-exempt live nits — Dropped: Out-of-bar non-exhaustive parenthetical/summary prose polish across {testing,refactoring,security-audit,prompt-engineering,documentation}/SKILL.md (all pass 5-gate validation with zero code/intent contradiction, matching settled P8-DN3) and sweep-exempt live docs/nits/ prose; 0 new open nits created. (Dec 26, 2026, 2:21 AM CST) |
 
 ## Completed Branches
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
-| `fix/item7-spec-audit-closures` | — | Dec 25, 2026, 6:01 PM CST | — | Item 7 unified spec audit closures (I7-1..I7-7, Round 1 T1..T3, Round 2 S1) completed and verified with 0 remaining gaps |
+| `fix/item7-spec-audit-closures` | — | Dec 25, 2026, 6:01 PM CST | — | Unified spec & hardening audit closures (Round 1 T1..T3, Round 2 S1) completed and verified with 0 remaining gaps |
 | `feat/auditor-specialist` | — | Dec 25, 2026, 4:13 PM CST | — | Add canonical auditor specialist role blueprint (38 domains, 15 roles) and repo specialist verified cleanly on Round 1 |
-| `feat/architect-first-spec-handoff` | Dec 25, 2026 | Dec 25, 2026, 2:27 PM CST | — | Item 6 Architect-First Spec Handoff + Gaps 1A-4 + Leak Classes 1-6 + R7/R8 fixes verified cleanly |
-| `docs/roadmap-and-local-ignore` | — | Dec 24, 2026, 11:14 PM CST | — | Added public ROADMAP.md and gitignored ROADMAP.local.md; frozen sweep clean (0 findings) at b498076. |
+| `feat/architect-first-spec-handoff` | Dec 25, 2026 | Dec 25, 2026, 2:27 PM CST | — | Architect-First Spec Handoff + hardening gap & leak closures + R7/R8 fixes verified cleanly |
+| `docs/roadmap-and-local-ignore` | — | Dec 24, 2026, 11:14 PM CST | — | Added public ROADMAP.md and gitignored local roadmap tracker; frozen sweep clean (0 findings) at b498076. |
 | `feat/sdlc-specialists-routing-playbooks` | Dec 23, 2026, 8:33 PM CST | Dec 24, 2026, 9:58 PM CST | — | Closed all 14 v2 spec audit gaps (F1-F14, Option 1 for F12), Round 1 sweep findings (CR-1..CR-3, SEC-1, SEC-2, SIMP-1), and Round 2 PERF-1; final 7-pass frozen sweep clean (0/0/0/0) at 11a0198. |
 | `fix/pre-v200-release-hardening` | Dec 23, 2026, 3:09 PM CST | Dec 23, 2026, 5:41 PM CST | — | Pre-v2.0.0 security hardening, resolved-nits archive, and zero-PR-until-clean release audit rule closure — Step (3) branch-scoped sweep and Step (4) full-release-scope (main..HEAD) independent security audit cleared 0 Critical \| 0 High \| 0 Medium \| 0 Low. |
 | `fix/windows-allow-once-lock-retry` | Dec 23, 2026, 1:21 PM CST | Dec 23, 2026, 1:30 PM CST | — | Round 2 clean sweep (0/0/0/0) for fix/windows-allow-once-lock-retry |

@@ -8,7 +8,7 @@ recommended_effort: medium
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
-generated_at: "2026-12-26T02:55:00Z"
+generated_at: "2026-12-26T08:25:00Z"
 ---
 
 # StewardKit DevOps, CI/CD & Release Engineering Specialist (`devops`)
@@ -23,21 +23,21 @@ This specialist owns StewardKit's CI/CD pipelines, release automation, supply-ch
   - Operating mode in this repository: **Project Mode**, **`strict` profile**, `orchestration_mode = "auto"`, `git.default_branch = "main"`, `git.delivery_mode = "pull-request"`, `git.merge_strategy = "squash"`.
 - **Owned DevOps & Release Surface**:
   - **GitHub Actions workflows** (`.github/workflows/`):
-    - `ci.yml` — cross-OS verification (`ubuntu-latest`, `macos-latest`, `windows-latest`), 6-target static cross-vet/cross-build, version consistency check, `install.sh` syntax check, unit tests (`-race` on Unix), static binary dogfood/outside-repo smoke checks, and 3-OS fail-closed repo-stored specialist `skills validate --domain <domain> --json` checks (`ok == true`, `freshness` in `"fresh"` | `"stale_ttl"`).
+    - `ci.yml` — cross-OS verification (`ubuntu-latest`, `macos-latest`, `windows-latest`), 6-target static cross-vet/cross-build, version consistency check, `install.sh` syntax check, unit tests (`-race` on Linux / `ubuntu-latest` only; `macos-latest` omits `-race` due to Apple Silicon LLVM TSan `Setpgid` instability), static binary dogfood/outside-repo smoke checks, and 3-OS fail-closed repo-stored specialist `skills validate --all-repo --json` checks (`ok == true`, `freshness` in `"fresh"` | `"stale_ttl"`).
     - `release.yml` — exclusive `workflow_dispatch`-only rolling release pipeline on `release/next` with 7 isolated jobs (`validate-dispatch`, `check-release-env`, `check-homebrew-env`, `prepare-and-build`, `commit-bump`, `publish-github-release`, `update-homebrew`), supporting `dry_run` mode.
     - `pr-target-branch.yml` — rolling release target-branch enforcement invoking `go run ./tools/check-pr-target` from the trusted PR base SHA.
     - `sync-release.yml` — automated rebase of `release/next` onto `main` after pushes to `main`, with automatic `release-sync-conflict` issue creation/closure on conflicts.
     - `codeql.yml` — weekly and push/PR static analysis for both `actions` (`build-mode: none`) and `go` (`build-mode: autobuild`).
   - **Release & Policy Go Tooling** (`tools/`):
     - `tools/bump-version/` (`bump.go`, `main.go`) — strict SemVer bumping, `--check` consistency validation, and `--extract-notes` across the 7 core managed release files (`internal/version/version.go`, `plugin.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `README.md`, `SECURITY.md`, `CHANGELOG.md`) plus repo-stored specialist skills under `.stewardkit/specialists/<domain>/SKILL.md` (`stewardkit_version` YAML frontmatter).
-    - `tools/check-pr-target/` (`check.go`, `main.go`) — fail-safe target-branch classification and override label enforcement (`allow-main`, `hotfix`, `allow-release`).
+    - `tools/check-pr-target/` (`check.go`, `main.go`) — fail-safe target-branch classification, override label enforcement (`allow-main`, `hotfix`, `allow-release`), and `--require-changelog` / `skip-changelog` gate enforcement on releasable `release/next` PRs.
     - `tools/check-docs-parity/` — verifies 1:1 CLI, config-schema, harness/blueprint, PR target-branch, and zero-legacy-Python parity across docs and code.
     - `tools/render-manifests/` (`manifests.go`, `main.go`) — archive verification and deterministic generation of `checksums.txt` and `Formula/stewardkit.rb`.
   - **Distribution & Consumer CI Surface**:
     - `install.sh` — POSIX `/bin/sh` zero-tap installer for macOS (`arm64`/`amd64`) and Linux (`amd64`/`arm64`) with fail-closed SHA-256 verification and atomic staging.
     - `install.ps1` — PowerShell zero-tap installer for Windows (`amd64`/`arm64`) enforcing TLS 1.2+, HTTPS-only redirect validation, bounded text downloads, fail-closed SHA-256 verification, and atomic install.
     - `internal/scaffoldci/` (`scaffoldci.go`) — `stewardkit scaffold-ci` generator producing SHA-pinned, least-privilege `.github/workflows/stewardkit-ci.yml` for downstream repos.
-    - `.pre-commit-hooks.yaml` — local system hooks for `stewardkit sync --check`, `stewardkit check-tests`, and `stewardkit doctor`.
+    - `.pre-commit-hooks.yaml` — 5 local system hooks: `stewardkit-sync-check` (`stewardkit sync --check`), `stewardkit-check-tests` (`stewardkit check-tests`), `stewardkit-check-bar` (`stewardkit check-bar`), `stewardkit-doctor` (`stewardkit doctor`), and `stewardkit-pre-push-guard` (`stewardkit hooks run pre-push`, `stages: [pre-push]`).
 
 ## Core Invariants & Architecture Rules
 
@@ -146,9 +146,9 @@ Run local verification commands before committing DevOps, CI, release-tool, or i
 - **Rolling Release PR Target-Branch Rules** (enforced by `pr-target-branch.yml` and `tools/check-pr-target`):
   - Target **`main`** for non-releasable maintenance PRs: `.github/**` (except `.github/copilot-instructions.md` and `.github/instructions/**`), `tools/` main-only maintenance utilities, `docs/nits/`, `docs/findings.md`, `docs/findings/`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`, `.gitignore`, `.gitattributes`.
   - Target **`release/next`** for all releasable PRs: `cmd/`, `internal/` (including `internal/scaffoldci/`), `embed.go`, `embed_test.go`, skills, rules, manifests, `README.md` for upcoming features, user/technical docs, `CHANGELOG.md`, tests, synced shims, `go.mod`, `go.sum`, `install.sh`, `install.ps1`, `.pre-commit-hooks.yaml`, `.stewardkit.toml`.
-  - Apply `--label allow-main` automatically (`gh pr create --label allow-main`) when opening a non-releasable PR targeting `main` that also touches `README.md` or another gated file requiring an override; use `hotfix` for emergency `main` fixes and `allow-release` for maintenance changes depending on `release/next`.
-- **Pre-Release Security Audit Gate (Hard Prerequisite)**:
-  - Before running `.github/workflows/release.yml` (non-dry-run), a fresh independent security audit MUST return **all 0s** (`0 Critical | 0 High | 0 Medium | 0 Low`) after the final fix. If any finding is fixed, a fresh security auditor must re-audit cleanly to all 0s prior to release dispatch.
+  - Apply `--label allow-main` automatically (`gh pr create --label allow-main`) when opening a non-releasable PR targeting `main` that also touches `README.md` or another gated file requiring an override; use `hotfix` for emergency `main` fixes, `allow-release` for maintenance changes depending on `release/next`, `skip-changelog` to bypass `pr-target-branch.yml`'s `--require-changelog` gate on releasable `release/next` PRs, and `allow-protected` to opt into `--allow-protected` in `ci.yml`'s `check-bar` step after explicit owner approval of `bar.protected_files` edits.
+- **Pre-Release Security Audit Gate (Hard Prerequisite — Single-PR Flow)**:
+  - Confirm **0 open unmerged PRs targeting `release/next`** before starting any pre-release security audit. Follow the strict 5-step local-until-clean single-PR flow (`AGENTS.md`): remediate any audit findings locally on one single hardening branch — NEVER push or open intermediate PRs until BOTH Step (3) (`release/next..HEAD` branch-scoped PR sweep) AND Step (4) (fresh full-release-scope `main..HEAD` independent security re-audit) return **all 0s** (`0 Critical | 0 High | 0 Medium | 0 Low`), looping locally on any fix. Before cutting a non-dry-run release, `.github/workflows/release.yml` automatically enforces the `stewardkit/pre-release-security-audit` commit status (`success` on `GITHUB_SHA`) and the CodeQL gate (completed Go & Actions analyses on `GITHUB_SHA` plus `0` open CodeQL alerts on `release/next`).
 - **StewardKit Hard Bans & Protected Files**:
   - Never weaken safety guards, remove required CI checks, force-push protected branches manually, or stage files matching `git.blocked_staged_globs` (`.env`, `.env.*` except `.env.example`, `.stewardkit.local.toml`, `*.db`, `*.sqlite*`, `*.pem`, `*.key`).
   - Never modify `bar.protected_files` (`docs/intent.md`) without explicit owner approval, and never push any post-sweep code or test edit without a fresh re-sweep (`sweep-prep` + fresh read-only review + independent triage + Round 2+ fix verification).

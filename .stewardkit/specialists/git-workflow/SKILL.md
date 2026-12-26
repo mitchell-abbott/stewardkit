@@ -8,7 +8,7 @@ recommended_effort: low
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
-generated_at: "2026-12-26T02:10:00Z"
+generated_at: "2026-12-26T08:25:00Z"
 promoted_from: "cache:6b6f47094b338803/git-workflow"
 promoted_at: "2026-12-16T01:46:39Z"
 ---
@@ -35,10 +35,12 @@ All PR target branches are enforced deterministically by `.github/workflows/pr-t
 
 - **Target `release/next` for all releasable PRs:** Product code (`cmd/`, `internal/`, `embed.go`, `embed_test.go`), `skills/`, `rules/`, plugin manifests (`plugin.json`, `.claude-plugin/`), `README.md` for upcoming features, user/technical docs (`docs/intent.md`, `docs/how-it-works.md`, `docs/tests.md`, `docs/configuration.md`), `CHANGELOG.md`, tests, synced shims (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `.github/copilot-instructions.md`, `.github/instructions/**`), `go.mod`, `go.sum`, `install.sh`, `install.ps1`, `.pre-commit-hooks.yaml`, `.stewardkit.toml`, and `.stewardkit/specialists/`. Note that `IsNonReleasablePath` fails safe to releasable (`false`) for any new or unknown path, and `ExtractPathsFromFilesPayload` inspects both `filename` and `previous_filename` so renames cannot bypass the guard.
 - **Target `main` strictly for non-releasable maintenance PRs:** `.github/**` (excluding `.github/copilot-instructions.md` and `.github/instructions/**`), `tools/`, `scripts/`, `docs/nits/`, `docs/findings.md`, `docs/findings/`, `CONTRIBUTING.md`, `SECURITY.md`, `LICENSE`, `.gitignore`, and `.gitattributes`.
-- **Mandatory PR Override Labels (`AGENTS.md` + `tools/check-pr-target/check.go`):**
+- **Mandatory PR Override Labels (`AGENTS.md` + `tools/check-pr-target/check.go` + `ci.yml`):**
   - `--label allow-main`: Apply automatically (`gh pr create --base main --label allow-main ...`) whenever opening a non-releasable maintenance PR targeting `main` on the owner's behalf that also touches `README.md` or another gated releasable file requiring an override.
   - `--label hotfix`: Apply for emergency fixes that must land directly on `main`.
   - `--label allow-release`: Apply for maintenance-only PRs targeting `release/next` because they depend on unreleased work already queued on `release/next`.
+  - `--label skip-changelog`: Bypass `pr-target-branch.yml`'s `--require-changelog` gate on releasable `release/next` PRs when a `CHANGELOG.md` entry is genuinely not appropriate.
+  - `--label allow-protected`: Opt into `--allow-protected` in `ci.yml`'s `check-bar` step after explicit owner approval of `bar.protected_files` edits.
 - **Automated Branch Synchronization (`.github/workflows/sync-release.yml`):** After a PR merges into `main`, CI automatically rebases `release/next` onto `main` under concurrency group `release-next-mutation` and files or updates a `release-sync-conflict` issue if manual conflict resolution is needed.
 - **Release Promotion Invariant (`.github/workflows/release.yml`):** Manual `release/next` → `main` PRs are unconditionally blocked by `check-target-branch` even with override labels. Preview queued release changes via GitHub compare (`compare/main...release/next`). Releases are cut exclusively via `.github/workflows/release.yml` (`workflow_dispatch` on `release/next`), which verifies `release/next` is synced and ahead of `main`, runs `tools/bump-version`, runs tests and self-dogfood gates, builds 6 static archives (`darwin`/`linux`/`windows` × `amd64`/`arm64`), renders checksums/Homebrew manifests, promotes `main` (`--ff-only` or `--no-ff`), tags `vX.Y.Z`, and publishes the GitHub Release.
 
