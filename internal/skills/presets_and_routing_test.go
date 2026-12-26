@@ -1978,4 +1978,61 @@ func TestAuditFixesVendorFrontmatterDuplicateTierAndPresetPhaseCoordinator(t *te
 			}
 		}
 	})
+
+	t.Run("i7d_10_preset_phase_injection_no_cross_phase_duplicates", func(t *testing.T) {
+		assertNoCrossPhaseDupes := func(label string, phases []SwarmPresetPhase) {
+			t.Helper()
+			seen := make(map[string]int)
+			for i, ph := range phases {
+				for _, d := range ph.Domains {
+					if prev, ok := seen[d]; ok {
+						t.Errorf("I7D-10 (%s): domain %q duplicated across phases %d and %d: %+v", label, d, prev, i, phases)
+					}
+					seen[d] = i
+				}
+			}
+		}
+
+		// 1. detectedStacks already present in another phase (e.g. "coordinator"/"architect" or detected domain).
+		repoFull := t.TempDir()
+		if err := os.WriteFile(filepath.Join(repoFull, config.ConfigFilename), []byte("[stewardkit]\nschema_version = 1\nprofile = \"standard\"\norchestration_mode = \"subagents\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		resStack, err := MatchSkillsForPresetOrDomains(ctx, repoFull, PresetOrDomainsMatchOptions{
+			Preset:               "full-sdlc",
+			DetectedStackDomains: []string{"architect", "backend"},
+			Domains:              []string{"product-owner", "git-workflow"},
+			HomeDir:              t.TempDir(),
+			CacheDirOverride:     t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("MatchSkillsForPresetOrDomains(full-sdlc): %v", err)
+		}
+		assertNoCrossPhaseDupes("full-sdlc", resStack.Phases)
+
+		// 2. explicitDomains already present in a LATER phase (verifies pre-clone before injection).
+		resArena, err := MatchSkillsForPresetOrDomains(ctx, repoFull, PresetOrDomainsMatchOptions{
+			Preset:               "arena",
+			DetectedStackDomains: []string{"verifier", "backend"},
+			Domains:              []string{"triage", "git-workflow"},
+			HomeDir:              t.TempDir(),
+			CacheDirOverride:     t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("MatchSkillsForPresetOrDomains(arena): %v", err)
+		}
+		assertNoCrossPhaseDupes("arena", resArena.Phases)
+
+		// 3. explicit git-workflow placed into an earlier phase must NOT be duplicated into phases[len-1].
+		resDTB, err := MatchSkillsForPresetOrDomains(ctx, repoFull, PresetOrDomainsMatchOptions{
+			Preset:           "design-to-build",
+			Domains:          []string{"product-owner", "git-workflow"},
+			HomeDir:          t.TempDir(),
+			CacheDirOverride: t.TempDir(),
+		})
+		if err != nil {
+			t.Fatalf("MatchSkillsForPresetOrDomains(design-to-build): %v", err)
+		}
+		assertNoCrossPhaseDupes("design-to-build", resDTB.Phases)
+	})
 }

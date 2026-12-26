@@ -2091,6 +2091,45 @@ func TestDiscoverSkillsProjectGlobalConfigAndHermesHome(t *testing.T) {
 	if !strings.Contains(string(emptyMatchBytes), `"matches":[]`) {
 		t.Fatalf("expected empty JSON array for matches, got %s", string(emptyMatchBytes))
 	}
+
+	t.Run("i7d_1_mode_excluded_and_repoless_control", func(t *testing.T) {
+		exclHome := t.TempDir()
+		exclRepo := t.TempDir()
+		writeSkillFixture(t, filepath.Join(exclHome, ".claude", "skills"), "excluded-should-not-scan", "excluded-should-not-scan", "Hidden", "")
+		ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ucOpts := config.DefaultUserConfigInitOptions()
+		ucOpts.ExcludePaths = []string{exclRepo}
+		if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+			t.Fatal(err)
+		}
+
+		// ModeExcluded via RepoRoot fails closed with *SkillsError.
+		invExcl, err := DiscoverSkills(context.Background(), DiscoverOptions{
+			RepoRoot: exclRepo,
+			HomeDir:  exclHome,
+		})
+		if err == nil {
+			t.Fatalf("expected DiscoverSkills to fail closed on ModeExcluded, got %+v", invExcl)
+		}
+		var skillsErr *SkillsError
+		if !errors.As(err, &skillsErr) || !strings.Contains(err.Error(), "excluded by user config") {
+			t.Fatalf("unexpected error for ModeExcluded: %T %v", err, err)
+		}
+
+		// Negative control: repo-less discovery (RepoRoot == "") continues to succeed.
+		invRepoless, err := DiscoverSkills(context.Background(), DiscoverOptions{
+			HomeDir: exclHome,
+		})
+		if err != nil {
+			t.Fatalf("repo-less DiscoverSkills failed unexpectedly: %v", err)
+		}
+		if len(invRepoless.Skills) == 0 {
+			t.Fatalf("expected repo-less DiscoverSkills to find installed skill")
+		}
+	})
 }
 
 func TestExtractDiffAndPorcelainExemptRenameSemantics(t *testing.T) {

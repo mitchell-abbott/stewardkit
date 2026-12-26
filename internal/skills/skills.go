@@ -1210,6 +1210,9 @@ func discoverSkillsWithConfig(
 		}
 		applyCfg(resolved.Config)
 	}
+	if repoMode == config.ModeExcluded {
+		return nil, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
+	}
 
 	canonicalIDs := harnesses.CanonicalIDs()
 	var harnessesScanned []string

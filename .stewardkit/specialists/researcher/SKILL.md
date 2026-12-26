@@ -8,7 +8,7 @@ recommended_effort: medium
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
-generated_at: "2026-12-26T02:10:00Z"
+generated_at: "2026-12-26T02:55:00Z"
 ---
 
 # Codebase & Dependency Research Specialist (`researcher`) — StewardKit
@@ -19,7 +19,7 @@ generated_at: "2026-12-26T02:10:00Z"
 - **Runtime & Static Binary (`go.mod`):** Go `>= 1.26` (`go 1.26.0`), single static binary (`CGO_ENABLED=0 -trimpath`, zero runtime dependencies) targeting 6 release platforms (`darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`, `windows/amd64`, `windows/arm64`) and 3-OS CI (`ubuntu-latest`, `macos-latest`, `windows-latest`).
 - **Vetted Pure-Go Direct Dependencies (`go.mod`):** `github.com/spf13/cobra`, `github.com/spf13/pflag`, `github.com/pelletier/go-toml/v2`, `mvdan.cc/sh/v3`, `go.yaml.in/yaml/v4`, `github.com/yuin/goldmark`, `github.com/bmatcuk/doublestar/v4`, plus Go stdlib (`embed.FS` via `embed.go`, `os.Root`, `time/tzdata`, linear-time RE2 `regexp`). Always evaluate stdlib and existing vetted modules before noting any candidate dependency.
 - **Repository & Dual-Native Plugin Surface:**
-  - `cmd/stewardkit/main.go` + `embed.go` (`KitAssets` embedding `skills/steward-*/SKILL.md`, `rules/AGENTS.md`, `assets/logo.svg`, Antigravity `plugin.json`, and Claude Code `.claude-plugin/plugin.json` + `.claude-plugin/marketplace.json`).
+  - `cmd/stewardkit/main.go` + `embed.go` (`KitAssets` embedding `skills/steward-*/SKILL.md`, `rules/AGENTS.md`, `assets/logo.svg`, `hooks.json`, `hooks/hooks.json`, Antigravity `plugin.json`, and Claude Code `.claude-plugin/plugin.json` + `.claude-plugin/marketplace.json`).
   - `internal/` packages: `checkbar`, `checks`, `cli` (18 Cobra subcommands incl. `spec`), `config`, `detect`, `doctor`, `findings`, `fsutil`, `gitutil`, `harnesses`, `hooks`, `installer`, `markers`, `mdutil`, `nits`, `perfspecs`, `prescreens`, `scaffoldci`, `simplify`, `skills`, `sweepprep`, `sweepreceipt`, `templates`, `testparity`, `testparsers`, `testutil`, `timeutil`, `version`.
   - `tools/` pure-Go maintenance utilities (`bump-version`, `check-docs-parity`, `check-pr-target`, `render-manifests`), `.stewardkit/specialists/<domain>/SKILL.md`, canonical unmanaged repo rules (`AGENTS.md`), and living docs (`docs/intent.md`, `docs/how-it-works.md`, `docs/configuration.md`, `docs/tests.md`, `README.md`, `CHANGELOG.md`).
 - **Active Policy (`.stewardkit.toml`, `docs/intent.md`):** `mode = "project"`, `profile = "strict"`, `orchestration_mode = "auto"`, `require_specialist_skills = true`, `specialists.storage = "repo"`, `specialists.architect_handoff = "auto"`, `git.default_branch = "main"`, `git.push_policy = "on-delivery"`, `git.delivery_mode = "pull-request"`, `bar.protected_files = ["docs/intent.md"]`, `bar.blocked_new_globs`, `bar.ratchet_no_growth_globs`, `bar.require_tests_doc_parity = true`, `bar.no_test_figures_in_docs = true`.

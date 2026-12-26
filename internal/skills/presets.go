@@ -1604,21 +1604,27 @@ func MatchSkillsForPresetOrDomains(
 	if hasPreset {
 		phases = make([]SwarmPresetPhase, len(preset.Phases))
 		for i, ph := range preset.Phases {
-			phDoms := slices.Clone(ph.Domains)
-			// Inject detected & explicit stack domains into the target phase.
-			if (preset.Name == "full-sdlc" && i == 2) || (preset.Name == "arena" && i == 0) {
-				for _, sd := range detectedStacks {
-					if !slices.Contains(phDoms, sd) {
-						phDoms = append(phDoms, sd)
-					}
-				}
-			}
 			phases[i] = SwarmPresetPhase{
 				Name:    ph.Name,
-				Domains: phDoms,
+				Domains: slices.Clone(ph.Domains),
 			}
 		}
-		// Append any explicit --domain overrides to crew and the appropriate preset phase.
+		// Inject detected stack domains into the target phase without duplicating across phases.
+		stackTargetIdx := -1
+		switch preset.Name {
+		case "full-sdlc":
+			stackTargetIdx = 2
+		case "arena":
+			stackTargetIdx = 0
+		}
+		if stackTargetIdx >= 0 && stackTargetIdx < len(phases) {
+			for _, sd := range detectedStacks {
+				if !domainInAnyPhase(phases, sd) {
+					phases[stackTargetIdx].Domains = append(phases[stackTargetIdx].Domains, sd)
+				}
+			}
+		}
+		// Append any explicit --domain overrides to the appropriate preset phase without duplicating across phases.
 		for _, d := range explicitDomains {
 			targetIdx := len(phases) - 1
 			switch preset.Name {
@@ -1631,14 +1637,14 @@ func MatchSkillsForPresetOrDomains(
 			case "launch-readiness":
 				targetIdx = len(phases) - 1
 			}
-			if targetIdx >= 0 && targetIdx < len(phases) && !slices.Contains(phases[targetIdx].Domains, d) {
+			if targetIdx >= 0 && targetIdx < len(phases) && !domainInAnyPhase(phases, d) {
 				phases[targetIdx].Domains = append(phases[targetIdx].Domains, d)
 			}
 		}
 		// Orchestration-mode parity for mutating presets: auto-append git-workflow
 		// when delegating (`orchestration_mode != "single-agent"`), omit under `single-agent`.
 		if preset.Mutating && cfg.OrchestrationMode != "single-agent" {
-			if len(phases) > 0 && !slices.Contains(phases[len(phases)-1].Domains, "git-workflow") {
+			if len(phases) > 0 && !domainInAnyPhase(phases, "git-workflow") {
 				phases[len(phases)-1].Domains = append(phases[len(phases)-1].Domains, "git-workflow")
 			}
 		}
@@ -1763,4 +1769,13 @@ func MatchSkillsForPresetOrDomains(
 		TailorRequiredDomains:        rj.TailorRequiredDomains,
 		TierMap:                      rj.TierMap,
 	}, nil
+}
+
+func domainInAnyPhase(phases []SwarmPresetPhase, domain string) bool {
+	for _, ph := range phases {
+		if slices.Contains(ph.Domains, domain) {
+			return true
+		}
+	}
+	return false
 }

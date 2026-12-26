@@ -50,7 +50,7 @@ func resolveRequiredSkillReads(resolvedRepo string) []string {
 
 func collectCompactUserConfigWarnings(cfg *config.Config, opts CompactReminderOptions) []string {
 	var out []string
-	hasMasked := false
+	hasUserConfigDiag := false
 	if cfg != nil {
 		for _, w := range cfg.ConfigWarnings {
 			lower := strings.ToLower(w)
@@ -58,13 +58,12 @@ func collectCompactUserConfigWarnings(cfg *config.Config, opts CompactReminderOp
 				if !slices.Contains(out, w) {
 					out = append(out, w)
 				}
-				if strings.Contains(lower, "user_config_masked") {
-					hasMasked = true
-				}
+				hasUserConfigDiag = true
 			}
 		}
 	}
-	if !hasMasked {
+	hasLoadedUserConfig := cfg != nil && strings.TrimSpace(cfg.UserConfigPath) != ""
+	if !hasLoadedUserConfig && !hasUserConfigDiag {
 		if w := config.DetectMaskedUserConfigWarning(config.ResolveOptions{
 			HomeDir:  opts.HomeDir,
 			Env:      opts.Env,

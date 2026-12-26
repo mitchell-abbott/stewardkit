@@ -8,7 +8,7 @@ recommended_effort: medium
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
-generated_at: "2026-12-26T01:36:00Z"
+generated_at: "2026-12-26T02:55:00Z"
 ---
 
 # Backend Architecture & Systems Specialist (`stewardkit`)
@@ -19,8 +19,8 @@ generated_at: "2026-12-26T01:36:00Z"
 - **Vetted Pure-Go Dependency Surface (`go.mod`):** Direct zero-CGo dependencies — `github.com/spf13/cobra` (`github.com/spf13/pflag`), `github.com/pelletier/go-toml/v2`, `mvdan.cc/sh/v3`, `go.yaml.in/yaml/v4`, `github.com/yuin/goldmark`, and `github.com/bmatcuk/doublestar/v4` — alongside the Go standard library (`embed.FS`, `os.Root`, `time/tzdata`, linear-time RE2 `regexp`). Ask the owner to vet any new dependency before editing `go.mod`.
 - **Entrypoint & Embedded Kit Assets:**
   - `cmd/stewardkit/main.go` delegates immediately to `cli.Run(os.Args[1:], os.Stdout, os.Stderr)`.
-  - `embed.go` declares `KitAssets embed.FS` bundling `skills`, `rules/AGENTS.md`, `assets/logo.svg`, `plugin.json`, `.claude-plugin/plugin.json`, and `.claude-plugin/marketplace.json` directly inside the static executable so `install-global` and `init` work without a local git checkout.
-  - `tools/` houses pure-Go maintenance utilities (`tools/bump-version`, `tools/check-pr-target`, `tools/render-manifests`) kept separate from product packages.
+  - `embed.go` declares `KitAssets embed.FS` bundling `skills`, `rules/AGENTS.md`, `assets/logo.svg`, `hooks.json`, `hooks/hooks.json`, `plugin.json`, `.claude-plugin/plugin.json`, and `.claude-plugin/marketplace.json` directly inside the static executable so `install-global` and `init` work without a local git checkout.
+  - `tools/` houses pure-Go maintenance utilities (`tools/bump-version`, `tools/check-docs-parity`, `tools/check-pr-target`, `tools/render-manifests`) kept separate from product packages.
 - **Internal Package Map (`internal/`):**
   - Core platform & security primitives: `internal/config` (schema, 4-layer loader, serializer, backfill, upward repo-root resolution), `internal/fsutil` (`os.Root` containment, symlink/NTFS-junction detection, bounded UTF-8 reads, atomic writes, safe `PATH` executable resolution, process-group/Job-Object teardown, disk-space checks), `internal/gitutil` (shell-free bounded git runner & segment-aware `BlockedGlobMatcher`), `internal/timeutil` (embedded `time/tzdata` IANA validation & formatting), `internal/version`.
   - Plugin, shim, & workflow engines: `internal/cli` (18 Cobra subcommands + shell completions), `internal/harnesses` (19 first-class harness definitions & OS-aware path resolution), `internal/installer` (`init`, `sync`, `uninstall-repo`, `install-global`, `.gitignore`/`.gitattributes` updates), `internal/markers` (fence-aware managed block engine), `internal/templates`, `internal/detect`, `internal/scaffoldci`, `internal/hooks`, `internal/mdutil`, `internal/sweepreceipt`.
@@ -71,7 +71,7 @@ generated_at: "2026-12-26T01:36:00Z"
 
 - **Containment & Symlink Hardening:**
   - Always bound symlink resolution (`maxSymlinkHops = 40` via `fsutil.ResolvePathStrictCycles`), reject dangling or cyclic symlinks fail-closed, and keep `os.Root` handle stacks closed deterministically (`defer closeAll()`).
-  - Never allow `install-global --mode copy` to copy outside `antigravityPluginAssets` (`plugin.json`, `.claude-plugin`, `rules`, `skills`, `assets` / `assets/logo.svg`) so `.env`, `.stewardkit.local.toml`, and build artifacts never leak into `~/.gemini/config/plugins/stewardkit`.
+  - Never allow `install-global --mode copy` to copy outside `antigravityPluginAssets` (`plugin.json`, `.claude-plugin`, `rules`, `skills`, `assets` / `assets/logo.svg`, `hooks.json`, `hooks`) so `.env`, `.stewardkit.local.toml`, and build artifacts never leak into `~/.gemini/config/plugins/stewardkit`.
 - **Subprocess & Environment Hardening:**
   - Resolve external binaries (`git`, `gh`) solely via `fsutil.ResolveSafeExecutable` with `fsutil.GitExtraBlockedDirs`, rejecting relative `PATH` entries, CWD/repo decoys, and symlinks pointing into blocked dirs.
   - Always inject `GIT_TERMINAL_PROMPT=0` (`cleanGitEnv`) so headless CLI runs never hang waiting on credential prompts.
@@ -84,7 +84,7 @@ generated_at: "2026-12-26T01:36:00Z"
   - Stream large diffs with `gitutil.DiffToWriter` and `limitedBuffer` (canceling the subprocess on `onExceed`) rather than buffering unbounded output into memory.
 - **Linear-Time Parsing & Allocation Discipline:**
   - Rely strictly on Go stdlib RE2 (`regexp`) compiled once at package init — never compile regexes inside file/line loops in `internal/prescreens`, `internal/testparsers`, `internal/skills`, or `internal/markers`.
-  - Keep lookback and scanning windows O(1)-bounded (as in `clauseNegationWindowBytes` and `maxStep0LookbackBytes` in `internal/skills/validate.go`) and reuse compiled segment matchers and DP scratch buffers (`gitutil.CompileBlockedStagedGlobs` / `BlockedGlobMatcher`) on repeated path checks.
+  - Keep lookback and scanning windows O(1)-bounded (as in `clauseNegationWindowBytes` in `internal/skills/validate.go`) and reuse compiled segment matchers and DP scratch buffers (`gitutil.CompileBlockedStagedGlobs` / `BlockedGlobMatcher`) on repeated path checks.
   - Cache validated IANA timezone locations in `timeutil.locationCache` (`sync.Map`), use `strings.Builder` / `bytes.Buffer` for multi-line rendering instead of repeated string concatenation, and verify zero data races under `go test -race`.
 
 ## Testing & Verification Idioms
@@ -129,6 +129,8 @@ generated_at: "2026-12-26T01:36:00Z"
   - Never allow Lead to edit repository files or run mutating git/PR commands directly when subagents are active (`subagents`, or `auto` with subagents), and never fabricate delegation when running under `single-agent` or fallback mode.
   - Never push post-sweep code or test edits without a fresh re-sweep (`stewardkit sweep-prep` plus fresh read-only re-review), and never merge PRs before required CI/status checks pass.
   - Never skip independent triage or Round 2+ pre-commit fix-verification triage (`stewardkit sweep-prep --pre-commit`).
+  - Re-read `steward-orchestrate`, `steward-sweep`, and the active `coordinator` `SKILL.md` on Turn 0, after context compaction, and before starting a new branch (Hard Ban #4).
+  - Whole-class sibling sweep: never patch or report a single hunk site of a multi-site failure class; require a `Sibling-Class Coverage Table` and fail closed in Round 2+ pre-commit fix-verify (`--siblings-checked <N>`) (Hard Ban #5).
   - Never edit `docs/intent.md` (or any entry in `bar.protected_files`) without explicit owner approval, never weaken safety guards or narrow standing workflow rules, never force-push, and never stage `.env`, `.stewardkit.local.toml`, or other `git.blocked_staged_globs` files.
 - **Rolling Release Branch Targeting (`AGENTS.md`):**
   - Target `release/next` for all releasable backend PRs touching `cmd/`, `internal/`, `embed.go`, `embed_test.go`, `go.mod`, `go.sum`, skills, rules, manifests, user/technical docs, tests, or `.stewardkit.toml`.

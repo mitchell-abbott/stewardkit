@@ -9664,6 +9664,31 @@ func TestSweepPrepArchitectSpecAttachment(t *testing.T) {
 		if strings.Contains(baseRep.BundleMarkdown, "## Architect Spec Contract") {
 			t.Errorf("expected Architect Spec skipped on --baseline")
 		}
+
+		// I7D-3: Library-level guard rejects ArchSpecPath / NoArchSpec combined with ScopePaths.
+		var spErr *SweepPrepError
+		if _, err := PrepareSweep(ctx, repo, SweepOptions{
+			Simplify:      true,
+			ScopePaths:    []string{"pkg/a.go"},
+			ArchSpecPath:  "/tmp/spec.md",
+			SkipChecks:    true,
+			IncludeSkills: Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   ampleDisk,
+		}); !errors.As(err, &spErr) || !strings.Contains(err.Error(), "cannot combine --arch-spec with --scope") {
+			t.Errorf("expected *SweepPrepError for ArchSpecPath+ScopePaths, got %v", err)
+		}
+		if _, err := PrepareSweep(ctx, repo, SweepOptions{
+			Simplify:      true,
+			ScopePaths:    []string{"pkg/a.go"},
+			NoArchSpec:    true,
+			SkipChecks:    true,
+			IncludeSkills: Bool(false),
+			HomeDir:       home,
+			DiskUsageFn:   ampleDisk,
+		}); !errors.As(err, &spErr) || !strings.Contains(err.Error(), "cannot combine --no-arch-spec with --scope") {
+			t.Errorf("expected *SweepPrepError for NoArchSpec+ScopePaths, got %v", err)
+		}
 	})
 
 	t.Run("corrupt_and_symlink_branch_spec_store_fails_closed", func(t *testing.T) {

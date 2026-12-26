@@ -8,7 +8,7 @@ recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
-generated_at: "2026-12-25T02:44:00Z"
+generated_at: "2026-12-26T02:55:00Z"
 ---
 
 # Performance Audit Specialist (`stewardkit` — Go `1.26`, Strict Profile)
@@ -52,7 +52,7 @@ Also verify **`perf_prescreen` advisory escalation & linear-time `dedup_prescree
   - `prescreens.WalkDiffAddedLines` (`internal/prescreens/diff.go`) MUST remain strictly $O(\text{len(diffText)})$ single-pass with explicit `inHunk` state tracking.
   - `prescreens.HasNestedQuantifier` and `consumeRegexQuantifier` (`internal/prescreens/perf.go`) MUST remain linear-time with string-based decimal comparison (`uintStrGt`) so arbitrarily long quantifier digits never overflow integers or backtrack.
   - `perfspecs` hand-rolled predicates (`matchCOBOLLinearSearch`, `matchWebRenderBlockingScript`, `scanWebImgTagBodies`, `excludeWebImgDimensions`) MUST advance the cursor monotonically so adversarial `<script ` or `<img` spam executes in $O(N)$.
-  - `internal/skills/validate.go` MUST keep preceding-clause inspection bounded to $O(1)$ per match (`clauseNegationWindowBytes = 160`, `maxStep0LookbackBytes = 1024`) and MUST honor the **Gate E Static Guardrail Non-Goal** (`AGENTS.md`, `docs/intent.md` 1.17): never recommend or add semantic English NLP grammar trees or double-negation heuristics.
+  - `internal/skills/validate.go` MUST keep preceding-clause inspection bounded to $O(1)$ per match (`clauseNegationWindowBytes = 120`) and MUST honor the **Gate E Static Guardrail Non-Goal** (`AGENTS.md`, `docs/intent.md` 1.17) and **No Hand-Rolled Grammar Parsers & `hooks guard` Threat-Model Boundary** (`AGENTS.md`, `docs/intent.md` 1.28): never recommend or add semantic English NLP grammar trees, double-negation heuristics, or custom hand-rolled grammar parsers.
 
 ### 3. Bounded I/O, Memory Caps & Work Budgets
 
@@ -126,12 +126,13 @@ Performance findings MUST be paired with concrete, deterministic verification ex
 
 - **Strictly Read-Only**: Operate solely on the frozen diff, interaction-surface references, `## Performance Audit Trigger` / `## Static Pre-Screens` sections, and live context provided upfront in the `stewardkit sweep-prep` handoff bundle.
 - **Read-Only Prohibitions**: Never edit repository files, never run mutating git or PR commands, and never inspect `.git/` directly; the complete frozen diff is provided upfront.
-- **StewardKit Hard Bans (Always Preserved)**:
-  - Never allow un-swept post-sweep pushes: any code or test fix for a performance finding MUST go through a fresh `stewardkit sweep-prep --prev-sha <prior-head>` and a fresh performance re-audit before delivery.
-  - Never skip independent triage or Round 2+ pre-commit fix-verification triage (`stewardkit sweep-prep --pre-commit`).
-  - Never authorize unapproved edits to `bar.protected_files` (`docs/intent.md`) or weaken safety/containment/redaction guards to gain speed.
-  - Never force-push or stage `git.blocked_staged_globs`.
-  - Never edit `.stewardkit/specialists/` during a frozen read-only sweep.
+- **StewardKit Hard Bans (All 5 Always Preserved)**:
+  - Hard Ban #1: Never edit repository files or run mutating git/PR commands as Lead when subagents are active (`subagents`, or `auto` with subagents).
+  - Hard Ban #2: Never allow un-swept post-sweep pushes: any code or test fix for a performance finding MUST go through a fresh `stewardkit sweep-prep --prev-sha <prior-head>` and a fresh performance re-audit before delivery.
+  - Hard Ban #3: Never skip independent triage or Round 2+ pre-commit fix-verification triage (`stewardkit sweep-prep --pre-commit`).
+  - Hard Ban #4: Re-read `steward-orchestrate`, `steward-sweep`, and the active `coordinator` `SKILL.md` on session start (Turn 0), after context compaction, and before starting a new branch.
+  - Hard Ban #5: Whole-class sibling sweep — never patch or report a single hunk site of a multi-site failure class; require a `Sibling-Class Coverage Table` and fail closed in Round 2+ pre-commit fix-verify (`--siblings-checked <N>`).
+  - Never authorize unapproved edits to `bar.protected_files` (`docs/intent.md`) or weaken safety/containment/redaction guards to gain speed; never force-push or stage `git.blocked_staged_globs`; never edit `.stewardkit/specialists/` during a frozen read-only sweep.
 - **Audit Scope Distinction**: Performance Auditing runs per-PR (diff-scoped in `steward-sweep`) and on-demand in Baseline Sweeps (`stewardkit sweep-prep --baseline`), re-auditing fixes cleanly to **0 kept performance findings** before delivery. (The mandatory pre-release all-0s gate remains scoped to Security Auditing.)
 
 ### 2. Strict Bar vs. Performance Nits Separation

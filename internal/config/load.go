@@ -704,8 +704,17 @@ func isTempDirPath(p string) bool {
 
 // DetectMaskedUserConfigWarning returns a user_config_masked diagnostic string
 // when XDG_CONFIG_HOME points to a temporary directory outside HOME on POSIX
-// platforms, or "" when no masking is detected.
+// platforms without a user config file present, or "" when a user config file
+// exists, is inaccessible, or no masking is detected.
 func DetectMaskedUserConfigWarning(opts ResolveOptions) string {
+	ucFile, err := UserConfigPath(opts)
+	if err != nil {
+		return ""
+	}
+	exists, _, diagWarn, err := inspectUserConfigPathWithDiagnostic(ucFile)
+	if err != nil || exists || diagWarn != "" {
+		return ""
+	}
 	return detectMaskedUserConfigWarning(opts)
 }
 

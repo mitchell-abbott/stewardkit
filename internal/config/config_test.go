@@ -4373,6 +4373,25 @@ func TestBarBlockedNewAndRatchetNoGrowthGlobs(t *testing.T) {
 		}); !strings.Contains(got, "user_config_masked") {
 			t.Fatalf("DetectMaskedUserConfigWarning = %q, want user_config_masked", got)
 		}
+
+		// I7D-2: temp XDG_CONFIG_HOME WITH an existing stewardkit/config.toml MUST return "".
+		cfgFile := filepath.Join(xdgTmp, "stewardkit", config.UserConfigFilename)
+		if err := os.MkdirAll(filepath.Dir(cfgFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfgFile, []byte("[stewardkit]\nschema_version = 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := config.DetectMaskedUserConfigWarning(config.ResolveOptions{
+			HomeDir:  tmpHome,
+			Platform: "linux",
+			Env: map[string]string{
+				"HOME":            tmpHome,
+				"XDG_CONFIG_HOME": xdgTmp,
+			},
+		}); got != "" {
+			t.Fatalf("DetectMaskedUserConfigWarning with existing config.toml = %q, want empty", got)
+		}
 	})
 
 	t.Run("I7B_4_user_config_flat_items_41_key_completeness", func(t *testing.T) {

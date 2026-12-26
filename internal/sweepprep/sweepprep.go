@@ -3329,6 +3329,12 @@ func PrepareSweep(ctx context.Context, repoRoot string, opts SweepOptions) (*Swe
 	if len(opts.ScopePaths) > 0 && opts.PrevSHA != nil {
 		return nil, &SweepPrepError{Msg: "cannot combine --scope with --prev-sha"}
 	}
+	if strings.TrimSpace(opts.ArchSpecPath) != "" && len(opts.ScopePaths) > 0 {
+		return nil, &SweepPrepError{Msg: "cannot combine --arch-spec with --scope"}
+	}
+	if opts.NoArchSpec && len(opts.ScopePaths) > 0 {
+		return nil, &SweepPrepError{Msg: "cannot combine --no-arch-spec with --scope"}
+	}
 	if opts.PreCommit {
 		return preparePreCommitSweep(ctx, repoRoot, opts)
 	}

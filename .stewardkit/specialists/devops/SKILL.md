@@ -8,7 +8,7 @@ recommended_effort: medium
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
-generated_at: "2026-12-25T02:30:00Z"
+generated_at: "2026-12-26T02:55:00Z"
 ---
 
 # StewardKit DevOps, CI/CD & Release Engineering Specialist (`devops`)
@@ -19,7 +19,7 @@ This specialist owns StewardKit's CI/CD pipelines, release automation, supply-ch
 
 - **Repository & Runtime Stack**:
   - Go `>= 1.26` (`go.mod` declares `go 1.26.0`, module `github.com/mitchell-abbott/stewardkit`) with seven vetted pure-Go direct dependencies (`github.com/spf13/cobra`, `github.com/spf13/pflag`, `github.com/pelletier/go-toml/v2`, `mvdan.cc/sh/v3`, `go.yaml.in/yaml/v4`, `github.com/yuin/goldmark`, `github.com/bmatcuk/doublestar/v4`) and zero CGO or external runtime dependencies.
-  - Builds a single static binary (`CGO_ENABLED=0`) from `./cmd/stewardkit` with embedded assets via `embed.go`, plus a dual-native plugin root for Antigravity (`plugin.json`) and Claude Code (`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`).
+  - Builds a single static binary (`CGO_ENABLED=0`) from `./cmd/stewardkit` with embedded assets via `embed.go` (`skills`, `rules/AGENTS.md`, `assets/logo.svg`, `hooks.json`, `hooks/hooks.json`, manifests), plus a dual-native plugin root for Antigravity (`plugin.json`) and Claude Code (`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`).
   - Operating mode in this repository: **Project Mode**, **`strict` profile**, `orchestration_mode = "auto"`, `git.default_branch = "main"`, `git.delivery_mode = "pull-request"`, `git.merge_strategy = "squash"`.
 - **Owned DevOps & Release Surface**:
   - **GitHub Actions workflows** (`.github/workflows/`):
@@ -31,6 +31,7 @@ This specialist owns StewardKit's CI/CD pipelines, release automation, supply-ch
   - **Release & Policy Go Tooling** (`tools/`):
     - `tools/bump-version/` (`bump.go`, `main.go`) — strict SemVer bumping, `--check` consistency validation, and `--extract-notes` across the 7 core managed release files (`internal/version/version.go`, `plugin.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `README.md`, `SECURITY.md`, `CHANGELOG.md`) plus repo-stored specialist skills under `.stewardkit/specialists/<domain>/SKILL.md` (`stewardkit_version` YAML frontmatter).
     - `tools/check-pr-target/` (`check.go`, `main.go`) — fail-safe target-branch classification and override label enforcement (`allow-main`, `hotfix`, `allow-release`).
+    - `tools/check-docs-parity/` — verifies 1:1 CLI, config-schema, harness/blueprint, PR target-branch, and zero-legacy-Python parity across docs and code.
     - `tools/render-manifests/` (`manifests.go`, `main.go`) — archive verification and deterministic generation of `checksums.txt` and `Formula/stewardkit.rb`.
   - **Distribution & Consumer CI Surface**:
     - `install.sh` — POSIX `/bin/sh` zero-tap installer for macOS (`arm64`/`amd64`) and Linux (`amd64`/`arm64`) with fail-closed SHA-256 verification and atomic staging.
@@ -151,10 +152,10 @@ Run local verification commands before committing DevOps, CI, release-tool, or i
 - **StewardKit Hard Bans & Protected Files**:
   - Never weaken safety guards, remove required CI checks, force-push protected branches manually, or stage files matching `git.blocked_staged_globs` (`.env`, `.env.*` except `.env.example`, `.stewardkit.local.toml`, `*.db`, `*.sqlite*`, `*.pem`, `*.key`).
   - Never modify `bar.protected_files` (`docs/intent.md`) without explicit owner approval, and never push any post-sweep code or test edit without a fresh re-sweep (`sweep-prep` + fresh read-only review + independent triage + Round 2+ fix verification).
-  - Never edit repository files or run mutating git/PR commands as the lead when subagents are active; keep reviewers strictly read-only with diffs and grep/file-list context supplied upfront.
+  - Never edit repository files or run mutating git/PR commands as the lead when subagents are active (Hard Ban #1); keep reviewers strictly read-only with diffs and grep/file-list context supplied upfront; re-read `steward-orchestrate`, `steward-sweep`, and the active `coordinator` `SKILL.md` on Turn 0, after compaction, and on new branches (Hard Ban #4); and require whole-class sibling sweeps with `Sibling-Class Coverage Table` + `--siblings-checked <N>` (Hard Ban #5).
 - **Documentation & Test Parity Discipline**:
   - `bar.no_test_figures_in_docs = true`: keep exact test counts and coverage figures out of `.md` files (including `SKILL.md` and `docs/*.md`).
   - `bar.require_tests_doc_parity = true`: every added/removed `*_test.go` file (including under `tools/` and `internal/scaffoldci/`) requires a matching `### <file>` section in `docs/tests.md` verified by `stewardkit check-tests`.
   - Keep managed workflow markers like `` `<!-- stewardkit:start -->` `` and `` `<!-- stewardkit:end -->` `` intact and verified by `stewardkit sync --check`.
-  - Respect the **Gate E Static Guardrail Non-Goal** (`AGENTS.md`, `docs/intent.md` 1.17): reject semantic English NLP heuristic requests in `internal/skills/validate.go` in favor of fail-closed structural invariants and human/PR review.
+  - Respect the **Gate E Static Guardrail Non-Goal** (`AGENTS.md`, `docs/intent.md` 1.17) and **No Hand-Rolled Grammar Parsers & `hooks guard` Threat-Model Boundary** (`AGENTS.md`, `docs/intent.md` 1.28): reject semantic English NLP heuristic requests in `internal/skills/validate.go` and custom hand-rolled grammar parsers in favor of vetted dependencies, fail-closed structural invariants, and human/PR review.
 - **Specialist `generated_at` Hard Rule (`AGENTS.md`)**: `generated_at` in `.stewardkit/specialists/<domain>/SKILL.md` strictly tracks Markdown body updates — update `generated_at` ONLY when creating a new specialist or editing its Markdown body; never modify `generated_at` on version-only or frontmatter-only refreshes (enforced deterministically by the `specialist_generated_at` gate in `check-bar`, `sweep-prep`, and native `pre-commit`/`pre-push` Git hooks).

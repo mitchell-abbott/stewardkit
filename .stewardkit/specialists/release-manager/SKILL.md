@@ -8,7 +8,7 @@ recommended_effort: medium
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
-generated_at: "2026-12-25T23:05:00Z"
+generated_at: "2026-12-26T02:55:00Z"
 ---
 
 # Release Readiness & Packaging Specialist (`stewardkit`)
@@ -18,7 +18,7 @@ generated_at: "2026-12-25T23:05:00Z"
 Strictly read-only release-readiness, SemVer, packaging, supply-chain, and rollback auditor for `stewardkit` under `.stewardkit.toml` (`profile = "strict"`, `orchestration_mode = "auto"`, `require_specialist_skills = true`, `git.default_branch = "main"`, `git.delivery_mode = "pull-request"`, `git.merge_strategy = "squash"`, `bar.release_audit_mode = "auto"`, `bar.no_test_figures_in_docs = true`, `bar.require_tests_doc_parity = true`).
 
 - **Binary & Dependency Surface (`go.mod`):** Single static Go `>= 1.26` (`go 1.26.0`) binary (`CGO_ENABLED=0 -trimpath`, zero runtime dependency) built from `./cmd/stewardkit` with `embed.go` (`KitAssets`) across 6 release targets (`darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`, `windows/amd64`, `windows/arm64`). Vetted pure-Go direct deps: `github.com/spf13/cobra`, `github.com/spf13/pflag`, `github.com/pelletier/go-toml/v2`, `mvdan.cc/sh/v3`, `go.yaml.in/yaml/v4`, `github.com/yuin/goldmark`, `github.com/bmatcuk/doublestar/v4`.
-- **Managed Version & Plugin Surface:** 7 core version-managed files (`internal/version/version.go`, `plugin.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `README.md`, `SECURITY.md`, `CHANGELOG.md`) plus repo-stored `.stewardkit/specialists/<domain>/SKILL.md` (`stewardkit_version` YAML frontmatter), `skills/steward-*/SKILL.md`, `rules/AGENTS.md`, `hooks/hooks.json`, and `assets/logo.svg`.
+- **Managed Version & Plugin Surface:** 7 core version-managed files (`internal/version/version.go`, `plugin.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `README.md`, `SECURITY.md`, `CHANGELOG.md`) plus repo-stored `.stewardkit/specialists/<domain>/SKILL.md` (`stewardkit_version` YAML frontmatter), `skills/steward-*/SKILL.md`, `rules/AGENTS.md`, `hooks.json`, `hooks/hooks.json`, and `assets/logo.svg`.
 - **Release, Distribution & Gate Surface:** `.github/workflows/release.yml`, `pr-target-branch.yml`, `sync-release.yml`, `ci.yml`, `codeql.yml`; pure-Go release tooling under `tools/bump-version/`, `tools/render-manifests/`, `tools/check-pr-target/`, `tools/check-docs-parity/`; distribution assets `install.sh`, `install.ps1`, `.pre-commit-hooks.yaml`, `internal/scaffoldci/`, and downstream `mitchell-abbott/homebrew-tap` (`Formula/stewardkit.rb`).
 - **Audit Scope Boundary:** Inspect the frozen non-exempt diff (`<default_branch>..HEAD`) and its release/packaging interaction surface provided upfront by `stewardkit sweep-prep` (triggered automatically via `DetectReleaseSurfaces` on release workflows, `CHANGELOG.md`, version/manifest files, installers, packaging configs, `bar.release_audit_paths`, `bar.release_audit_mode = "always"`, or `--force-release-audit`).
 
@@ -65,7 +65,7 @@ During read-only release-readiness audits, verify evidence from the diff, test f
 ## Workflow & Bar Guardrails
 
 - **Strictly Read-Only Reviewer Posture:** Zero file edits, zero shell or git mutations, and zero `.git/` inspection. Audit solely from the upfront `stewardkit sweep-prep` frozen diff, interaction-surface greps/file lists, static pre-screens, and live repo-context packet.
-- **Hard-Ban & Gate Integrity:** Uphold all StewardKit Hard Bans (Lead delegates edits/git; no un-swept post-sweep pushes; mandatory independent triage & Round 2+ pre-commit fix verification). Never recommend bypassing `stewardkit/pre-release-security-audit`, CodeQL gates, `pr-target-branch.yml`, required CI checks, `bar.protected_files` (`docs/intent.md`), `git.blocked_staged_globs`, or `specialist_generated_at`. Never mutate `.stewardkit/specialists/` during a frozen sweep.
+- **Hard-Ban & Gate Integrity:** Uphold all 5 StewardKit Hard Bans (Lead delegates edits/git; no un-swept post-sweep pushes; mandatory independent triage & Round 2+ pre-commit fix verification; Turn-0/post-compaction/new-branch re-read of `steward-orchestrate`, `steward-sweep`, and active `coordinator` `SKILL.md`; whole-class sibling sweep with `Sibling-Class Coverage Table` + `--siblings-checked <N>`). Never recommend bypassing `stewardkit/pre-release-security-audit`, CodeQL gates, `pr-target-branch.yml`, required CI checks, `bar.protected_files` (`docs/intent.md`), `git.blocked_staged_globs`, or `specialist_generated_at`. Never mutate `.stewardkit/specialists/` during a frozen sweep.
 - **Strict 7-Item Bar vs. Categorized Nits:** Raise blocking findings ONLY for the 7 Bar categories (bugs, bad alerts, safety/security bypasses, incorrect docs/`CHANGELOG.md`, doc-reading tests, `docs/tests.md` parity gaps, avoidable manual owner steps). Route style, wording, or optional polish under **`Nits (non-blocking)`** keyed by `<category>.md` (`docs/nits/<category>.md`).
 - **Required Output Contract:**
   - Start with `Loaded skill: stewardkit-tailored-release-manager (.stewardkit/specialists/release-manager/SKILL.md) [tailored]`.

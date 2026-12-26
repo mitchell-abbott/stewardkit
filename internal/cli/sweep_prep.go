@@ -184,11 +184,12 @@ func sweepAuditStatusRows(report *sweepprep.SweepPrepReport) [][3]string {
 
 func validateSweepPrepFlagConflicts(
 	flags *pflag.FlagSet,
-	freezeFlag, unfreezeFlag, preCommit, baseline, simplifyMode, noAutoRefs, noPrescreens, forceVerifierAudit, forceReleaseAudit bool,
+	freezeFlag, unfreezeFlag, preCommit, baseline, simplifyMode, noAutoRefs, noPrescreens, forceVerifierAudit, forceReleaseAudit, noArchSpec bool,
 	scopePaths, grepPatterns []string,
 ) error {
 	hasScope := len(scopePaths) > 0
 	hasPrevSHA := flags.Changed("prev-sha")
+	hasArchSpec := flags.Changed("arch-spec")
 	rules := []struct {
 		conflict bool
 		msg      string
@@ -216,6 +217,12 @@ func validateSweepPrepFlagConflicts(
 		{baseline && noPrescreens, "cannot combine --baseline with --no-prescreens"},
 		{baseline && forceVerifierAudit, "cannot combine --baseline with --force-verifier-audit"},
 		{baseline && forceReleaseAudit, "cannot combine --baseline with --force-release-audit"},
+		{hasArchSpec && baseline, "cannot combine --arch-spec with --baseline"},
+		{hasArchSpec && unfreezeFlag, "cannot combine --arch-spec with --unfreeze"},
+		{hasArchSpec && hasScope, "cannot combine --arch-spec with --scope"},
+		{noArchSpec && baseline, "cannot combine --no-arch-spec with --baseline"},
+		{noArchSpec && unfreezeFlag, "cannot combine --no-arch-spec with --unfreeze"},
+		{noArchSpec && hasScope, "cannot combine --no-arch-spec with --scope"},
 	}
 	for _, r := range rules {
 		if r.conflict {
@@ -274,7 +281,7 @@ func (a *App) newSweepPrepCommand() *cobra.Command {
 			}
 			if err := validateSweepPrepFlagConflicts(
 				flags,
-				freezeFlag, unfreezeFlag, preCommit, baseline, simplifyMode, noAutoRefs, noPrescreens, forceVerifierAudit, forceReleaseAudit,
+				freezeFlag, unfreezeFlag, preCommit, baseline, simplifyMode, noAutoRefs, noPrescreens, forceVerifierAudit, forceReleaseAudit, noArchSpec,
 				scopePaths, grepPatterns,
 			); err != nil {
 				return a.emitError("sweep-prep", err, common.asJSON)

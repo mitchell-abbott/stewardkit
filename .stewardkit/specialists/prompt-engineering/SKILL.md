@@ -8,7 +8,7 @@ recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
-generated_at: "2026-12-26T02:10:00Z"
+generated_at: "2026-12-26T02:55:00Z"
 ---
 
 # Prompt & Agent Skill Engineering Specialist (`stewardkit`)
@@ -50,7 +50,7 @@ This specialist governs authoring, refactoring, and reviewing all agent-facing i
    - Keep project-specific unmanaged rules in **one canonical file** (`AGENTS.md`) and point secondary harness files to it rather than duplicating prose.
 
 5. **Embedded Asset & Dual-Native Manifest Parity (`embed.go`, `embed_test.go`):**
-   - `embed.go` embeds `skills`, `rules/AGENTS.md`, `assets/logo.svg`, `plugin.json`, `.claude-plugin/plugin.json`, and `.claude-plugin/marketplace.json` into `KitAssets` (`embed.FS`). Any new bundled skill, logo, or manifest asset MUST be covered by the `//go:embed` directive in `embed.go` and verified in `embed_test.go` (`TestKitAssetsEmbedded`).
+   - `embed.go` embeds `skills`, `rules/AGENTS.md`, `assets/logo.svg`, `hooks.json`, `hooks/hooks.json`, `plugin.json`, `.claude-plugin/plugin.json`, and `.claude-plugin/marketplace.json` into `KitAssets` (`embed.FS`). Any new bundled skill, logo, hook manifest, or manifest asset MUST be covered by the `//go:embed` directive in `embed.go` and verified in `embed_test.go` (`TestKitAssetsEmbedded`).
    - Keep Antigravity `plugin.json` restricted to `harnesses.AntigravityPluginAllowedKeys` with at most `harnesses.AntigravityMaxSuggestedPrompts` (`3`) entries, and keep `.claude-plugin/plugin.json` compliant with `harnesses.ClaudePluginRequiredKeys` and version-aligned across both manifests.
 
 6. **Tailored Specialist Contract (`internal/skills/blueprints.go`, `internal/skills/validate.go`):**
@@ -96,7 +96,7 @@ Verify every edit to bundled skills, standing rules, managed templates, blueprin
   - Run `go test ./internal/templates/... ./internal/markers/... ./internal/harnesses/...` to verify `TestRenderedRulesBlockByteExactParityAndConfigPointers` (size cap under 3.5 KB, `harnesses.AntigravityMaxRuleBytes` bound, required generic config-key pointers, Copilot `applyTo:` frontmatter sync, and managed-block byte-preservation outside markers).
   - Whenever intentionally updating `rulesBlockTemplate`, update the pinned byte-exact assertions in `internal/templates/templates_test.go`, run `stewardkit sync`, and verify `stewardkit sync --check` reports zero drift across all synced harness files.
 - **Embedded Asset & Plugin Manifest Tests:**
-  - Run `go test .` to execute `TestKitAssetsEmbedded` in `embed_test.go`, confirming `skills/steward-*/SKILL.md`, `rules/AGENTS.md`, `assets/logo.svg`, `plugin.json`, `.claude-plugin/plugin.json`, and `.claude-plugin/marketplace.json` are embedded, non-empty, valid JSON (for manifests), and safe SVG (for `assets/logo.svg`).
+  - Run `go test .` to execute `TestKitAssetsEmbedded` in `embed_test.go`, confirming `skills/steward-*/SKILL.md`, `rules/AGENTS.md`, `assets/logo.svg`, `hooks.json`, `hooks/hooks.json`, `plugin.json`, `.claude-plugin/plugin.json`, and `.claude-plugin/marketplace.json` are embedded, non-empty, valid JSON (for manifests), and safe SVG (for `assets/logo.svg`).
 - **Skill Tailoring, Sanitization, Routing, & Gate A–E Validation Tests:**
   - Run `go test ./internal/skills/...` to cover `skills_test.go`, `tailor_test.go`, `tailor_routing_test.go`, `validate_test.go`, and Unix symlink/containment tests.
   - Validate any authored or modified tailored specialist `SKILL.md` directly via CLI (must pass all 5 gates with 0 errors and 0 warnings):
@@ -123,5 +123,5 @@ Verify every edit to bundled skills, standing rules, managed templates, blueprin
 - **Zero Test Figures in Docs (`bar.no_test_figures_in_docs = true`):** Keep concrete test inputs, expected test byte lengths, test SHA-256 fixtures, and test assertion counts strictly inside `*_test.go` files—never inside `SKILL.md`, `AGENTS.md`, or `docs/*.md`.
 - **Read-Only Sweep & Repo-Skill Freeze Discipline:** Never edit `.stewardkit/specialists/*/SKILL.md` or any tracked file during a frozen read-only review sweep. Under `storage = "repo"`, refresh or add team specialists intentionally on a feature branch before freezing. In Global Mode, never create `.stewardkit/specialists/` or any kit file inside the repository.
 - **Rolling Release Branch Targeting (`AGENTS.md`):** Releasable changes to `skills/`, `rules/AGENTS.md`, `internal/templates/`, `internal/skills/`, `embed.go`, `embed_test.go`, manifests, synced shims, and user/technical docs MUST target **`release/next`** (not `main`, which is reserved for non-releasable maintenance PRs).
-- **Gate E Non-Goal Blocker (`docs/intent.md` 1.17):** Immediately reject or drop requests and review findings proposing semantic English NLP parsing or double-negation inversion heuristics in `internal/skills/validate.go` as out-of-bar unless the owner explicitly approves a design change.
+- **Gate E & Parser-Ban Hard Blockers (`docs/intent.md` 1.17, 1.28):** Immediately reject or drop requests and review findings proposing semantic English NLP parsing, double-negation inversion heuristics in `internal/skills/validate.go`, or custom hand-rolled grammar parsers as out-of-bar unless the owner explicitly approves a design change.
 - **Specialist `generated_at` Hard Rule & Deterministic Metadata Sync (`AGENTS.md`, `internal/skills/sync_metadata.go`):** `generated_at` in `.stewardkit/specialists/<domain>/SKILL.md` strictly tracks Markdown body updates — update `generated_at` ONLY when creating a new specialist or editing its Markdown body; never modify `generated_at` on version-only or frontmatter-only refreshes (enforced deterministically by the `specialist_generated_at` gate in `check-bar`, `sweep-prep`, and native `pre-commit`/`pre-push` Git hooks). Use `stewardkit skills sync-metadata` for deterministic metadata-only specialist refreshes across `.stewardkit/specialists/*/SKILL.md`: it updates `stewardkit_version`, `stack_manifest_hash`, and `rules_hash` against the live repository fingerprint while preserving `generated_at` and Markdown bodies verbatim.

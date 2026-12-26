@@ -993,6 +993,37 @@ func TestSkillsTailorRound2CLIRegressions(t *testing.T) {
 			t.Errorf("expected UPDATED and WARN rows in human table output, got:\n%s", updOut)
 		}
 	})
+
+	t.Run("i7d_1_skills_list_and_match_fail_closed_in_mode_excluded", func(t *testing.T) {
+		exclHome := t.TempDir()
+		exclRepo := t.TempDir()
+		ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: exclHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ucOpts := config.DefaultUserConfigInitOptions()
+		ucOpts.ExcludePaths = []string{exclRepo}
+		if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name string
+			args []string
+		}{
+			{"skills_list", []string{"skills", "list", exclRepo, "--home", exclHome, "--json"}},
+			{"skills_match_query", []string{"skills", "match", "backend", "--repo", exclRepo, "--home", exclHome, "--json"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				code, out, errOut := runCLI(t, nil, tc.args...)
+				if code != 1 {
+					t.Fatalf("%v expected exit 1 on ModeExcluded, got %d (out=%s err=%s)", tc.args, code, out, errOut)
+				}
+				if !strings.Contains(out+errOut, "excluded by user config") {
+					t.Fatalf("%v missing ModeExcluded detail: out=%s err=%s", tc.args, out, errOut)
+				}
+			})
+		}
+	})
 }
 
 func TestSkillsValidateBatchCLI(t *testing.T) {

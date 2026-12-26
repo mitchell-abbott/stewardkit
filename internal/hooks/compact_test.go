@@ -525,6 +525,49 @@ func TestHooksCompactReminderHardeningRegressions(t *testing.T) {
 			t.Fatalf("BuildCompactReminder(global git repo) expected non-empty reminder, got %+v", gitRem)
 		}
 	})
+
+	t.Run("I7D_2_collectCompactUserConfigWarnings_temp_xdg_and_dedup", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		xdgTmp, err := os.MkdirTemp("", "stewardkit-xdg-i7d2-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(xdgTmp) })
+
+		opts := CompactReminderOptions{
+			HomeDir:  tmpHome,
+			Platform: "linux",
+			Env: map[string]string{
+				"HOME":            tmpHome,
+				"XDG_CONFIG_HOME": xdgTmp,
+			},
+		}
+
+		// 1. Temp XDG without config.toml and no prior diagnostic -> emits user_config_masked.
+		gotAbsent := collectCompactUserConfigWarnings(&config.Config{}, opts)
+		if len(gotAbsent) != 1 || !strings.Contains(gotAbsent[0], "user_config_masked") {
+			t.Fatalf("temp XDG without config.toml = %v, want single user_config_masked", gotAbsent)
+		}
+
+		// 2. user_config_inaccessible already present -> preserves it without adding duplicate user_config_masked.
+		inaccWarn := "user_config_inaccessible: permission denied reading stewardkit/config.toml"
+		gotInacc := collectCompactUserConfigWarnings(&config.Config{
+			ConfigWarnings: []string{inaccWarn},
+		}, opts)
+		if len(gotInacc) != 1 || gotInacc[0] != inaccWarn {
+			t.Fatalf("with user_config_inaccessible = %v, want [%q]", gotInacc, inaccWarn)
+		}
+
+		// 3. Temp XDG WITH existing config.toml (and cfg.UserConfigPath set or unset) -> returns empty.
+		ucPath := filepath.Join(xdgTmp, "stewardkit", config.UserConfigFilename)
+		writeTestFile(t, ucPath, "[stewardkit]\nschema_version = 1\n", 0o600)
+		if gotExists := collectCompactUserConfigWarnings(&config.Config{}, opts); len(gotExists) != 0 {
+			t.Fatalf("temp XDG with existing config.toml = %v, want empty", gotExists)
+		}
+		if gotLoaded := collectCompactUserConfigWarnings(&config.Config{UserConfigPath: ucPath}, opts); len(gotLoaded) != 0 {
+			t.Fatalf("with cfg.UserConfigPath set = %v, want empty", gotLoaded)
+		}
+	})
 }
 
 func TestCompactReminderModelRoutingCoordinatorAndHarnessFilter(t *testing.T) {

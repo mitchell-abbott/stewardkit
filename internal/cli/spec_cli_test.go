@@ -920,4 +920,32 @@ func TestSpecCLIRound2Regressions(t *testing.T) {
 			t.Fatalf("expected excluded subdir to fail closed (exit 1), got (%d): out=%s err=%s", code, exclOut, exclErr)
 		}
 	})
+
+	t.Run("i7d_3_sweep_prep_arch_spec_conflicts_exit_1", func(t *testing.T) {
+		t.Parallel()
+		repo := filepath.Join(tmp, "i7d_3_conflicts_repo")
+		setupSpecGitRepo(t, repo, "feat/i7d-3", true)
+		cases := []struct {
+			name string
+			args []string
+			want string
+		}{
+			{"arch_spec_baseline", []string{"--arch-spec", specPath, "--baseline"}, "cannot combine --arch-spec with --baseline"},
+			{"arch_spec_unfreeze", []string{"--arch-spec", specPath, "--unfreeze"}, "cannot combine --arch-spec with --unfreeze"},
+			{"arch_spec_scope", []string{"--arch-spec", specPath, "--simplify", "--scope", "src/app.go"}, "cannot combine --arch-spec with --scope"},
+			{"no_arch_spec_baseline", []string{"--no-arch-spec", "--baseline"}, "cannot combine --no-arch-spec with --baseline"},
+			{"no_arch_spec_unfreeze", []string{"--no-arch-spec", "--unfreeze"}, "cannot combine --no-arch-spec with --unfreeze"},
+			{"no_arch_spec_scope", []string{"--no-arch-spec", "--simplify", "--scope", "src/app.go"}, "cannot combine --no-arch-spec with --scope"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cmdArgs := append([]string{"sweep-prep", repo}, tc.args...)
+				cmdArgs = append(cmdArgs, "--home", home, "--json")
+				code, out, errOut := runCLI(t, nil, cmdArgs...)
+				if code != 1 || !strings.Contains(out+errOut, tc.want) {
+					t.Fatalf("sweep-prep %v expected exit 1 containing %q, got code=%d out=%s err=%s", tc.args, tc.want, code, out, errOut)
+				}
+			})
+		}
+	})
 }
