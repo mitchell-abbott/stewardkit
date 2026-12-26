@@ -41,6 +41,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `D-4` | Dropped | — | Dropped | CR-4 — Dropped: Duplicate of SEC-6, consolidated into T-7. (Dec 25, 2026, 1:16 AM CST) |
 | `D-5` | Dropped | — | Dropped | RM-1 — Dropped: Duplicate/subset of CR-6, consolidated into T-10 and T-11. (Dec 25, 2026, 1:16 AM CST) |
 | `R8-D1` | Dropped | — | Dropped | Candidate duplicate inline sanitizer consolidation — Dropped: Fails Rule-of-Three (<3 sites): only 2 inline sanitizers across distinct packages (internal/sweepprep vs internal/sweepreceipt). (Dec 25, 2026, 2:27 PM CST) |
+| `R8-3` | Dropped | — | Dropped | Out-of-bar constant-factor micro-optimization (~1-2us on empty paths, zero O(N^2)/I/O/unbounded allocation); avoids needless churn on guard_subagent.go (touched in R6 and R8). (Dec 25, 2026, 11:35 PM CST) |
 
 ## Completed Branches
 

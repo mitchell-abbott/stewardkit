@@ -947,6 +947,17 @@ func TestCompactReminderFormatFallbackInlineTierMapSimplifyAndFallbackReasonCLI(
 		if !strings.Contains(out, "gm-flagship") || strings.Contains(out, "ag-flagship") || strings.Contains(out, "c-flagship") {
 			t.Errorf("expected explicit --harness gemini to override antigravity stdin, got:\n%s", out)
 		}
+
+		// 7. R8-1: --help documents the full --harness fallback chain including --format and stdin format.
+		c, helpOut, helpErr := runCLI(t, nil, "hooks", "compact-reminder", "--help")
+		if c != 0 {
+			t.Fatalf("compact-reminder --help failed (%d): out=%s err=%s", c, helpOut, helpErr)
+		}
+		for _, want := range []string{"STEWARDKIT_HARNESS", "explicit --format", "non-Claude stdin format"} {
+			if !strings.Contains(helpOut, want) {
+				t.Errorf("compact-reminder --help missing %q in --harness usage text:\n%s", want, helpOut)
+			}
+		}
 	})
 }
 
