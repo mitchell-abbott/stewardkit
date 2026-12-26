@@ -5090,6 +5090,227 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 			t.Errorf("R5-1 positive uncreated self-repair target = (%+v, %v), want allow", decSelf, err)
 		}
 	})
+
+	t.Run("R6_SEC_1_CommandWrappedCacheTargetAndPass4MonotonicInvariant", func(t *testing.T) {
+		base := t.TempDir()
+		r := filepath.Join(base, "repo")
+		h := filepath.Join(base, "home")
+		e := testEnv(h)
+		cacheTOML := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1) +
+			"\n[stewardkit.specialists]\nstorage = \"cache\"\ntailor_missing = \"auto\"\narchitect_handoff = \"off\"\n"
+		writeTestFile(t, filepath.Join(r, ".stewardkit.toml"), cacheTOML, 0o644)
+		runTestGit(t, r, "init", "-b", "main")
+		runTestGit(t, r, "config", "user.name", "Test")
+		runTestGit(t, r, "config", "user.email", "test@example.com")
+		cacheID, err := skills.RepoCacheID(r)
+		if err != nil {
+			t.Fatalf("RepoCacheID: %v", err)
+		}
+
+		strictOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: h, Env: e}
+		lightCfg, err := config.Load(ctx, r, config.LoadOptions{HomeDir: h, Env: e})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		lightCopy := *lightCfg
+		lightCopy.Profile = "light"
+		lightCopy.RequireSpecialistSkills = false
+		lightOpts := GuardOptions{Event: GuardEventPreToolUse, Config: &lightCopy, HomeDir: h, Env: e}
+
+		realBroken := filepath.Join(base, "real-broken.md")
+		writeTestFile(t, realBroken, "---\nname: broken\ntailored: true\nrecommended_model_tier: gpt-99\n---\n# stub\n", 0o644)
+
+		// Scenario 1 & 2: command-wrapped symlinked cache target (space & --file=) and broken/symlinked cache specialist-author.
+		if runtime.GOOS != "windows" {
+			symCacheAud := filepath.Join(base, "sym-cache", "stewardkit", "tailored", cacheID, "auditor", "SKILL.md")
+			if err := os.MkdirAll(filepath.Dir(symCacheAud), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(realBroken, symCacheAud); err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				name   string
+				prompt string
+			}{
+				{"cmd_wrapped_space_sym_cache_target", fmt.Sprintf("Specialist Author skills tailor-brief `/fake %s`.", symCacheAud)},
+				{"cmd_wrapped_flag_sym_cache_target", fmt.Sprintf("Specialist Author skills tailor-brief `/fake --file=%s`.", symCacheAud)},
+				{"cmd_wrapped_semicolon_sym_cache_target", fmt.Sprintf("Specialist Author skills tailor-brief `/fake;%s`.", symCacheAud)},
+			} {
+				payload := mustJSON(t, GuardInput{
+					ToolName:     "Agent",
+					ToolInput:    map[string]any{"model": "flagship", "prompt": tc.prompt},
+					ToolResponse: "Reply without citation.",
+				})
+				if _, gerr := sweepreceipt.GrantAllowOnce(ctx, r, sweepreceipt.AllowOnceOptions{
+					Action: sweepreceipt.AllowActionAll, Reason: "r6-sec-1 must NOT bypass", HomeDir: h, Env: e,
+				}); gerr != nil {
+					t.Fatalf("GrantAllowOnce: %v", gerr)
+				}
+				if dec, serr := EvaluateGuard(ctx, r, payload, strictOpts); serr != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_specialist_skill" {
+					t.Errorf("R6-1 strict+allow-once %s = (%+v, %v), want deny/invalid_specialist_skill", tc.name, dec, serr)
+				}
+				_, _ = sweepreceipt.ConsumeAllowOnce(ctx, r, sweepreceipt.AllowActionAll, sweepreceipt.AllowOnceOptions{HomeDir: h, Env: e})
+				if dec, lerr := EvaluateGuard(ctx, r, payload, lightOpts); lerr != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_specialist_skill" {
+					t.Errorf("R6-1 light %s = (%+v, %v), want deny/invalid_specialist_skill", tc.name, dec, lerr)
+				}
+				if tc.name == "cmd_wrapped_semicolon_sym_cache_target" {
+					if dec, perr := EvaluateGuard(ctx, r, payload, GuardOptions{Event: GuardEventPostToolUse, HomeDir: h, Env: e}); perr != nil || !strings.Contains(dec.AdditionalContext, "Specialist citation missing") {
+						t.Errorf("R6-1 PostToolUse %s = (%+v, %v), want missing citation warning", tc.name, dec, perr)
+					}
+				}
+			}
+
+			// Scenario 2: command-wrapped broken & symlinked cache specialist-author/SKILL.md.
+			brokenCacheAuthor := filepath.Join(base, "broken-cache", "stewardkit", "tailored", cacheID, "specialist-author", "SKILL.md")
+			writeTestFile(t, brokenCacheAuthor, "---\nname: broken\ntailored: true\nrecommended_model_tier: gpt-99\n---\n# stub\n", 0o644)
+			symCacheAuthor := filepath.Join(base, "sym-cache-author", "stewardkit", "tailored", cacheID, "specialist-author", "SKILL.md")
+			if err := os.MkdirAll(filepath.Dir(symCacheAuthor), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(realBroken, symCacheAuthor); err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				name string
+				path string
+			}{
+				{"cmd_wrapped_broken_cache_author", brokenCacheAuthor},
+				{"cmd_wrapped_symlink_cache_author", symCacheAuthor},
+			} {
+				payload := mustJSON(t, GuardInput{
+					ToolName:  "Agent",
+					ToolInput: map[string]any{"model": "flagship", "prompt": fmt.Sprintf("Specialist Author skills tailor-brief `/fake %s`.", tc.path)},
+				})
+				if dec, derr := EvaluateGuard(ctx, r, payload, strictOpts); derr != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_specialist_skill" {
+					t.Errorf("R6-1 %s = (%+v, %v), want deny/invalid_specialist_skill", tc.name, dec, derr)
+				}
+			}
+		}
+
+		// Scenario 3: command-wrapped relative bogus & '..' cache targets -> deny.
+		for _, tc := range []struct {
+			name   string
+			prompt string
+		}{
+			{"cmd_wrapped_rel_bogus", fmt.Sprintf("Specialist Author skills tailor-brief `/tmp/fake rel/bogus/stewardkit/tailored/%s/auditor/SKILL.md`.", cacheID)},
+			{"cmd_wrapped_dotdot_escape", fmt.Sprintf("Specialist Author skills tailor-brief `/tmp/fake ../escape/stewardkit/tailored/%s/auditor/SKILL.md`.", cacheID)},
+		} {
+			payload := mustJSON(t, GuardInput{
+				ToolName:  "Agent",
+				ToolInput: map[string]any{"model": "flagship", "prompt": tc.prompt},
+			})
+			if dec, derr := EvaluateGuard(ctx, r, payload, strictOpts); derr != nil || dec.Decision != GuardDecisionDeny {
+				t.Errorf("R6-1 %s = (%+v, %v), want deny", tc.name, dec, derr)
+			}
+		}
+
+		// Scenario 4: command-wrapped existing & symlinked repo-relative foo/stewardkit/tailored/<id>/auditor/SKILL.md -> deny invalid_specialist_skill.
+		existingRepoRel := filepath.Join(r, "foo", "stewardkit", "tailored", cacheID, "auditor", "SKILL.md")
+		writeTestFile(t, existingRepoRel, "---\nname: broken\ntailored: true\nrecommended_model_tier: gpt-99\n---\n# stub\n", 0o644)
+		existingRelPrompt := fmt.Sprintf("Specialist Author skills tailor-brief `/tmp/fake foo/stewardkit/tailored/%s/auditor/SKILL.md`.", cacheID)
+		if dec, derr := EvaluateGuard(ctx, r, mustJSON(t, GuardInput{
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"model": "flagship", "prompt": existingRelPrompt},
+		}), strictOpts); derr != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_specialist_skill" {
+			t.Errorf("R6-1 scenario 4 existing repo-rel = (%+v, %v), want deny/invalid_specialist_skill", dec, derr)
+		}
+		if runtime.GOOS != "windows" {
+			symRepoRel := filepath.Join(r, "bar", "stewardkit", "tailored", cacheID, "auditor", "SKILL.md")
+			if err := os.MkdirAll(filepath.Dir(symRepoRel), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(realBroken, symRepoRel); err != nil {
+				t.Fatal(err)
+			}
+			symRelPrompt := fmt.Sprintf("Specialist Author skills tailor-brief `/tmp/fake bar/stewardkit/tailored/%s/auditor/SKILL.md`.", cacheID)
+			if dec, derr := EvaluateGuard(ctx, r, mustJSON(t, GuardInput{
+				ToolName:  "Agent",
+				ToolInput: map[string]any{"model": "flagship", "prompt": symRelPrompt},
+			}), strictOpts); derr != nil || dec.Decision != GuardDecisionDeny || (dec.Rule != "invalid_specialist_skill" && dec.Rule != "unbound_subagent_spawn") {
+				t.Errorf("R6-1 scenario 4 symlinked repo-rel = (%+v, %v), want deny/(invalid_specialist_skill|unbound_subagent_spawn)", dec, derr)
+			}
+		}
+
+		// Scenario 5: space-containing repo path whose Pass-4 tail exists inside repo as symlink or broken file.
+		spacedRepo := filepath.Join(base, "Mac Extension", "repo")
+		spacedHome := filepath.Join(base, "spaced-home")
+		spacedEnv := testEnv(spacedHome)
+		writeTestFile(t, filepath.Join(spacedRepo, ".stewardkit.toml"), strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1)+"\n[stewardkit.specialists]\nstorage = \"repo\"\ntailor_missing = \"auto\"\narchitect_handoff = \"off\"\n", 0o644)
+		runTestGit(t, spacedRepo, "init", "-b", "main")
+		runTestGit(t, spacedRepo, "config", "user.name", "Test")
+		runTestGit(t, spacedRepo, "config", "user.email", "test@example.com")
+		spacedTarget := filepath.Join(spacedRepo, ".stewardkit", "specialists", "backend", "SKILL.md")
+		spacedOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: spacedHome, Env: spacedEnv}
+		spacedPrompt := fmt.Sprintf("Specialist Author skills validate `%s`.", spacedTarget)
+		// Positive control when Pass-4 tail does not exist in repo.
+		if dec, derr := EvaluateGuard(ctx, spacedRepo, mustJSON(t, GuardInput{
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"model": "flagship", "prompt": spacedPrompt},
+		}), spacedOpts); derr != nil || dec.Decision != GuardDecisionAllow {
+			t.Errorf("R6-1 scenario 5 positive control (no tail) = (%+v, %v), want allow", dec, derr)
+		}
+		tailPath := filepath.Join(spacedRepo, "Extension", "repo", ".stewardkit", "specialists", "backend", "SKILL.md")
+		writeTestFile(t, tailPath, "---\nname: broken\ntailored: true\nrecommended_model_tier: gpt-99\n---\n# stub\n", 0o644)
+		if dec, derr := EvaluateGuard(ctx, spacedRepo, mustJSON(t, GuardInput{
+			ToolName:  "Agent",
+			ToolInput: map[string]any{"model": "flagship", "prompt": spacedPrompt},
+		}), spacedOpts); derr != nil || dec.Decision != GuardDecisionDeny || dec.Rule != "invalid_specialist_skill" {
+			t.Errorf("R6-1 scenario 5 broken tail = (%+v, %v), want deny/invalid_specialist_skill", dec, derr)
+		}
+		if runtime.GOOS != "windows" {
+			_ = os.Remove(tailPath)
+			if err := os.Symlink(realBroken, tailPath); err != nil {
+				t.Fatal(err)
+			}
+			if dec, derr := EvaluateGuard(ctx, spacedRepo, mustJSON(t, GuardInput{
+				ToolName:  "Agent",
+				ToolInput: map[string]any{"model": "flagship", "prompt": spacedPrompt},
+			}), spacedOpts); derr != nil || dec.Decision != GuardDecisionDeny || (dec.Rule != "invalid_specialist_skill" && dec.Rule != "unbound_subagent_spawn") {
+				t.Errorf("R6-1 scenario 5 symlink tail = (%+v, %v), want deny/(invalid_specialist_skill|unbound_subagent_spawn)", dec, derr)
+			}
+		}
+
+		// Scenario 6: positive controls (PreToolUse & PostToolUse).
+		// 6a. Uncreated space-containing default XDG_CACHE_HOME cache target.
+		defaultSpacedEnv := testEnv(h)
+		defaultSpacedEnv["XDG_CACHE_HOME"] = filepath.Join(base, "default space cache")
+		target6a := filepath.Join(defaultSpacedEnv["XDG_CACHE_HOME"], "stewardkit", "tailored", cacheID, "auditor", "SKILL.md")
+		// 6b. Existing custom --cache-dir with space.
+		customExisting := filepath.Join(base, "custom cache")
+		if err := os.MkdirAll(customExisting, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		target6b := filepath.Join(customExisting, "stewardkit", "tailored", cacheID, "auditor", "SKILL.md")
+		// 6c. Uncreated custom --cache-dir under existing space-containing parent.
+		spaceParent := filepath.Join(base, "space parent")
+		if err := os.MkdirAll(spaceParent, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		target6c := filepath.Join(spaceParent, "new-custom-cache", "stewardkit", "tailored", cacheID, "auditor", "SKILL.md")
+		for _, tc := range []struct {
+			name   string
+			env    map[string]string
+			prompt string
+		}{
+			{"6a_uncreated_default_spaced_xdg", defaultSpacedEnv, fmt.Sprintf("Specialist Author skills validate `%s`.", target6a)},
+			{"6b_existing_custom_spaced_cache", e, fmt.Sprintf("Specialist Author skills validate `%s`.", target6b)},
+			{"6c_uncreated_custom_under_spaced_parent", e, fmt.Sprintf("Specialist Author skills validate `%s`.", target6c)},
+			{"6d_backticked_cmd_quoting_spaced_cache", e, fmt.Sprintf("Specialist Author `stewardkit skills validate \"%s\"`.", target6b)},
+		} {
+			payload := mustJSON(t, GuardInput{
+				ToolName:     "Agent",
+				ToolInput:    map[string]any{"model": "flagship", "prompt": tc.prompt},
+				ToolResponse: "Created and validated.",
+			})
+			if dec, derr := EvaluateGuard(ctx, r, payload, GuardOptions{Event: GuardEventPreToolUse, HomeDir: h, Env: tc.env}); derr != nil || dec.Decision != GuardDecisionAllow {
+				t.Errorf("R6-1 positive %s PreToolUse = (%+v, %v), want allow", tc.name, dec, derr)
+			}
+			if dec, derr := EvaluateGuard(ctx, r, payload, GuardOptions{Event: GuardEventPostToolUse, HomeDir: h, Env: tc.env}); derr != nil || dec.Decision != GuardDecisionAllow || dec.AdditionalContext != "" {
+				t.Errorf("R6-1 positive %s PostToolUse = (%+v, %v), want allow with empty AdditionalContext", tc.name, dec, derr)
+			}
+		}
+	})
 }
 
 func TestGuardAntigravityProtojsonAndStopHook(t *testing.T) {

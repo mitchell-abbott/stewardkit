@@ -82,8 +82,8 @@ var (
 		"spawn_agent":     true,
 	}
 
-	subagentSkillPathRE        = regexp.MustCompile("(?i)(?:^|[\\s\"'(\\[`:=,])((?:[^\\s\"'()\\[\\]`<>]*[/\\\\])?SKILL\\.md)\\b")
-	subagentSkillPathAfterRE   = regexp.MustCompile("(?i)[\\s\"'(\\[`:=,]((?:[^\\s\"'()\\[\\]`<>]*[/\\\\])?SKILL\\.md)\\b")
+	subagentSkillPathRE        = regexp.MustCompile("(?i)(?:^|[\\s\"'(\\[`:=,;])((?:[^\\s\"'()\\[\\]`<>=,;]*[/\\\\])?SKILL\\.md)\\b")
+	subagentSkillPathAfterRE   = regexp.MustCompile("(?i)[\\s\"'(\\[`:=,;]((?:[^\\s\"'()\\[\\]`<>=,;]*[/\\\\])?SKILL\\.md)\\b")
 	subagentBacktickSkillRE    = regexp.MustCompile("(?i)`((?:[^\\r\\n`]*[/\\\\])?SKILL\\.md)`")
 	subagentDoubleQuoteSkillRE = regexp.MustCompile(`(?i)"((?:[^\r\n"]*[/\\])?SKILL\.md)"`)
 	subagentSingleQuoteSkillRE = regexp.MustCompile(`(?i)'((?:[^\r\n']*[/\\])?SKILL\.md)'`)
@@ -2954,8 +2954,89 @@ func canonicalizePathForPlatform(raw, platform string) string {
 	return filepath.Clean(raw)
 }
 
+const (
+	pass4BoundaryChars         = " \t\"'([`:=,;"
+	pass4NonSpaceBoundaryChars = "\t\"'([`:=,;"
+)
+
+func hasDelimBeforePathAnchor(s string) bool {
+	for i := 0; i < len(s)-1; i++ {
+		switch s[i] {
+		case ' ', '\t', '=', ',', ';', '(', '[', '"', '\'', '`':
+		default:
+			continue
+		}
+		next := s[i+1]
+		if next == '/' || next == '\\' {
+			return true
+		}
+		if i+2 < len(s) {
+			n2 := s[i+2]
+			if (next == '~' || next == '.') && (n2 == '/' || n2 == '\\') {
+				return true
+			}
+			if i+3 < len(s) {
+				n3 := s[i+3]
+				if next == '.' && n2 == '.' && (n3 == '/' || n3 == '\\') {
+					return true
+				}
+				if isASCIIAlphaByte(next) && n2 == ':' && (n3 == '/' || n3 == '\\') {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func validCacheBaseForSuffixFallback(storeDir, platform string) bool {
+	simWin := isWinPlatform(platform) && runtime.GOOS != "windows"
+	parentFn := fsutil.RawParentDirOS
+	splitFn := fsutil.SplitRawSegmentsOS
+	sep := string(os.PathSeparator)
+	if simWin {
+		parentFn = fsutil.RawParentDir
+		splitFn = fsutil.SplitRawSegments
+		sep = `\`
+	}
+	cacheBase := filepath.Clean(storeDir)
+	for step := 0; step < 3; step++ {
+		cacheBase = parentFn(cacheBase)
+		if cacheBase == "" || cacheBase == "." {
+			return false
+		}
+	}
+	vol := filepath.VolumeName(cacheBase)
+	if vol == "" && simWin && len(cacheBase) >= 2 && isASCIIAlphaByte(cacheBase[0]) && cacheBase[1] == ':' {
+		vol = cacheBase[:2]
+	}
+	rest := cacheBase[len(vol):]
+	anchor := vol + sep
+	segments := splitFn(rest)
+	deepestIdx := -1
+	for i, seg := range segments {
+		if strings.ContainsAny(seg, pass4BoundaryChars) {
+			deepestIdx = i
+		}
+	}
+	if deepestIdx < 0 {
+		return true
+	}
+	if canEvalHostSymlinksForPlatform(platform) {
+		prefix := fsutil.JoinPreservingRawSegments(anchor, segments[:deepestIdx+1])
+		info, err := os.Lstat(prefix)
+		return err == nil && info.IsDir() && !fsutil.IsInfoSymlinkOrJunction(info)
+	}
+	for _, seg := range segments {
+		if strings.ContainsAny(seg, pass4NonSpaceBoundaryChars) {
+			return false
+		}
+	}
+	return true
+}
+
 func validCacheAuthorTargetDomain(expanded, resolvedRoot string, cfg *config.Config, opts GuardOptions) (string, bool) {
-	if resolvedRoot == "" || !filepath.IsAbs(expanded) || hasRawDotDotSegment(expanded) {
+	if resolvedRoot == "" || !filepath.IsAbs(expanded) || hasRawDotDotSegment(expanded) || hasDelimBeforePathAnchor(expanded) {
 		return "", false
 	}
 	if _, inside := lexicalRelWithinResolvedRoot(resolvedRoot, expanded, opts.Platform); inside {
@@ -3018,6 +3099,9 @@ func validCacheAuthorTargetDomain(expanded, resolvedRoot string, cfg *config.Con
 	}
 	storeSlash := strings.ToLower(strings.TrimRight(filepath.ToSlash(normStoreDir), "/"))
 	if strings.HasSuffix(storeSlash, "/stewardkit/tailored/"+strings.ToLower(repoCacheID)) {
+		if !validCacheBaseForSuffixFallback(normStoreDir, opts.Platform) {
+			return "", false
+		}
 		return canon, true
 	}
 	return "", false
@@ -3205,7 +3289,22 @@ func resolveValidatedSpecialistAuthorPaths(
 			}
 		}
 		if allEnclosed {
-			continue
+			canSuppress := !fsutil.IsAnchoredPath(cand) &&
+				!strings.HasPrefix(cand, "~/") &&
+				!strings.HasPrefix(cand, `~\`) &&
+				!hasRawDotDotSegment(cand)
+			if canSuppress {
+				f, _, openErr := openRegularNonSymlinkRelSkill(getRootHandle(), cand)
+				if openErr == nil {
+					_ = f.Close()
+					canSuppress = false
+				} else if isUnsafeSpecialistFileErr(openErr) {
+					canSuppress = false
+				}
+			}
+			if canSuppress {
+				continue
+			}
 		}
 		ok, isAuthorOrTarget := checkOne(cand)
 		if !ok {
