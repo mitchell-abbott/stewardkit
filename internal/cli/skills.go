@@ -133,6 +133,88 @@ func hasUserConfigVisibilityWarning(warnings []string) bool {
 	return false
 }
 
+const singleAgentSpecialistsAdvisory = "advisory in single-agent mode; specialist skills not required"
+
+type specialistPauseDomainRef struct {
+	domain       string
+	matched      bool
+	tailorReason string
+}
+
+func formatTailorRequiredDetail(
+	tailorReason, storage, tierTag, authTag, briefCommand string,
+	validationErrors []string,
+) string {
+	detail := fmt.Sprintf("%s (storage=%s)%s%s \u2014 run: %s",
+		sanitizeTerminalText(tailorReason),
+		sanitizeTerminalText(storage),
+		tierTag,
+		authTag,
+		sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(briefCommand)),
+	)
+	if len(validationErrors) > 0 {
+		detail += "; errors: " + sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(strings.Join(validationErrors, "; ")))
+	}
+	return detail
+}
+
+func formatUnmatchedDomainDetail(tailorReason, tierTag, authTag, query string) string {
+	if tailorReason != "" {
+		return fmt.Sprintf("%s%s%s (query: %s)", sanitizeTerminalText(tailorReason), tierTag, authTag, sanitizeTerminalText(query))
+	}
+	return fmt.Sprintf("unmatched%s%s (query: %s)", tierTag, authTag, sanitizeTerminalText(query))
+}
+
+func appendSpecialistPauseRow(
+	rows [][3]string,
+	pauseRequired bool,
+	orchestrationMode, tailorMissing, catalog string,
+	unmatchedDomains []string,
+	domains []specialistPauseDomainRef,
+) [][3]string {
+	if !pauseRequired {
+		return rows
+	}
+	unmatchedCSV := strings.Join(unmatchedDomains, ", ")
+	var (
+		invalidRepoDomains []string
+		otherUnmatched     []string
+	)
+	for _, d := range domains {
+		if d.tailorReason == "invalid_repo_skill" {
+			invalidRepoDomains = append(invalidRepoDomains, d.domain)
+		} else if !d.matched {
+			otherUnmatched = append(otherUnmatched, d.domain)
+		}
+	}
+	var pauseDetail string
+	switch {
+	case len(invalidRepoDomains) > 0:
+		pauseDetail = fmt.Sprintf("fail-closed invalid repo specialist(s) require owner review: %s", strings.Join(invalidRepoDomains, ", "))
+		if tailorMissing == "prompt" && len(otherUnmatched) > 0 {
+			pauseDetail += fmt.Sprintf("; tailor_missing = prompt also requires approval for: %s", strings.Join(otherUnmatched, ", "))
+		}
+	case tailorMissing == "prompt":
+		pauseDetail = fmt.Sprintf("tailor_missing = prompt requires owner approval before tailoring/binding domain(s): %s", unmatchedCSV)
+	default:
+		if orchestrationMode == "auto" {
+			pauseDetail = fmt.Sprintf(
+				"require_specialist_skills = true when delegating (not required under Phased Single-Agent Fallback) with unmatched domain(s): %s",
+				unmatchedCSV,
+			)
+		} else {
+			pauseDetail = fmt.Sprintf(
+				"require_specialist_skills = true with unmatched domain(s): %s",
+				unmatchedCSV,
+			)
+		}
+	}
+	if safeCatalog := sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(catalog)); safeCatalog != "" {
+		pauseDetail += "; recommended catalog: " + safeCatalog
+	}
+	return append(rows, [3]string{"WARN", "pause", pauseDetail})
+}
+
 func appendCoordinatorGuidanceRows(
 	rows [][3]string,
 	rec *skills.CoordinatorRecommendation,
@@ -141,7 +223,7 @@ func appendCoordinatorGuidanceRows(
 	hasTierMap bool,
 	warnings []string,
 ) [][3]string {
-	if rec == nil {
+	if rec == nil || strings.EqualFold(strings.TrimSpace(coordModelRouting), "off") {
 		return rows
 	}
 	redRec := rec.RedactedCopy()
@@ -580,7 +662,7 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 						rows = append(rows, [3]string{
 							"INFO",
 							"specialists",
-							"advisory in single-agent mode; specialist skills not required",
+							singleAgentSpecialistsAdvisory,
 						})
 					}
 					for _, dom := range routing.Domains {
@@ -622,67 +704,35 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 								status = "INFO"
 							}
 							tr := tailorByDomain[dom.Domain]
-							detail := fmt.Sprintf("%s (storage=%s)%s \u2014 run: %s",
-								sanitizeTerminalText(dom.TailorReason),
-								sanitizeTerminalText(tr.Storage),
-								tierTag,
-								sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(tr.BriefCommand)),
-							)
-							if len(tr.ValidationErrors) > 0 {
-								detail += "; errors: " + sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(strings.Join(tr.ValidationErrors, "; ")))
-							}
+							detail := formatTailorRequiredDetail(dom.TailorReason, tr.Storage, tierTag, "", tr.BriefCommand, tr.ValidationErrors)
 							rows = append(rows, [3]string{status, dom.Domain, detail})
 						default:
 							status := "WARN"
 							if isSingleAgent {
 								status = "INFO"
 							}
-							detail := fmt.Sprintf("unmatched%s (query: %s)", tierTag, sanitizeTerminalText(dom.Query))
-							if dom.TailorReason != "" {
-								detail = fmt.Sprintf("%s%s (query: %s)", sanitizeTerminalText(dom.TailorReason), tierTag, sanitizeTerminalText(dom.Query))
-							}
+							detail := formatUnmatchedDomainDetail(dom.TailorReason, tierTag, "", dom.Query)
 							rows = append(rows, [3]string{status, dom.Domain, detail})
 						}
 					}
 					if routing.PauseRequired && !isSingleAgent {
-						unmatchedCSV := strings.Join(routing.UnmatchedDomains, ", ")
-						var (
-							invalidRepoDomains []string
-							otherUnmatched     []string
+						pauseRefs := make([]specialistPauseDomainRef, len(routing.Domains))
+						for i, d := range routing.Domains {
+							pauseRefs[i] = specialistPauseDomainRef{
+								domain:       d.Domain,
+								matched:      d.Matched,
+								tailorReason: d.TailorReason,
+							}
+						}
+						rows = appendSpecialistPauseRow(
+							rows,
+							routing.PauseRequired,
+							routing.OrchestrationMode,
+							routing.TailorMissing,
+							routing.RecommendedSpecialistCatalog,
+							routing.UnmatchedDomains,
+							pauseRefs,
 						)
-						for _, d := range routing.Domains {
-							if d.TailorReason == "invalid_repo_skill" {
-								invalidRepoDomains = append(invalidRepoDomains, d.Domain)
-							} else if !d.Matched {
-								otherUnmatched = append(otherUnmatched, d.Domain)
-							}
-						}
-						var pauseDetail string
-						switch {
-						case len(invalidRepoDomains) > 0:
-							pauseDetail = fmt.Sprintf("fail-closed invalid repo specialist(s) require owner review: %s", strings.Join(invalidRepoDomains, ", "))
-							if routing.TailorMissing == "prompt" && len(otherUnmatched) > 0 {
-								pauseDetail += fmt.Sprintf("; tailor_missing = prompt also requires approval for: %s", strings.Join(otherUnmatched, ", "))
-							}
-						case routing.TailorMissing == "prompt":
-							pauseDetail = fmt.Sprintf("tailor_missing = prompt requires owner approval before tailoring/binding domain(s): %s", unmatchedCSV)
-						default:
-							if routing.OrchestrationMode == "auto" {
-								pauseDetail = fmt.Sprintf(
-									"require_specialist_skills = true when delegating (not required under Phased Single-Agent Fallback) with unmatched domain(s): %s",
-									unmatchedCSV,
-								)
-							} else {
-								pauseDetail = fmt.Sprintf(
-									"require_specialist_skills = true with unmatched domain(s): %s",
-									unmatchedCSV,
-								)
-							}
-						}
-						if catalog := sanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(routing.RecommendedSpecialistCatalog)); catalog != "" {
-							pauseDetail += "; recommended catalog: " + catalog
-						}
-						rows = append(rows, [3]string{"WARN", "pause", pauseDetail})
 					}
 				}
 				rows = appendSkillWarningRows(rows, inventory.Warnings)
@@ -830,13 +880,7 @@ func (a *App) renderPresetMatchTable(res skills.PresetMatchResult, profile strin
 			rows = append(rows, [3]string{
 				st,
 				dom.Domain,
-				fmt.Sprintf("%s (storage=%s)%s%s \u2014 run: %s",
-					sanitizeTerminalText(dom.TailorReason),
-					sanitizeTerminalText(tr.Storage),
-					tierTag,
-					authTag,
-					sanitizeTerminalText(tr.BriefCommand),
-				),
+				formatTailorRequiredDetail(dom.TailorReason, tr.Storage, tierTag, authTag, tr.BriefCommand, tr.ValidationErrors),
 			})
 		default:
 			st := "WARN"
@@ -846,12 +890,33 @@ func (a *App) renderPresetMatchTable(res skills.PresetMatchResult, profile strin
 			rows = append(rows, [3]string{
 				st,
 				dom.Domain,
-				fmt.Sprintf("unmatched%s%s (query: %s)", tierTag, authTag, sanitizeTerminalText(dom.Query)),
+				formatUnmatchedDomainDetail(dom.TailorReason, tierTag, authTag, dom.Query),
 			})
 		}
 	}
+	if red.PauseRequired && !isSingleAgent {
+		pauseRefs := make([]specialistPauseDomainRef, len(red.Domains))
+		for i, d := range red.Domains {
+			pauseRefs[i] = specialistPauseDomainRef{
+				domain:       d.Domain,
+				matched:      d.Matched,
+				tailorReason: d.TailorReason,
+			}
+		}
+		rows = appendSpecialistPauseRow(
+			rows,
+			red.PauseRequired,
+			red.OrchestrationMode,
+			red.TailorMissing,
+			red.RecommendedSpecialistCatalog,
+			red.UnmatchedDomains,
+			pauseRefs,
+		)
+	}
 	if red.SingleAgentNotes != "" {
 		rows = append(rows, [3]string{"INFO", "single_agent", sanitizeTerminalText(red.SingleAgentNotes)})
+	} else if isSingleAgent {
+		rows = append(rows, [3]string{"INFO", "specialists", singleAgentSpecialistsAdvisory})
 	}
 	rows = appendSkillWarningRows(rows, red.Warnings)
 	printTable(a.Stdout, rows)

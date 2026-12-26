@@ -519,9 +519,6 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 			if err != nil {
 				return a.emitError("hooks compact-reminder", err, common.asJSON)
 			}
-			if len(selectedHarnesses) == 0 && normFormat != "" && slices.Contains(config.ValidHarnesses, normFormat) {
-				selectedHarnesses = []string{normFormat}
-			}
 
 			effectiveRepo := repoFlag
 			cleanEvent := strings.TrimSpace(eventFlag)
@@ -551,6 +548,18 @@ func (a *App) newHooksCompactReminderCommand() *cobra.Command {
 			compactFormat := normFormat
 			if compactFormat == "" && len(bytes.TrimSpace(rawStdin)) > 0 {
 				compactFormat = effectiveFormat
+			}
+			if len(selectedHarnesses) == 0 {
+				fallbackHarness := ""
+				switch {
+				case normFormat != "":
+					fallbackHarness = normFormat
+				case compactFormat != "" && compactFormat != hooks.HookFormatClaude:
+					fallbackHarness = compactFormat
+				}
+				if fallbackHarness != "" && slices.Contains(config.ValidHarnesses, fallbackHarness) {
+					selectedHarnesses = []string{fallbackHarness}
+				}
 			}
 
 			homeDir, repo, err := a.resolveOptionalRepoAndHome(cmd, args, effectiveRepo, common, "hooks compact-reminder")

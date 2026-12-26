@@ -1681,12 +1681,17 @@ func MatchSkillsForDomains(
 		}
 	}
 
+	coordModelRouting := ""
+	if opts.Config != nil {
+		coordModelRouting = strings.TrimSpace(opts.Config.Specialists.CoordinatorModelRouting)
+	}
+
 	// Compute deterministic coordinator recommendation whenever coordinator was
-	// routed or config/signals are available. When not already routed (e.g.,
-	// single-agent or light profile), probe existing coordinator skill read-only
-	// without adding to tailor_required_domains or triggering a pause.
+	// routed or config/signals are available (unless coordinator_model_routing is "off").
+	// When not already routed (e.g., single-agent or light profile), probe existing
+	// coordinator skill read-only without adding to tailor_required_domains or triggering a pause.
 	var coordRec *CoordinatorRecommendation
-	if coordBinding != nil || opts.IncludeCoordinator || opts.Config != nil {
+	if !strings.EqualFold(coordModelRouting, "off") && (coordBinding != nil || opts.IncludeCoordinator || opts.Config != nil) {
 		if coordBinding == nil && session.hasRepoRoot {
 			if probed, ok := session.probeExistingDomainReadOnly("coordinator"); ok {
 				enrichDomainMatchMetadata(&probed, filteredTierMap, opts.Harnesses)
@@ -1712,11 +1717,6 @@ func MatchSkillsForDomains(
 		len(unmatched),
 		len(tailorRequired),
 	)
-
-	coordModelRouting := ""
-	if opts.Config != nil {
-		coordModelRouting = strings.TrimSpace(opts.Config.Specialists.CoordinatorModelRouting)
-	}
 
 	return DiffSkillRouting{
 		Domains:                      domainMatches,

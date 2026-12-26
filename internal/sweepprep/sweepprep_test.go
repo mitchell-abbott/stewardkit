@@ -9122,6 +9122,76 @@ func TestSweepPrepRound1OpenFindingsFreezeInlineTierMapAndSingleBaselineHeader(t
 			}
 		})
 	})
+
+	t.Run("I7E_2_CoordinatorModelRoutingOffSuppressesSelfRecommendation", func(t *testing.T) {
+		// 1. Unit: renderCoordinatorRecommendationLines returns nil when CoordinatorModelRouting == "off" even with non-nil recommendation.
+		unitSR := &skills.DiffSkillRouting{
+			CoordinatorModelRouting: "off",
+			CoordinatorRecommendation: &skills.CoordinatorRecommendation{
+				Phase:  "escalated",
+				Tier:   "frontier",
+				Effort: "high",
+				Reason: "should be suppressed",
+			},
+		}
+		if lines := renderCoordinatorRecommendationLines(unitSR, "strict"); len(lines) != 0 {
+			t.Fatalf("expected nil/empty coordinator recommendation lines when off, got %v", lines)
+		}
+
+		// 2. End-to-end PrepareSweep under coordinator_model_routing = "off".
+		offRepo := t.TempDir()
+		offHome := t.TempDir()
+		offCache := t.TempDir()
+		runGitTest(t, offRepo, "init", "-b", "main")
+		runGitTest(t, offRepo, "config", "user.email", "test@example.com")
+		runGitTest(t, offRepo, "config", "user.name", "Test User")
+		writeFile(t, filepath.Join(offRepo, config.ConfigFilename), "[stewardkit]\nschema_version = 1\nprofile = \"strict\"\norchestration_mode = \"subagents\"\n[stewardkit.git]\ndefault_branch = \"main\"\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n[stewardkit.specialists]\ncoordinator_model_routing = \"off\"\n")
+		writeFile(t, filepath.Join(offRepo, config.LocalConfigFilename), "[stewardkit.specialists.tier_map.claude]\nlightweight = [\"c-lite\"]\nstandard = [\"c-std\"]\nflagship = [\"c-flag\"]\nfrontier = [\"c-front\"]\n")
+		writeFile(t, filepath.Join(offRepo, "docs", "intent.md"), "# Intent\n")
+		writeFile(t, filepath.Join(offRepo, "app.go"), "package app\nfunc One() int { return 1 }\n")
+		runGitTest(t, offRepo, "add", "-A")
+		runGitTest(t, offRepo, "commit", "-m", "init")
+		runGitTest(t, offRepo, "checkout", "-b", "feat/i7e2-off")
+		writeFile(t, filepath.Join(offRepo, "app.go"), "package app\nfunc One() int { return 2 }\n")
+		runGitTest(t, offRepo, "add", "app.go")
+		runGitTest(t, offRepo, "commit", "-m", "feat: two")
+
+		offRep, err := PrepareSweep(ctx, offRepo, SweepOptions{
+			HomeDir:          offHome,
+			DiskUsageFn:      ampleDisk,
+			SkipChecks:       true,
+			CacheDirOverride: offCache,
+			Harnesses:        []string{"claude"},
+		})
+		if err != nil {
+			t.Fatalf("PrepareSweep(off): %v", err)
+		}
+		if offRep.SpecialistRouting == nil {
+			t.Fatalf("expected non-nil SpecialistRouting")
+		}
+		if offRep.SpecialistRouting.CoordinatorRecommendation != nil {
+			t.Errorf("expected nil CoordinatorRecommendation when off, got %+v", offRep.SpecialistRouting.CoordinatorRecommendation)
+		}
+		if !strings.EqualFold(offRep.SpecialistRouting.CoordinatorModelRouting, "off") {
+			t.Errorf("CoordinatorModelRouting = %q, want off", offRep.SpecialistRouting.CoordinatorModelRouting)
+		}
+		rawJSON, err := json.Marshal(offRep.SpecialistRouting.ToRoutingJSON())
+		if err != nil {
+			t.Fatalf("marshal ToRoutingJSON: %v", err)
+		}
+		if strings.Contains(string(rawJSON), `"coordinator_recommendation"`) {
+			t.Errorf("ToRoutingJSON should omit coordinator_recommendation when off: %s", string(rawJSON))
+		}
+		if strings.Contains(offRep.BundleMarkdown, "## Coordinator Binding & Self-Recommendation") {
+			t.Errorf("bundle should omit '## Coordinator Binding & Self-Recommendation' when off")
+		}
+		if !strings.Contains(offRep.BundleMarkdown, "### Configured Harness Model Tier Map") {
+			t.Errorf("bundle should preserve '### Configured Harness Model Tier Map' when off")
+		}
+		if !strings.Contains(offRep.BundleMarkdown, "## Recommended Specialist Bindings") || !strings.Contains(offRep.BundleMarkdown, "| `coordinator` |") {
+			t.Errorf("bundle should preserve Recommended Specialist Bindings including coordinator row when off")
+		}
+	})
 }
 
 func TestRenderCoordinatorModelRoutingActionMatrix(t *testing.T) {

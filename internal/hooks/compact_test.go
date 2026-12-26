@@ -11,6 +11,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/mdutil"
+	"github.com/mitchell-abbott/stewardkit/internal/skills"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
 )
 
@@ -1368,10 +1369,18 @@ func TestCompactReminder_CoordinatorModelRoutingActionMatrix(t *testing.T) {
 			if err != nil {
 				t.Fatalf("BuildCompactReminder(%s/%s): %v", tc.routing, tc.profile, err)
 			}
-			hasAction := strings.Contains(res.ReminderMarkdown, "**Coordinator Action:**")
 			if tc.wantOmit {
-				if hasAction {
-					t.Errorf("%s/%s: expected Coordinator Action to be omitted:\n%s", tc.routing, tc.profile, res.ReminderMarkdown)
+				if res.CoordinatorRecommendation != nil {
+					t.Errorf("%s/%s: expected CoordinatorRecommendation == nil, got %+v", tc.routing, tc.profile, res.CoordinatorRecommendation)
+				}
+				for _, bad := range []string{
+					"**Coordinator Recommendation:**",
+					"**Coordinator Tier Map Models:**",
+					"**Coordinator Action:**",
+				} {
+					if strings.Contains(res.ReminderMarkdown, bad) {
+						t.Errorf("%s/%s: expected %q to be omitted:\n%s", tc.routing, tc.profile, bad, res.ReminderMarkdown)
+					}
 				}
 				return
 			}
@@ -1387,6 +1396,109 @@ func TestCompactReminder_CoordinatorModelRoutingActionMatrix(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("I7E_2_CoordinatorModelRoutingOffPreservesHardBan4CitationAndTierMap", func(t *testing.T) {
+		toml := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1) +
+			"\n[stewardkit.specialists]\ncoordinator_model_routing = \"off\"\n"
+		repo, home, env := initTestGitRepo(t, toml)
+		writeTestFile(t, filepath.Join(repo, ".stewardkit", "specialists", "coordinator", "SKILL.md"),
+			makeValidGuardSpecialistSkill("coordinator", "stewardkit-tailored-coordinator", "flagship", "high"), 0o644)
+		writeTestFile(t, filepath.Join(home, ".config", "stewardkit", "config.toml"), `[stewardkit]
+schema_version = 1
+[stewardkit.specialists.tier_map.claude]
+lightweight = ["haiku"]
+standard = ["sonnet"]
+frontier = ["opus"]
+flagship = ["opus-max"]
+`, 0o644)
+
+		res, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+			Event:   GuardEventSessionStart,
+			Format:  HookFormatClaude,
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder: %v", err)
+		}
+		if res.CoordinatorRecommendation != nil {
+			t.Fatalf("CoordinatorRecommendation = %+v, want nil", res.CoordinatorRecommendation)
+		}
+		rawJSON, err := json.Marshal(res)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		if strings.Contains(string(rawJSON), `"coordinator_recommendation"`) {
+			t.Fatalf("JSON unexpectedly included coordinator_recommendation: %s", rawJSON)
+		}
+		for _, bad := range []string{
+			"**Coordinator Recommendation:**",
+			"**Coordinator Tier Map Models:**",
+			"**Coordinator Action:**",
+		} {
+			if strings.Contains(res.ReminderMarkdown, bad) {
+				t.Errorf("ReminderMarkdown unexpectedly contained %q:\n%s", bad, res.ReminderMarkdown)
+			}
+		}
+		wantCoordPath := ".stewardkit/specialists/coordinator/SKILL.md"
+		wantCiteLine := "- **Coordinator Skill:** `" + wantCoordPath + "` — re-cite `Loaded skill: stewardkit-tailored-coordinator (" + wantCoordPath + ") [tailored]`"
+		if !strings.Contains(res.ReminderMarkdown, wantCiteLine) {
+			t.Errorf("missing Hard Ban #4 Coordinator Skill citation line:\nwant: %s\ngot:\n%s", wantCiteLine, res.ReminderMarkdown)
+		}
+		foundCoordRead := false
+		for _, p := range res.RequiredReads {
+			if p == wantCoordPath {
+				foundCoordRead = true
+				break
+			}
+		}
+		if !foundCoordRead {
+			t.Errorf("RequiredReads %v missing coordinator SKILL.md %q", res.RequiredReads, wantCoordPath)
+		}
+		if !strings.Contains(res.ReminderMarkdown, "- **Tier Map (`claude`):**") {
+			t.Errorf("ReminderMarkdown missing worker Tier Map (`claude`):\n%s", res.ReminderMarkdown)
+		}
+		_, active, err := sweepreceipt.ReadCoordinatorAckPending(repo, config.ModeProject, time.Now().UTC(), config.ResolveOptions{HomeDir: home, Env: env})
+		if err != nil || active {
+			t.Fatalf("expected no active coordinator ack latch when off, got active=%v err=%v", active, err)
+		}
+
+		// Direct formatter call with "off" + non-nil recommendation still suppresses recommendation/action
+		// while falling back to recommendation.Binding for Hard Ban #4 citation.
+		directMD := formatCompactReminderMarkdown(&CompactReminderResult{
+			Event:                   GuardEventSessionStart,
+			Mode:                    config.ModeProject,
+			Profile:                 "strict",
+			OrchestrationMode:       "subagents",
+			CoordinatorModelRouting: "off",
+			CoordinatorSkillPath:    wantCoordPath,
+			CoordinatorRecommendation: &skills.CoordinatorRecommendation{
+				Phase:  "escalated",
+				Tier:   config.ModelTierFlagship,
+				Effort: config.EffortHigh,
+				Reason: "should not render",
+				Binding: &skills.DomainSkillMatchJSON{
+					TailoredSkill: &skills.TailoredSkillBinding{
+						Name: "stewardkit-tailored-coordinator",
+						Path: wantCoordPath,
+					},
+				},
+			},
+		}, nil)
+		for _, bad := range []string{
+			"**Coordinator Recommendation:**",
+			"**Coordinator Tier Map Models:**",
+			"**Coordinator Action:**",
+			"should not render",
+		} {
+			if strings.Contains(directMD, bad) {
+				t.Errorf("direct formatCompactReminderMarkdown unexpectedly contained %q:\n%s", bad, directMD)
+			}
+		}
+		if !strings.Contains(directMD, wantCiteLine) {
+			t.Errorf("direct formatCompactReminderMarkdown missing fallback citation:\nwant: %s\ngot:\n%s", wantCiteLine, directMD)
+		}
+	})
 }
 
 func TestBuildCompactReminder_KeptSecurityFindingsEscalation(t *testing.T) {

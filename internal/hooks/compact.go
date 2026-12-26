@@ -174,10 +174,10 @@ func syncCoordinatorAckLatch(
 }
 
 func formatCompactReminderMarkdown(res *CompactReminderResult, userConfigWarnings []string) string {
-	return formatCompactReminderMarkdownWithSpecWarning(res, userConfigWarnings, "")
+	return formatCompactReminderMarkdownWithSpecWarning(res, userConfigWarnings, "", nil)
 }
 
-func formatCompactReminderMarkdownWithSpecWarning(res *CompactReminderResult, userConfigWarnings []string, archSpecWarning string) string {
+func formatCompactReminderMarkdownWithSpecWarning(res *CompactReminderResult, userConfigWarnings []string, archSpecWarning string, coordBinding *skills.DomainSkillMatch) string {
 	var b strings.Builder
 	safeEvent := skills.SanitizeTerminalText(res.Event)
 	safeMode := skills.SanitizeTerminalText(res.Mode)
@@ -291,7 +291,14 @@ func formatCompactReminderMarkdownWithSpecWarning(res *CompactReminderResult, us
 		if res.CoordinatorSkillPath != "" {
 			safePath := skills.SanitizeTerminalText(prescreens.RedactSecretsInText(res.CoordinatorSkillPath))
 			citeHint := fmt.Sprintf("Loaded skill: coordinator (%s)", safePath)
-			if res.CoordinatorRecommendation != nil && res.CoordinatorRecommendation.Binding != nil {
+			switch {
+			case coordBinding != nil && coordBinding.TailoredSkill != nil:
+				safeName := skills.SanitizeTerminalText(prescreens.RedactSecretsInText(coordBinding.TailoredSkill.Name))
+				citeHint = fmt.Sprintf("Loaded skill: %s (%s) [tailored]", safeName, safePath)
+			case coordBinding != nil && len(coordBinding.Matches) > 0:
+				safeName := skills.SanitizeTerminalText(prescreens.RedactSecretsInText(coordBinding.Matches[0].Skill.Name))
+				citeHint = fmt.Sprintf("Loaded skill: %s (%s)", safeName, safePath)
+			case res.CoordinatorRecommendation != nil && res.CoordinatorRecommendation.Binding != nil:
 				bind := res.CoordinatorRecommendation.Binding
 				if bind.TailoredSkill != nil {
 					safeName := skills.SanitizeTerminalText(prescreens.RedactSecretsInText(bind.TailoredSkill.Name))
@@ -303,7 +310,7 @@ func formatCompactReminderMarkdownWithSpecWarning(res *CompactReminderResult, us
 			}
 			fmt.Fprintf(&b, "- **Coordinator Skill:** %s — re-cite %s\n", mdutil.FormatInlineCode(safePath), mdutil.FormatInlineCode(citeHint))
 		}
-		if res.CoordinatorRecommendation != nil {
+		if res.CoordinatorRecommendation != nil && !strings.EqualFold(strings.TrimSpace(safeCMR), "off") {
 			rec := res.CoordinatorRecommendation.RedactedCopy()
 			fmt.Fprintf(
 				&b,
@@ -668,15 +675,18 @@ func BuildCompactReminder(
 			requiredReads = append(requiredReads, coordSkillPath)
 		}
 	}
-	coordRec := skills.ComputeCoordinatorRecommendation(coordBinding, skills.CoordinatorEscalationSignals{
-		FreezeActive:          freezeActive,
-		OpenFindings:          openFindingsCount,
-		SecurityAuditRequired: securitySensitive,
-		StrictProfile:         strings.EqualFold(strings.TrimSpace(cfg.Profile), "strict"),
-		KeptSecurityFindings:  keptSecurityFindings,
-	}, filteredTierMap, filterHarnesses)
-
-	syncCoordinatorAckLatch(ctx, storeRepo, gitTop != "", cfg, opts, event, coordRec)
+	var coordRecPtr *skills.CoordinatorRecommendation
+	if !strings.EqualFold(strings.TrimSpace(coordRouting), "off") {
+		coordRec := skills.ComputeCoordinatorRecommendation(coordBinding, skills.CoordinatorEscalationSignals{
+			FreezeActive:          freezeActive,
+			OpenFindings:          openFindingsCount,
+			SecurityAuditRequired: securitySensitive,
+			StrictProfile:         strings.EqualFold(strings.TrimSpace(cfg.Profile), "strict"),
+			KeptSecurityFindings:  keptSecurityFindings,
+		}, filteredTierMap, filterHarnesses)
+		coordRecPtr = &coordRec
+		syncCoordinatorAckLatch(ctx, storeRepo, gitTop != "", cfg, opts, event, coordRec)
+	}
 	userConfigWarnings := collectCompactUserConfigWarnings(cfg, opts)
 
 	archHandoff := strings.TrimSpace(cfg.Specialists.ArchitectHandoff)
@@ -714,7 +724,7 @@ func BuildCompactReminder(
 		ModelRouting:              modelRouting,
 		CoordinatorModelRouting:   coordRouting,
 		CoordinatorSkillPath:      coordSkillPath,
-		CoordinatorRecommendation: &coordRec,
+		CoordinatorRecommendation: coordRecPtr,
 		TierMap:                   filteredTierMap,
 		ArchitectHandoff:          archHandoff,
 		ArchitectSpec:             archSpec,
@@ -725,7 +735,7 @@ func BuildCompactReminder(
 		OpenFindingsCount:         openFindingsCount,
 		RequiredReads:             requiredReads,
 	}
-	md := formatCompactReminderMarkdownWithSpecWarning(res, userConfigWarnings, archSpecWarning)
+	md := formatCompactReminderMarkdownWithSpecWarning(res, userConfigWarnings, archSpecWarning, coordBinding)
 	res.ReminderMarkdown = md
 	res.AdditionalContext = md
 	if md != "" {

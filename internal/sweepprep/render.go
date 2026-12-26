@@ -337,7 +337,7 @@ func coordinatorActionGuidanceMD(profile, phase, coordModelRouting string) strin
 }
 
 func renderCoordinatorRecommendationLines(sr *skills.DiffSkillRouting, profile string, suppressTierMapHint ...bool) []string {
-	if sr == nil || sr.CoordinatorRecommendation == nil {
+	if sr == nil || sr.CoordinatorRecommendation == nil || strings.EqualFold(strings.TrimSpace(sr.CoordinatorModelRouting), "off") {
 		return nil
 	}
 	suppressHint := len(suppressTierMapHint) > 0 && suppressTierMapHint[0]

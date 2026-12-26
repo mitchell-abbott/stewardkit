@@ -4438,9 +4438,9 @@ func checkPreToolUseSubagentSpawn(
 		archSpecPresent bool
 		archSpecErr     error
 	)
-	maybeCheckArchitectSpec := func(boundDomain string, unitTexts []string) {
+	maybeCheckArchitectSpec := func(mode architectSpecEvalMode, unitTexts []string) {
 		active, archHandoff := isArchitectSpecGateActive(resolvedRoot, cfg, nonGitGlobal)
-		if !active || !isArchitectSpecCodingDomain(boundDomain) {
+		if !active {
 			return
 		}
 		if !archSpecChecked {
@@ -4451,7 +4451,7 @@ func checkPreToolUseSubagentSpawn(
 			return
 		}
 		reqAllow, adv := evaluateArchitectSpecBlockOrAdvisory(
-			archSpecBranch, archSpecErr, archHandoff, false,
+			archSpecBranch, archSpecErr, archHandoff, mode,
 			unitTexts, resolvedRoot, effectiveCwd, cfg, opts,
 		)
 		if reqAllow != nil {
@@ -4633,8 +4633,10 @@ func checkPreToolUseSubagentSpawn(
 					} else {
 						appendAdvisory(floorAdvisory)
 					}
-					unitTexts := append(slices.Clone(u.prompts), u.taskTexts...)
-					maybeCheckArchitectSpec(bound.boundDomain, unitTexts)
+					if isArchitectSpecCodingDomain(bound.boundDomain) {
+						unitTexts := append(slices.Clone(u.prompts), u.taskTexts...)
+						maybeCheckArchitectSpec(architectSpecEvalCodingSpawn, unitTexts)
+					}
 				}
 			} else {
 				// Non-enforced binding (require_specialist_skills = false): allow unbound prompts
@@ -4695,9 +4697,9 @@ func checkPreToolUseSubagentSpawn(
 					} else {
 						appendAdvisory(floorAdvisory)
 					}
-					if bound.boundDomain != "" && len(bound.loadedDomains) <= 1 {
+					if mode, ok := classifyNonEnforcedSubagentArchitectSpecMode(bound.loadedDomains, u.types); ok {
 						unitTexts := append(slices.Clone(u.prompts), u.taskTexts...)
-						maybeCheckArchitectSpec(bound.boundDomain, unitTexts)
+						maybeCheckArchitectSpec(mode, unitTexts)
 					}
 				}
 			}
@@ -5676,11 +5678,44 @@ func checkArchitectSpecState(
 	return branch, hasSpec, herr
 }
 
+type architectSpecEvalMode uint8
+
+const (
+	architectSpecEvalCodingSpawn architectSpecEvalMode = iota
+	architectSpecEvalGenericSpawn
+	architectSpecEvalMessage
+)
+
+func classifyNonEnforcedSubagentArchitectSpecMode(loadedDomains, subagentTypes []string) (architectSpecEvalMode, bool) {
+	if len(loadedDomains) >= 1 {
+		for _, dom := range loadedDomains {
+			if isArchitectSpecCodingDomain(dom) {
+				return architectSpecEvalCodingSpawn, true
+			}
+		}
+		return 0, false
+	}
+	// Pass 1: fail-closed coding-first classification across subagentTypes.
+	for _, st := range subagentTypes {
+		if isArchitectSpecCodingDomain(st) {
+			return architectSpecEvalCodingSpawn, true
+		}
+	}
+	// Pass 2: skip known non-coding read-only/meta subagent types and non-coding canonical domains.
+	for _, st := range subagentTypes {
+		norm := strings.ToLower(strings.TrimSpace(st))
+		if norm == "explore" || norm == "plan" || norm == "research" || (skills.IsCanonicalDomain(norm) && !isArchitectSpecCodingDomain(norm)) {
+			return 0, false
+		}
+	}
+	return architectSpecEvalGenericSpawn, true
+}
+
 func evaluateArchitectSpecBlockOrAdvisory(
 	branch string,
 	specErr error,
 	archHandoff string,
-	isMessage bool,
+	mode architectSpecEvalMode,
 	prompts []string,
 	resolvedRoot, effectiveCwd string,
 	cfg *config.Config,
@@ -5692,11 +5727,17 @@ func evaluateArchitectSpecBlockOrAdvisory(
 	safeBranch := sanitizeGuardAdvisoryInline(branch)
 	multiOrBoundary, anyCodeOrConfig, triggers := evaluateArchitectSpecScope(prompts, resolvedRoot, effectiveCwd, cfg, opts)
 	isAlways := archHandoff == "always"
-	var shouldBlock bool
-	if isMessage {
-		shouldBlock = (isAlways && anyCodeOrConfig) || (!isAlways && multiOrBoundary)
-	} else {
+	var shouldBlock, emitAdvisory bool
+	switch mode {
+	case architectSpecEvalCodingSpawn:
 		shouldBlock = isAlways || multiOrBoundary
+		emitAdvisory = true
+	case architectSpecEvalGenericSpawn:
+		shouldBlock = (isAlways && anyCodeOrConfig) || (!isAlways && multiOrBoundary)
+		emitAdvisory = anyCodeOrConfig
+	case architectSpecEvalMessage:
+		shouldBlock = (isAlways && anyCodeOrConfig) || (!isAlways && multiOrBoundary)
+		emitAdvisory = false
 	}
 	if specErr != nil {
 		safeErr := sanitizeGuardAdvisoryInline(specErr.Error())
@@ -5712,7 +5753,7 @@ func evaluateArchitectSpecBlockOrAdvisory(
 				),
 			}, ""
 		}
-		if isMessage {
+		if !emitAdvisory {
 			return nil, ""
 		}
 		return nil, fmt.Sprintf(
@@ -5736,7 +5777,7 @@ func evaluateArchitectSpecBlockOrAdvisory(
 			),
 		}, ""
 	}
-	if isMessage {
+	if !emitAdvisory {
 		return nil, ""
 	}
 	return nil, fmt.Sprintf(
@@ -5835,7 +5876,7 @@ func checkPreToolUseSubagentMessage(
 			}
 			if !skipSpecForNonCoding {
 				if reqAllow, _ := evaluateArchitectSpecBlockOrAdvisory(
-					archBranch, archSpecErr, archHandoff, true,
+					archBranch, archSpecErr, archHandoff, architectSpecEvalMessage,
 					scanTexts, resolvedRoot, effectiveCwd, cfg, opts,
 				); reqAllow != nil {
 					required = append(required, *reqAllow)

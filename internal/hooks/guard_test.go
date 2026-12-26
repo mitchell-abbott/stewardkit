@@ -14453,4 +14453,206 @@ security_audit_paths = ["internal/crypto/**"]
 			}
 		})
 	})
+
+	t.Run("I7E_1_NonEnforcedStandardAndGlobalArchitectSpec", func(t *testing.T) {
+		nowFn := func() time.Time { return time.Date(2026, 12, 26, 5, 10, 0, 0, time.UTC) }
+		makeStdRepo := func(t *testing.T, archHandoff string) (string, string, map[string]string, GuardOptions) {
+			t.Helper()
+			tomlCfg := minimalProjectTOML + "\n[stewardkit.specialists]\narchitect_handoff = \"" + archHandoff + "\"\n"
+			r, h, e := initTestGitRepo(t, tomlCfg)
+			runTestGit(t, r, "checkout", "-b", "feat/i7e-1-non-enforced")
+			return r, h, e, GuardOptions{
+				Event:   GuardEventPreToolUse,
+				Format:  HookFormatClaude,
+				HomeDir: h,
+				Env:     e,
+				Now:     nowFn,
+			}
+		}
+
+		// Cases 1-7: standard profile (enforced=false, architect_handoff="auto").
+		t.Run("standard_auto_matrix", func(t *testing.T) {
+			r, _, _, gOpts := makeStdRepo(t, "auto")
+			cases := []struct {
+				name      string
+				toolInput map[string]any
+				wantDec   string
+				wantRule  string
+				wantAdv   bool
+				forbidAdv bool
+			}{
+				{
+					name:      "1_backend_1file_advisory",
+					toolInput: map[string]any{"subagent_type": "backend", "prompt": "Fix a typo in internal/app/run.go."},
+					wantDec:   GuardDecisionAllow,
+					wantAdv:   true,
+				},
+				{
+					name:      "1_backend_2files_block",
+					toolInput: map[string]any{"subagent_type": "backend", "prompt": "Refactor internal/app/run.go and internal/app/util.go."},
+					wantDec:   GuardDecisionDeny,
+					wantRule:  "architect_spec_missing",
+				},
+				{
+					name:      "2_empty_types_1file_advisory",
+					toolInput: map[string]any{"prompt": "Update internal/app/run.go."},
+					wantDec:   GuardDecisionAllow,
+					wantAdv:   true,
+				},
+				{
+					name:      "2_empty_types_2files_block",
+					toolInput: map[string]any{"prompt": "Update internal/app/run.go and internal/app/util.go."},
+					wantDec:   GuardDecisionDeny,
+					wantRule:  "architect_spec_missing",
+				},
+				{
+					name:      "3_general_purpose_1file_advisory",
+					toolInput: map[string]any{"subagent_type": "general-purpose", "prompt": "Update internal/app/run.go."},
+					wantDec:   GuardDecisionAllow,
+					wantAdv:   true,
+				},
+				{
+					name:      "3_general_purpose_2files_block",
+					toolInput: map[string]any{"subagent_type": "general-purpose", "prompt": "Update internal/app/run.go and internal/app/util.go."},
+					wantDec:   GuardDecisionDeny,
+					wantRule:  "architect_spec_missing",
+				},
+				{
+					name:      "4_generic_pure_prose_silent_allow",
+					toolInput: map[string]any{"subagent_type": "general-purpose", "prompt": "Summarize the release notes prose and clarify the README wording."},
+					wantDec:   GuardDecisionAllow,
+					forbidAdv: true,
+				},
+				{
+					name:      "5_explore_2files_silent_allow",
+					toolInput: map[string]any{"subagent_type": "Explore", "prompt": "Inspect internal/app/run.go and internal/app/util.go."},
+					wantDec:   GuardDecisionAllow,
+					forbidAdv: true,
+				},
+				{
+					name:      "6_researcher_2files_silent_allow",
+					toolInput: map[string]any{"subagent_type": "researcher", "prompt": "Inspect internal/app/run.go and internal/app/util.go."},
+					wantDec:   GuardDecisionAllow,
+					forbidAdv: true,
+				},
+				{
+					name:      "7_mixed_backend_and_research_block",
+					toolInput: map[string]any{"subagent_type": "backend", "name": "research", "prompt": "Update internal/app/run.go and internal/app/util.go."},
+					wantDec:   GuardDecisionDeny,
+					wantRule:  "architect_spec_missing",
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					dec, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+						Cwd:       r,
+						ToolName:  "Agent",
+						ToolInput: tc.toolInput,
+					}), gOpts)
+					if err != nil {
+						t.Fatalf("EvaluateGuard: %v", err)
+					}
+					if dec.Decision != tc.wantDec {
+						t.Fatalf("decision = %q (rule=%q reason=%q), want %q", dec.Decision, dec.Rule, dec.Reason, tc.wantDec)
+					}
+					if tc.wantRule != "" && dec.Rule != tc.wantRule {
+						t.Fatalf("rule = %q, want %q", dec.Rule, tc.wantRule)
+					}
+					if tc.wantAdv && !strings.Contains(dec.AdditionalContext, "Architect Spec advisory:") {
+						t.Fatalf("expected Architect Spec advisory in AdditionalContext, got %q", dec.AdditionalContext)
+					}
+					if tc.forbidAdv && dec.AdditionalContext != "" {
+						t.Fatalf("expected silent allow (empty AdditionalContext), got %q", dec.AdditionalContext)
+					}
+				})
+			}
+		})
+
+		// Case 8: standard + architect_handoff="always" generic 1-file block vs. pure prose silent allow.
+		t.Run("8_standard_always_generic_code_vs_prose", func(t *testing.T) {
+			r, _, _, gOpts := makeStdRepo(t, "always")
+			decCode, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+				Cwd:       r,
+				ToolName:  "Agent",
+				ToolInput: map[string]any{"subagent_type": "general-purpose", "prompt": "Update internal/app/run.go."},
+			}), gOpts)
+			if err != nil || decCode.Decision != GuardDecisionDeny || decCode.Rule != "architect_spec_missing" {
+				t.Fatalf("always generic 1-file code = (%+v, %v), want deny/architect_spec_missing", decCode, err)
+			}
+			decProse, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+				Cwd:       r,
+				ToolName:  "Agent",
+				ToolInput: map[string]any{"subagent_type": "general-purpose", "prompt": "Summarize the onboarding checklist prose."},
+			}), gOpts)
+			if err != nil || decProse.Decision != GuardDecisionAllow || decProse.AdditionalContext != "" {
+				t.Fatalf("always generic pure prose = (%+v, %v), want silent allow", decProse, err)
+			}
+		})
+
+		// Case 9: Global Mode multi-domain coding (backend+researcher) block vs. non-coding (researcher+code-review) silent allow.
+		t.Run("9_global_mode_multidomain_coding_vs_noncoding", func(t *testing.T) {
+			r, h, e := initTestGitRepo(t, "")
+			runTestGit(t, r, "checkout", "-b", "feat/i7e-1-global")
+			writeTestFile(t, filepath.Join(h, ".config", "stewardkit", "config.toml"), `[stewardkit]
+schema_version = 1
+profile = "standard"
+orchestration_mode = "subagents"
+
+[stewardkit.specialists]
+architect_handoff = "auto"
+`, 0o644)
+			backendSkill := filepath.Join(h, ".claude", "skills", "custom-backend", "SKILL.md")
+			researchSkill := filepath.Join(h, ".claude", "skills", "custom-researcher", "SKILL.md")
+			reviewSkill := filepath.Join(h, ".claude", "skills", "custom-review", "SKILL.md")
+			writeTestFile(t, backendSkill, makeValidGuardSpecialistSkill("backend", "custom-backend", "standard", "medium"), 0o644)
+			writeTestFile(t, researchSkill, makeValidGuardSpecialistSkill("researcher", "custom-researcher", "standard", "medium"), 0o644)
+			writeTestFile(t, reviewSkill, makeValidGuardSpecialistSkill("code-review", "custom-review", "frontier", "high"), 0o644)
+			gOpts := GuardOptions{Event: GuardEventPreToolUse, Format: HookFormatClaude, HomeDir: h, Env: e, Now: nowFn}
+
+			decCoding, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+				Cwd:      r,
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"prompt": "Read " + backendSkill + " and " + researchSkill + ". Refactor internal/app/run.go and internal/app/util.go.",
+				},
+			}), gOpts)
+			if err != nil || decCoding.Decision != GuardDecisionDeny || decCoding.Rule != "architect_spec_missing" {
+				t.Fatalf("global multi-domain coding = (%+v, %v), want deny/architect_spec_missing", decCoding, err)
+			}
+
+			decNonCoding, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+				Cwd:      r,
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"prompt": "Read " + researchSkill + " and " + reviewSkill + ". Inspect internal/app/run.go and internal/app/util.go.",
+				},
+			}), gOpts)
+			if err != nil || decNonCoding.Decision != GuardDecisionAllow || strings.Contains(decNonCoding.AdditionalContext, "Architect Spec") {
+				t.Fatalf("global multi-domain non-coding = (%+v, %v), want allow without Architect Spec advisory/block", decNonCoding, err)
+			}
+		})
+
+		// Case 10: Saved branch spec unlocks non-enforced standard coding spawns cleanly.
+		t.Run("10_saved_branch_spec_unlocks_standard", func(t *testing.T) {
+			r, h, e, gOpts := makeStdRepo(t, "auto")
+			cfg, err := config.Load(ctx, r, config.LoadOptions{HomeDir: h, Env: e})
+			if err != nil {
+				t.Fatalf("config.Load: %v", err)
+			}
+			if _, err := sweepreceipt.SaveBranchSpec(ctx, r, cfg, "feat/i7e-1-non-enforced", sampleValidCompactArchitectSpec, sweepreceipt.SaveSpecOptions{
+				ResolveOpts: config.ResolveOptions{HomeDir: h, Env: e},
+				Now:         nowFn,
+			}); err != nil {
+				t.Fatalf("SaveBranchSpec: %v", err)
+			}
+			dec, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+				Cwd:       r,
+				ToolName:  "Agent",
+				ToolInput: map[string]any{"subagent_type": "backend", "prompt": "Refactor internal/app/run.go and internal/app/util.go."},
+			}), gOpts)
+			if err != nil || dec.Decision != GuardDecisionAllow || dec.AdditionalContext != "" {
+				t.Fatalf("saved branch spec standard unlock = (%+v, %v), want silent allow", dec, err)
+			}
+		})
+	})
 }
