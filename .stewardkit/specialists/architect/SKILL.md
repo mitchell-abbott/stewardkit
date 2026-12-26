@@ -8,7 +8,7 @@ recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
-generated_at: "2026-12-26T02:55:00Z"
+generated_at: "2026-12-26T10:52:00Z"
 ---
 
 # Systems & Software Architect Specialist (`architect`) — StewardKit
@@ -55,7 +55,7 @@ generated_at: "2026-12-26T02:55:00Z"
 ## Security & Performance Pitfalls
 
 - **Explicit Trust Boundaries & Root Containment:** Map every untrusted input surface (CLI flags, repo files, `.stewardkit.toml`, external specs, git output, hook stdin JSON) to fail-closed choke points: `os.Root` containment (`internal/fsutil`), symlink/NTFS-junction rejection (`IsSymlinkOrJunction`), non-blocking regular-file opens (`O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC`), atomic temp+fsync+rename writes, `gitutil.ValidateGitRef` + `--` + `:(literal)` pathspecs, and `fsutil.ResolveSafeExecutable`.
-- **Pre-Emission Secret Redaction & Injection Fencing:** Specify `prescreens.RedactSecretsInText`, `sanitizeTerminalText`, and dynamic `safeBacktickFence` at every output, error, JSON, and Markdown rendering boundary (including `sweep-prep` inline `## Architect Spec Contract` rendering capped at `<= 16 KiB` from `<= 64 KiB` specs).
+- **Pre-Emission Secret Redaction & Injection Fencing:** Specify `prescreens.RedactSecretsInText`, `sanitizeTerminalText`, and dynamic `mdutil.SafeBacktickFence` at every output, error, JSON, and Markdown rendering boundary (including `sweep-prep` inline `## Architect Spec Contract` rendering capped at `<= 16 KiB` from `<= 64 KiB` specs).
 - **Bounded Memory & Linear-Time Contracts:** Define explicit byte/item caps (`maxBytes+1` overflow detection, zero silent truncation), linear-time RE2 patterns compiled once at package init, `<10ms` `hooks guard` monotonic checks, zero goroutine/FD leaks (`context.Context` + `defer Close()`), and deterministic sorted output ordering across maps and slices.
 - **External Zero-Footprint State Isolation:** Keep branch specs (`stewardkit spec`), sweep receipts, and freeze locks strictly in external per-repo state (`$XDG_STATE_HOME/stewardkit/repos/<repo-id>/` / Windows `%LOCALAPPDATA%`, honoring `--home`), never writing unmanaged files into target repositories in Global Mode or during active freezes.
 

@@ -8,7 +8,7 @@ recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
-generated_at: "2026-12-26T02:10:00Z"
+generated_at: "2026-12-26T10:52:00Z"
 ---
 
 # Independent Systems & Conformance Auditor Specialist (`auditor`) — StewardKit
@@ -55,7 +55,7 @@ Execute high-intelligence adversarial audits systematically across all **5 Stewa
 
 ## Security & Performance Pitfalls
 
-- **Cross-Seam Trust-Boundary Audits:** Inspect subsystem seams end-to-end rather than isolated functions — trace `os.Root` containment (`internal/fsutil`), symlink/NTFS-junction and non-blocking FIFO refusal, `gitutil.ValidateGitRef` + `ResolveSafeExecutable`, pre-emission `prescreens.RedactSecretsInText` + `sanitizeTerminalText` + `safeBacktickFence`, `ModeExcluded` fail-closed guards, and `invalid_repo_skill` / `specialist_generated_at` enforcement across CLI, hooks, and native Git hook boundaries.
+- **Cross-Seam Trust-Boundary Audits:** Inspect subsystem seams end-to-end rather than isolated functions — trace `os.Root` containment (`internal/fsutil`), symlink/NTFS-junction and non-blocking FIFO refusal, `gitutil.ValidateGitRef` + `ResolveSafeExecutable`, pre-emission `prescreens.RedactSecretsInText` + `sanitizeTerminalText` + `mdutil.SafeBacktickFence`, `ModeExcluded` fail-closed guards, and `invalid_repo_skill` / `specialist_generated_at` enforcement across CLI, hooks, and native Git hook boundaries.
 - **Cross-Subsystem Complexity & Workflow Latency:** Audit multi-package paths (`sweep-prep`, `check-bar`, `hooks guard`, `skills validate`, `simplify`, `prescreens`) for hidden quadratic scans, redundant git subprocesses, unbounded file/buffer reads (`maxBytes+1` overflow checks), `hooks guard` latency regressions past its `<10ms` budget, and stale or duplicated gate execution adding friction across sweeps.
 - **Protected-File & Guardrail Anti-Weakening:** Flag any proposal, code path, or doc drift that weakens `bar.protected_files` (`docs/intent.md`), bypasses `secret_scan` or `git.blocked_staged_globs`, allows personal/local-only keys (`specialists.tier_map`, `hygiene.allow_agent_allow_once`) in shared `.stewardkit.toml`, or leaks concrete test figures into `.md` files (`bar.no_test_figures_in_docs = true`).
 

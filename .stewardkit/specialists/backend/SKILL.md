@@ -8,7 +8,7 @@ recommended_effort: medium
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
-generated_at: "2026-12-26T10:36:00Z"
+generated_at: "2026-12-26T10:52:00Z"
 ---
 
 # Backend Architecture & Systems Specialist (`stewardkit`)
@@ -74,7 +74,7 @@ generated_at: "2026-12-26T10:36:00Z"
   - Never allow `install-global --mode copy` to copy outside `antigravityPluginAssets` (`plugin.json`, `.claude-plugin`, `rules`, `skills`, `assets` / `assets/logo.svg`, `hooks.json`, `hooks`) so `.env`, `.stewardkit.local.toml`, and build artifacts never leak into `~/.gemini/config/plugins/stewardkit`.
 - **Subprocess & Environment Hardening:**
   - Resolve external binaries (`git`, `gh`) solely via `fsutil.ResolveSafeExecutable` with `fsutil.GitExtraBlockedDirs`, rejecting relative `PATH` entries, CWD/repo decoys, and symlinks pointing into blocked dirs.
-  - Always inject `GIT_TERMINAL_PROMPT=0` (`cleanGitEnv`) so headless CLI runs never hang waiting on credential prompts.
+  - Always inject `GIT_TERMINAL_PROMPT=0` (`gitutil.CleanGitEnv`) so headless CLI runs never hang waiting on credential prompts.
   - Validate custom test commands strictly as opt-in (`sweep-prep --run-tests` via `--test-cmd` or `[stewardkit.tests].command`) and never execute untrusted repo scripts implicitly during read-only inspection (`init --detect`, `config`, `doctor`, `skills match`).
 - **Secret Redaction & Terminal Injection Defense:**
   - Run `internal/prescreens/secrets.go` redaction unconditionally on rendered handoff, pre-commit, and baseline bundles and `--json` outputs before emitting bytes.

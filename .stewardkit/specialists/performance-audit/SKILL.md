@@ -8,7 +8,7 @@ recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
 rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
-generated_at: "2026-12-26T10:35:00Z"
+generated_at: "2026-12-26T10:52:00Z"
 ---
 
 # Performance Audit Specialist (`stewardkit` — Go `1.26`, Strict Profile)
@@ -82,7 +82,7 @@ Flag these concrete failure modes when auditing diffs or baseline chunks in `ste
    - Calling `os.ReadFile` or bare `io.ReadAll(r)` on repository files, manifests, `SKILL.md` files, or subprocess pipes without `io.LimitReader`, `fsutil.ReadRegularUTF8Bounded`, `fsutil.ReadRegularUTF8InOpenRoot`, or `gitutil.LimitedBuffer`.
    - Omitting directory entry, file count, or BFS depth caps on repository walkers (risking OOM or stall on monorepos / `node_modules` / `.git` / cyclic symlinks).
 4. **File Descriptor & `os.Root` Handle Leaks**:
-   - Opening `*os.Root` (`os.OpenRoot` / `openVerifiedDirRoot`) or `*os.File` without immediately scheduling `defer root.Close()` / `defer f.Close()` before any error return.
+   - Opening `*os.Root` (`os.OpenRoot` / `fsutil.OpenVerifiedDirRoot`) or `*os.File` without immediately scheduling `defer root.Close()` / `defer f.Close()` before any error return.
    - Placing `defer f.Close()` or `defer root.Close()` **inside a `for` loop** over hundreds/thousands of files, holding every FD open until the enclosing function returns and exhausting `RLIMIT_NOFILE` (`EMFILE`). Always hoist per-iteration open/read/close into a dedicated helper function.
 5. **Recursive Stack Overflow on Adversarial Input**: Using unbounded Go call-stack recursion over untrusted source/markdown/regex nesting (e.g., nested Python f-strings, parentheses, or JSON/TOML structures) instead of an explicit heap stack with depth bounds (`maxPyScopeDepth`).
 6. **Shared-State Data Races & Lock Contention**:
