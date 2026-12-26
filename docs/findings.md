@@ -45,6 +45,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `I7F-5` | Dropped | — | Dropped | Out-of-bar false positive: compact-reminder is an informational workflow reminder honoring explicit owner opt-in to architect_handoff in light profile (matching docs/configuration.md:1342 and docs/how-it-works.md:437 while stewardkit spec save and sweep-prep remain usable in light). (Dec 26, 2026, 12:11 AM CST) |
 | `I7G-4` | Dropped | — | Dropped | Out-of-bar: ROADMAP.local.md:3 restricts private tracker IDs in public docs (ROADMAP.md, README.md, docs/*, CHANGELOG.md), not internal Go source comments; dropping avoids unnecessary Go code churn. (Dec 26, 2026, 12:43 AM CST) |
 | `I7G-5` | Dropped | — | Dropped | Out-of-bar false positive: docs/how-it-works.md:512 is a historically accurate v1.1.0 Track 6 milestone note (15 blueprints shipped in v1.1.0); live sections at lines 359 and 366 accurately report 38 blueprints. (Dec 26, 2026, 12:43 AM CST) |
+| `I7H-2` | Dropped | — | Dropped | Out-of-bar DX polish: sweep-prep/skills match emit an informational optional coordinator hint only on explicit on-demand runs when coordinator_model_routing != off (never pausing or mutating JSON/tailor_required_domains), whereas compact-reminder intentionally trims hook-injected hints under light/single-agent; neither docs/intent.md nor docs/configuration.md requires suppressing it. (Dec 26, 2026, 1:14 AM CST) |
 
 ## Completed Branches
 

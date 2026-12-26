@@ -2007,4 +2007,80 @@ func TestBuildCompactReminder_ArchitectSpecReinjection(t *testing.T) {
 			t.Errorf("pending.Format = %q, want %q", pending.Format, HookFormatAntigravity)
 		}
 	})
+
+	t.Run("I7H_1_DetachedHEADSkipsBranchSpecAndFindingsLookup", func(t *testing.T) {
+		ctx := context.Background()
+		tomlCfg := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1) +
+			"\n[stewardkit.docs]\nfindings = \"docs/findings\"\n" +
+			"\n[stewardkit.specialists]\narchitect_handoff = \"auto\"\n"
+		repo, home, env := initTestGitRepo(t, tomlCfg)
+		// Create a second commit so we can detach HEAD cleanly.
+		writeTestFile(t, filepath.Join(repo, "file.txt"), "hello\n", 0o644)
+		runTestGit(t, repo, "add", "file.txt")
+		runTestGit(t, repo, "commit", "-m", "chore: seed commit")
+		runTestGit(t, repo, "checkout", "--detach", "HEAD")
+
+		cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: home, Env: env})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		// Seed a literal "HEAD" branch spec in the external store to prove detached HEAD never probes it.
+		nowFn := func() time.Time { return time.Date(2026, 12, 26, 7, 15, 0, 0, time.UTC) }
+		if err := sweepreceipt.RecordObservedSpawn(repo, cfg.Mode, sweepreceipt.ObservedSpawnEntry{
+			Timestamp:      nowFn().UTC().Format(time.RFC3339Nano),
+			Domain:         "architect",
+			Model:          "opus-high",
+			ResolvedTier:   config.ModelTierFlagship,
+			ResolvedEffort: config.EffortHigh,
+		}, config.ResolveOptions{HomeDir: home, Env: env}); err != nil {
+			t.Fatalf("RecordObservedSpawn(architect): %v", err)
+		}
+		if _, err := sweepreceipt.SaveBranchSpec(ctx, repo, cfg, "HEAD", sampleValidCompactArchitectSpec, sweepreceipt.SaveSpecOptions{
+			ResolveOpts: config.ResolveOptions{HomeDir: home, Env: env},
+			Now:         nowFn,
+		}); err != nil {
+			t.Fatalf("SaveBranchSpec(HEAD): %v", err)
+		}
+		// In per-branch directory mode (docs.findings = "docs/findings"), seed docs/findings/head.md
+		// to prove detached HEAD leaves listOpts.Branch nil and never loads a literal "HEAD" branch ledger.
+		writeTestFile(t, filepath.Join(repo, "docs", "findings", "head.md"), "# Findings & Sweep Log\n\n## Active Branch Steps & Kept Findings\n\n| ID | Triage | Bar | Status | Summary |\n| --- | --- | --- | --- | --- |\n| `F-HEAD` | Keep | Bar #1 | Open | bogus head finding |\n", 0o644)
+
+		res, err := BuildCompactReminder(ctx, repo, CompactReminderOptions{
+			Event:   GuardEventSessionStart,
+			Format:  HookFormatClaude,
+			HomeDir: home,
+			Env:     env,
+		})
+		if err != nil {
+			t.Fatalf("BuildCompactReminder(detached HEAD): %v", err)
+		}
+		if res.ArchitectSpec != nil {
+			t.Fatalf("expected res.ArchitectSpec == nil on detached HEAD, got %+v", res.ArchitectSpec)
+		}
+		rawJSON, err := json.Marshal(res)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		if strings.Contains(string(rawJSON), `"architect_spec"`) {
+			t.Fatalf("JSON unexpectedly included architect_spec on detached HEAD: %s", rawJSON)
+		}
+		if !strings.Contains(res.ReminderMarkdown, "- **Git State:** branch `(detached)` @ ") {
+			t.Errorf("expected detached Git State line, got:\n%s", res.ReminderMarkdown)
+		}
+		if strings.Contains(res.ReminderMarkdown, "- **Git State:** branch `HEAD` @ ") {
+			t.Errorf("Git State line should not render literal branch `HEAD`:\n%s", res.ReminderMarkdown)
+		}
+		for _, bad := range []string{
+			"**Architect Spec:**",
+			"WARNING (Architect Spec)",
+			"stewardkit spec save",
+		} {
+			if strings.Contains(res.ReminderMarkdown, bad) {
+				t.Errorf("detached HEAD markdown unexpectedly contained %q:\n%s", bad, res.ReminderMarkdown)
+			}
+		}
+		if res.OpenFindingsCount != 0 {
+			t.Errorf("expected OpenFindingsCount == 0 on detached HEAD (must not load docs/findings/head.md), got %d", res.OpenFindingsCount)
+		}
+	})
 }

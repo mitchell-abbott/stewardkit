@@ -203,7 +203,7 @@ func formatCompactReminderMarkdownWithSpecWarning(res *CompactReminderResult, us
 	)
 	if res.Branch != "" || res.HeadSHA != "" {
 		branch := skills.SanitizeTerminalText(res.Branch)
-		if branch == "" {
+		if branch == "" || branch == "HEAD" {
 			branch = "(detached)"
 		}
 		sha := skills.SanitizeTerminalText(res.HeadSHA)
@@ -246,7 +246,7 @@ func formatCompactReminderMarkdownWithSpecWarning(res *CompactReminderResult, us
 			)
 		}
 	} else if safeArchHandoff != "" {
-		if !strings.EqualFold(safeArchHandoff, "off") {
+		if res.ArchitectSpec != nil && !strings.EqualFold(safeArchHandoff, "off") {
 			fmt.Fprintf(
 				&b,
 				"- **Architect Handoff:** %s | **Architect Spec:** none (run `stewardkit spec save --file <scratchpad>` for multi-file/feature work)\n",
@@ -639,7 +639,7 @@ func BuildCompactReminder(
 			Env:          opts.Env,
 			Platform:     opts.Platform,
 		}
-		if branch != "" {
+		if branch != "" && branch != "HEAD" {
 			b := branch
 			listOpts.Branch = &b
 		}
@@ -695,7 +695,7 @@ func BuildCompactReminder(
 	}
 	var archSpec *CompactArchitectSpec
 	archSpecWarning := ""
-	if gitTop != "" && strings.TrimSpace(branch) != "" {
+	if gitTop != "" && strings.TrimSpace(branch) != "" && branch != "HEAD" {
 		archSpec = &CompactArchitectSpec{Present: false}
 		specRes, serr := sweepreceipt.LoadBranchSpec(storeRepo, cfg.Mode, branch, resolveOpts)
 		if serr != nil {
