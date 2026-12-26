@@ -355,13 +355,56 @@ func (s *ArchitectSpecSummary) RedactedCopy() ArchitectSpecSummary {
 	}
 }
 
-type architectSpecSummaryAlias ArchitectSpecSummary
+type specRevisionEntryWire struct {
+	Revision      int    `json:"revision"`
+	UpdatedAt     string `json:"updated_at"`
+	SpecSHA256    string `json:"spec_sha256"`
+	Reason        string `json:"reason,omitempty"`
+	AuthorAgentID string `json:"author_agent_id,omitempty"`
+}
+
+type architectSpecSummaryWire struct {
+	Present              bool                    `json:"present"`
+	Source               string                  `json:"source,omitempty"`
+	Path                 string                  `json:"path,omitempty"`
+	Branch               string                  `json:"branch,omitempty"`
+	Revision             int                     `json:"revision,omitempty"`
+	UpdatedAt            string                  `json:"updated_at,omitempty"`
+	SpecSHA256           string                  `json:"spec_sha256,omitempty"`
+	OwnerCheckinRequired bool                    `json:"owner_checkin_required"`
+	OwnerCheckinReasons  []string                `json:"owner_checkin_reasons"`
+	Revisions            []specRevisionEntryWire `json:"revisions"`
+	Truncated            bool                    `json:"truncated,omitempty"`
+}
 
 // MarshalJSON serializes ArchitectSpecSummary with SetEscapeHTML(false),
-// guaranteed non-nil slices (`[]`, never `null`), and defense-in-depth secret
-// redaction.
+// guaranteed non-nil slices (`[]`, never `null`), and single-pass secret
+// redaction (avoiding double-redacting Revisions via SpecRevisionEntry.MarshalJSON).
 func (s ArchitectSpecSummary) MarshalJSON() ([]byte, error) {
-	return prescreens.MarshalJSONNoEscape(architectSpecSummaryAlias(s.RedactedCopy()))
+	red := s.RedactedCopy()
+	revs := make([]specRevisionEntryWire, len(red.Revisions))
+	for i, r := range red.Revisions {
+		revs[i] = specRevisionEntryWire{
+			Revision:      r.Revision,
+			UpdatedAt:     r.UpdatedAt,
+			SpecSHA256:    r.SpecSHA256,
+			Reason:        r.Reason,
+			AuthorAgentID: r.AuthorAgentID,
+		}
+	}
+	return prescreens.MarshalJSONNoEscape(architectSpecSummaryWire{
+		Present:              red.Present,
+		Source:               red.Source,
+		Path:                 red.Path,
+		Branch:               red.Branch,
+		Revision:             red.Revision,
+		UpdatedAt:            red.UpdatedAt,
+		SpecSHA256:           red.SpecSHA256,
+		OwnerCheckinRequired: red.OwnerCheckinRequired,
+		OwnerCheckinReasons:  red.OwnerCheckinReasons,
+		Revisions:            revs,
+		Truncated:            red.Truncated,
+	})
 }
 
 // SweepOptions configures PrepareSweep.
@@ -3024,6 +3067,9 @@ func inferSweepRound(prevSHA string, listRes *findings.FindingsListResult) int {
 		round = 2
 	}
 	if listRes != nil {
+		if prevSHA != "" && listRes.ClosedCount > 0 && round < 3 {
+			round = 3
+		}
 		for _, w := range listRes.NonConvergenceWarnings {
 			for _, r := range w.Rounds {
 				if prevSHA != "" && r+1 > round {
@@ -3107,18 +3153,18 @@ func routeSweepSpecialistsPhase(
 	}
 	round := inferSweepRound(prevSHAStr, findingsRes)
 
-	freezeActiveSignal := opts.Freeze
-	if !freezeActiveSignal {
-		if fRes, ferr := sweepreceipt.ReadFreezeState(ctx, root, sweepreceipt.FreezeOptions{
-			HomeDir: resolvedHome,
-			Config:  cfg,
-		}); ferr == nil && fRes != nil && fRes.Active {
-			freezeActiveSignal = true
-		}
+	// I7B-13 (OD-4 Option A): escalate FreezeActive ONLY on a pre-existing freeze
+	// lockfile before opts.Freeze acquires a new lock, keeping routine Round 1 clean.
+	freezeActiveSignal := false
+	if fRes, ferr := sweepreceipt.ReadFreezeState(ctx, root, sweepreceipt.FreezeOptions{
+		HomeDir: resolvedHome,
+		Config:  cfg,
+	}); ferr == nil && fRes != nil && fRes.Active {
+		freezeActiveSignal = true
 	}
 
 	includeCoordinator := cfg.OrchestrationMode != "single-agent" && cfg.Profile != "light"
-	includeDebugger := prevSHAStr != "" && openFindingsCount > 0
+	includeDebugger := prevSHAStr != "" || openFindingsCount > 0
 	routing, merr := skills.MatchSkillsFromPaths(audit.reviewablePaths, inventory, skills.MatchFromPathsOptions{
 		SecuritySensitive:    audit.securityAuditRequired,
 		SecurityFiles:        secFiles,

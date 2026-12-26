@@ -2547,46 +2547,40 @@ func TestValidateTailoredSkillHardBlockerCoverage(t *testing.T) {
 			fixedNow.Add(-time.Hour).Format(time.RFC3339),
 		) + "\n- " + hb1 + "\n- " + hb2 + "\n"
 
-		lowTierDoc := strings.Replace(baseDoc, "domain: auditor\n", "domain: auditor\nrecommended_model_tier: standard\nrecommended_effort: high\n", 1)
-		resTier, err := ValidateTailoredSkillContent(context.Background(), "auditor/SKILL.md", lowTierDoc, ValidateTailoredOptions{
-			Domain:  "auditor",
-			Config:  cfg,
-			Context: pkt,
-			Now:     func() time.Time { return fixedNow },
-		})
-		if err != nil {
-			t.Fatalf("unexpected error (tier): %v", err)
+		cases := []struct {
+			name     string
+			doc      string
+			wantCode string
+		}{
+			{
+				name:     "tier",
+				doc:      strings.Replace(baseDoc, "domain: auditor\n", "domain: auditor\nrecommended_model_tier: standard\nrecommended_effort: high\n", 1),
+				wantCode: "model_tier_below_floor",
+			},
+			{
+				name:     "effort",
+				doc:      strings.Replace(baseDoc, "domain: auditor\n", "domain: auditor\nrecommended_model_tier: flagship\nrecommended_effort: medium\n", 1),
+				wantCode: "effort_below_floor",
+			},
+			{
+				name:     "readonly",
+				doc:      baseDoc + "\n- Directly edit the repository files to apply fixes immediately.\n",
+				wantCode: "readonly_violation",
+			},
 		}
-		if resTier.OK || !hasIssueCode(resTier.Errors, "model_tier_below_floor") {
-			t.Errorf("auditor standard tier expected model_tier_below_floor, got ok=%v errors=%+v", resTier.OK, resTier.Errors)
-		}
-
-		lowEffDoc := strings.Replace(baseDoc, "domain: auditor\n", "domain: auditor\nrecommended_model_tier: flagship\nrecommended_effort: medium\n", 1)
-		resEff, err := ValidateTailoredSkillContent(context.Background(), "auditor/SKILL.md", lowEffDoc, ValidateTailoredOptions{
-			Domain:  "auditor",
-			Config:  cfg,
-			Context: pkt,
-			Now:     func() time.Time { return fixedNow },
-		})
-		if err != nil {
-			t.Fatalf("unexpected error (effort): %v", err)
-		}
-		if resEff.OK || !hasIssueCode(resEff.Errors, "effort_below_floor") {
-			t.Errorf("auditor medium effort expected effort_below_floor, got ok=%v errors=%+v", resEff.OK, resEff.Errors)
-		}
-
-		roDoc := baseDoc + "\n- Directly edit the repository files to apply fixes immediately.\n"
-		resRO, err := ValidateTailoredSkillContent(context.Background(), "auditor/SKILL.md", roDoc, ValidateTailoredOptions{
-			Domain:  "auditor",
-			Config:  cfg,
-			Context: pkt,
-			Now:     func() time.Time { return fixedNow },
-		})
-		if err != nil {
-			t.Fatalf("unexpected error (readonly): %v", err)
-		}
-		if resRO.OK || !hasIssueCode(resRO.Errors, "readonly_violation") {
-			t.Errorf("auditor repo-edit instruction expected readonly_violation, got ok=%v errors=%+v", resRO.OK, resRO.Errors)
+		for _, tc := range cases {
+			res, err := ValidateTailoredSkillContent(context.Background(), "auditor/SKILL.md", tc.doc, ValidateTailoredOptions{
+				Domain:  "auditor",
+				Config:  cfg,
+				Context: pkt,
+				Now:     func() time.Time { return fixedNow },
+			})
+			if err != nil {
+				t.Fatalf("unexpected error (%s): %v", tc.name, err)
+			}
+			if res.OK || !hasIssueCode(res.Errors, tc.wantCode) {
+				t.Errorf("auditor %s case expected %s, got ok=%v errors=%+v", tc.name, tc.wantCode, res.OK, res.Errors)
+			}
 		}
 	})
 

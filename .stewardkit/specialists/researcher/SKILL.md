@@ -7,7 +7,7 @@ recommended_model_tier: standard
 recommended_effort: medium
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "a31b2c2a440d4b9ab86c53532c2d7ea98941e4ed94cc0e56d9438bcb517ae917"
+rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
 generated_at: "2026-12-25T18:56:00Z"
 ---
 

@@ -4341,11 +4341,11 @@ func TestBarBlockedNewAndRatchetNoGrowthGlobs(t *testing.T) {
 
 	t.Run("load_user_config_with_warnings_masked", func(t *testing.T) {
 		tmpHome := t.TempDir()
-		xdgTmp := filepath.Join(os.TempDir(), fmt.Sprintf("stewardkit-xdg-masked-%d", os.Getpid()))
-		t.Cleanup(func() { _ = os.RemoveAll(xdgTmp) })
-		if err := os.MkdirAll(xdgTmp, 0o700); err != nil {
-			t.Fatalf("mkdir xdgTmp: %v", err)
+		xdgTmp, err := os.MkdirTemp("", "stewardkit-xdg-masked-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp xdgTmp: %v", err)
 		}
+		t.Cleanup(func() { _ = os.RemoveAll(xdgTmp) })
 		uc, warnings, err := config.LoadUserConfigWithWarnings(config.ResolveOptions{
 			HomeDir:  tmpHome,
 			Platform: "linux",
@@ -4362,6 +4362,132 @@ func TestBarBlockedNewAndRatchetNoGrowthGlobs(t *testing.T) {
 		}
 		if len(warnings) != 1 || !strings.Contains(warnings[0], "user_config_masked") {
 			t.Fatalf("expected single user_config_masked warning, got %v", warnings)
+		}
+		if got := config.DetectMaskedUserConfigWarning(config.ResolveOptions{
+			HomeDir:  tmpHome,
+			Platform: "linux",
+			Env: map[string]string{
+				"HOME":            tmpHome,
+				"XDG_CONFIG_HOME": xdgTmp,
+			},
+		}); !strings.Contains(got, "user_config_masked") {
+			t.Fatalf("DetectMaskedUserConfigWarning = %q, want user_config_masked", got)
+		}
+	})
+
+	t.Run("I7B_4_user_config_flat_items_41_key_completeness", func(t *testing.T) {
+		u := &config.UserConfig{
+			WK: map[string]any{
+				"schema_version":                 1,
+				"profile":                        "strict",
+				"orchestration_mode":             "auto",
+				"require_specialist_skills":      true,
+				"recommended_specialist_catalog": "example",
+			},
+			Git: map[string]any{
+				"delivery_mode":        "pull-request",
+				"push_policy":          "on-delivery",
+				"blocked_staged_globs": []string{".env.*"},
+			},
+			Hygiene: map[string]any{
+				"min_free_disk_gb":             5,
+				"disk_check_path":              ".",
+				"max_followups_before_checkin": 3,
+				"allow_overnight_loops":        false,
+				"allow_agent_allow_once":       false,
+			},
+			Bar: map[string]any{
+				"security_audit":          true,
+				"security_audit_mode":     "auto",
+				"security_audit_paths":    []string{"auth/**"},
+				"performance_audit":       true,
+				"performance_audit_mode":  "auto",
+				"performance_audit_paths": []string{"db/**"},
+				"verifier_audit_mode":     "auto",
+				"verifier_audit_paths":    []string{"cli/**"},
+				"release_audit_mode":      "auto",
+				"release_audit_paths":     []string{"release/**"},
+			},
+			Docs: map[string]any{
+				"timezone":     "UTC",
+				"clock_format": "24h",
+			},
+			Specialists: map[string]any{
+				"tailor_missing":            "auto",
+				"min_match_score":           0.5,
+				"ttl_days":                  30,
+				"installed_stale_days":      90,
+				"architect_handoff":         "auto",
+				"model_routing":             "recommended",
+				"coordinator_model_routing": "advisory",
+				"tier_map":                  map[string]any{},
+			},
+			Simplify: map[string]any{
+				"auto_sweep":      true,
+				"dedup_prescreen": true,
+				"min_lines":       10,
+				"test_min_lines":  12,
+				"min_tokens":      50,
+				"ignore_globs":    []string{},
+			},
+			ProjectlessRaw: map[string]any{
+				"state_mode":    "chat",
+				"exclude_paths": []string{},
+			},
+		}
+
+		expected := make(map[string]bool)
+		addSection := func(prefix string, keys map[string]bool) {
+			for k := range keys {
+				if prefix == "" {
+					switch k {
+					case "git", "hygiene", "bar", "docs", "specialists", "simplify", "projectless":
+						continue
+					}
+					expected[k] = true
+				} else {
+					expected[prefix+"."+k] = true
+				}
+			}
+		}
+		addSection("", config.UserAllowedStewardkitKeys)
+		addSection("git", config.UserAllowedGitKeys)
+		addSection("hygiene", config.UserAllowedHygieneKeys)
+		addSection("bar", config.UserAllowedBarKeys)
+		addSection("docs", config.UserAllowedDocsKeys)
+		addSection("specialists", config.UserAllowedSpecialistsKeys)
+		addSection("simplify", config.UserAllowedSimplifyKeys)
+		addSection("projectless", config.UserAllowedProjectlessKeys)
+
+		if len(expected) != 41 {
+			t.Fatalf("expected 41 UserAllowed*Keys total, got %d", len(expected))
+		}
+		items := u.FlatItems()
+		got := make(map[string]bool, len(items))
+		for _, kv := range items {
+			got[kv.Key] = true
+		}
+		if len(items) != len(expected) {
+			t.Errorf("UserConfig.FlatItems() len = %d, want %d", len(items), len(expected))
+		}
+		for k := range expected {
+			if !got[k] {
+				t.Errorf("UserConfig.FlatItems() missing key %q", k)
+			}
+		}
+		for k := range got {
+			if !expected[k] {
+				t.Errorf("UserConfig.FlatItems() unexpected extra key %q", k)
+			}
+		}
+	})
+
+	t.Run("validate_tier_map_models_rejects_invalid_utf8", func(t *testing.T) {
+		badUTF8 := "bad-\xff-model"
+		if _, err := config.ValidateTierMapModels([]string{badUTF8}, "specialists.tier_map.claude.standard"); err == nil {
+			t.Fatalf("expected ValidateTierMapModels to reject invalid UTF-8")
+		} else if !strings.Contains(strings.ToLower(err.Error()), "utf-8") {
+			t.Errorf("expected UTF-8 error message, got %v", err)
 		}
 	})
 }

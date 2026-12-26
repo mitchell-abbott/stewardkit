@@ -7,8 +7,8 @@ recommended_model_tier: standard
 recommended_effort: medium
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "a31b2c2a440d4b9ab86c53532c2d7ea98941e4ed94cc0e56d9438bcb517ae917"
-generated_at: "2026-12-25T07:15:00Z"
+rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
+generated_at: "2026-12-26T01:36:00Z"
 ---
 
 # Backend Architecture & Systems Specialist (`stewardkit`)
@@ -63,7 +63,7 @@ generated_at: "2026-12-25T07:15:00Z"
 - **Orphaned Grandchild Processes & Missing Timeouts:** Spawning subprocesses without `context.Context` deadlines (`gitutil.DefaultTimeout`), `cmd.WaitDelay` (`gitutil.DefaultWaitDelay`), and `fsutil.ConfigureProcessGroup` + `fsutil.AttachProcessTree` leaks runaway child trees on timeout or cancellation.
 - **Git Option Injection via Unvalidated Refs/Paths:** Passing user or config branch names directly to `git` without `gitutil.ValidateGitRef` (blocking leading `-`, whitespace, and control characters) or omitting `--` before pathspecs lets crafted refs act as git flags.
 - **Nondeterministic Map Iteration Output:** Iterating Go `map` keys directly when rendering TOML, JSON arrays, `sweep-prep` sections, `doctor` diagnostics, or error messages causes flaky tests and noisy diffs; always sort keys deterministically (`sort.Strings` / `slices.Sort`).
-- **Overlapping-Checkout Destruction in `install-global`:** Installing onto a target directory equal to, inside, or enclosing the resolved kit source checkout without checking overlap destroys the developer's source tree; keep the overlapping-checkout guard and `antigravityPluginAssets` 5-asset copy allowlist intact.
+- **Overlapping-Checkout Destruction in `install-global`:** Installing onto a target directory equal to, inside, or enclosing the resolved kit source checkout without checking overlap destroys the developer's source tree; keep the overlapping-checkout guard and `antigravityPluginAssets` 7-asset copy allowlist intact.
 - **Cross-OS Path & Line-Ending Regressions:** Hardcoding `/` path checks, ignoring Windows drive-relative paths (`C:foo`) or UNC/extended prefixes (`\\?\`), case-sensitive comparisons on Windows/macOS blocked directories, or silently normalizing `CRLF` files to `LF` breaks Windows parity.
 - **Unlinked Ad-Hoc Extension Maps & Duplicated Test-Path Classifiers:** Defining standalone extension lists, silently omitting canonical languages from `testparsers.AllLanguageAdapters` or companion formats from `perfspecs.ExtraSurfacePerfSpecs`, or duplicating per-language test-file matching instead of delegating to `testparsers.MatchesTestPath` and an explicit capability registry violates the Universal Language-Registry Parity Rule and breaks `TestUniversalLanguageParityContract`.
 

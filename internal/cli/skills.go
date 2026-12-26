@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"sort"
@@ -205,6 +206,7 @@ func collectSimplifyCandidateFiles(rep *simplify.SimplifyReport) []string {
 }
 
 func augmentDiffRoutingWithSimplify(
+	ctx context.Context,
 	repo string,
 	cfg *config.Config,
 	changedPaths []string,
@@ -223,14 +225,19 @@ func augmentDiffRoutingWithSimplify(
 			return
 		}
 	}
+	caseInsensitive := false
+	if icRes, icErr := gitutil.RunGit(ctx, repo, "config", "--bool", "core.ignorecase"); icErr == nil && icRes.ExitCode == 0 {
+		caseInsensitive = strings.EqualFold(strings.TrimSpace(icRes.Stdout), "true")
+	}
 	rep, err := simplify.Analyze(repo, simplify.Options{
-		ScopeKind:      simplify.ScopeDiff,
-		ScopePaths:     changedPaths,
-		MinLines:       cfg.Simplify.MinLines,
-		TestMinLines:   cfg.Simplify.TestMinLines,
-		MinTokens:      cfg.Simplify.MinTokens,
-		IgnoreGlobs:    cfg.Simplify.IgnoreGlobs,
-		ExemptPatterns: cfg.Bar.ExemptReviewFiles,
+		ScopeKind:       simplify.ScopeDiff,
+		ScopePaths:      changedPaths,
+		MinLines:        cfg.Simplify.MinLines,
+		TestMinLines:    cfg.Simplify.TestMinLines,
+		MinTokens:       cfg.Simplify.MinTokens,
+		IgnoreGlobs:     cfg.Simplify.IgnoreGlobs,
+		ExemptPatterns:  cfg.Bar.ExemptReviewFiles,
+		CaseInsensitive: caseInsensitive,
 	})
 	if err != nil || rep == nil {
 		return
@@ -454,6 +461,12 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 						return a.emitError("skills match", err, common.asJSON)
 					}
 				}
+				var preCfg *config.Config
+				profile := "standard"
+				if resolvedCfg, cerr := config.ResolveWithSources(cmd.Context(), repo, config.LoadOptions{HomeDir: homeDir}); cerr == nil && resolvedCfg != nil && resolvedCfg.Config != nil {
+					preCfg = resolvedCfg.Config
+					profile = preCfg.Profile
+				}
 				res, err := skills.MatchSkillsForPresetOrDomains(cmd.Context(), repo, skills.PresetOrDomainsMatchOptions{
 					Preset:           presetFlag,
 					Domains:          requestedDomains,
@@ -461,6 +474,7 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 					HomeDir:          homeDir,
 					Limit:            skills.Int(effectiveLimit),
 					CacheDirOverride: strings.TrimSpace(cacheDirFlag),
+					Config:           preCfg,
 				})
 				if err != nil {
 					return a.emitError("skills match", err, common.asJSON)
@@ -474,10 +488,6 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 						return err
 					}
 					return pauseExitErr
-				}
-				profile := "standard"
-				if resolvedCfg, cerr := config.ResolveWithSources(cmd.Context(), repo, config.LoadOptions{HomeDir: homeDir}); cerr == nil && resolvedCfg != nil && resolvedCfg.Config != nil {
-					profile = resolvedCfg.Config.Profile
 				}
 				a.renderPresetMatchTable(res, profile)
 				return pauseExitErr
@@ -502,6 +512,7 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 					Round:                roundFlag,
 					SameSpotConflict:     sameSpotConflictFlag,
 					KeptSecurityFindings: keptSecurityFindingsFlag,
+					Config:               cfg,
 				}
 				applyChangedFlag(cmd.Flags(), "base", baseFlag, &opts.BaseRef)
 				if cfg != nil && cfg.Mode != config.ModeExcluded && strings.ToLower(strings.TrimSpace(cfg.Profile)) != "light" && findings.HasActiveLedger(cfg) {
@@ -530,6 +541,7 @@ func (a *App) newSkillsMatchCommand() *cobra.Command {
 				}
 				if cfg != nil {
 					augmentDiffRoutingWithSimplify(
+						cmd.Context(),
 						repo,
 						cfg,
 						changedPaths,

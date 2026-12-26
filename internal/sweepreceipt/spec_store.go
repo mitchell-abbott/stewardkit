@@ -247,6 +247,9 @@ func modelMaxTierForEntry(model, harness string, tierMap map[string]config.Harne
 			checkHarnessMap(hm)
 		}
 	}
+	// When a model appears in any tier key (even alongside .domains.architect),
+	// conservatively return the highest tier-key rank so .domains.architect
+	// cannot bypass a below-floor TierModels mapping.
 	if inTier {
 		return true, tierMaxTier
 	}
@@ -279,7 +282,7 @@ func verifyArchitectSpawnProvenance(
 		hooksActive = *opts.SubagentSpawnHooksActive
 	}
 	if !hooksActive && !spawnLogExists {
-		if strings.TrimSpace(opts.AgentID) == "" {
+		if strings.TrimSpace(sanitizeSpecInline(opts.AgentID)) == "" {
 			if existing != nil {
 				return nil, newReceiptError(
 					"architect spec v%d requires --agent-id <id> and --reason <why> when spawn_log.json is unavailable (no subagent-spawn StewardKit hook installed)",
@@ -290,7 +293,7 @@ func verifyArchitectSpawnProvenance(
 				"architect spec v1 requires --agent-id <id> when spawn_log.json is unavailable (no subagent-spawn StewardKit hook installed)",
 			)
 		}
-		if existing != nil && strings.TrimSpace(opts.Reason) == "" {
+		if existing != nil && strings.TrimSpace(sanitizeSpecInline(opts.Reason)) == "" {
 			return nil, newReceiptError(
 				"architect spec v%d requires --reason <why> when spawn_log.json is unavailable (no subagent-spawn StewardKit hook installed)",
 				existing.Revision+1,

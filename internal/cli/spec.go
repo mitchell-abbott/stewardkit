@@ -187,6 +187,9 @@ func (a *App) newSpecValidateCommand() *cobra.Command {
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			flags := cmd.Flags()
+			if flags.Changed("file") && flags.Changed("branch") {
+				return a.emitUsageError("spec validate", fmt.Errorf("--file and --branch are mutually exclusive"), common.asJSON)
+			}
 			if flags.Changed("file") && strings.TrimSpace(fileFlag) == "" {
 				return a.emitUsageError("spec validate", fmt.Errorf("--file must be non-empty"), common.asJSON)
 			}
@@ -257,8 +260,8 @@ func (a *App) newSpecValidateCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&fileFlag, "file", "", "Optional path to an unsaved Architect Spec Markdown file to validate.")
-	cmd.Flags().StringVar(&branchFlag, "branch", "", "Explicit branch name when validating the active saved spec (required on detached HEAD or non-git directories).")
+	cmd.Flags().StringVar(&fileFlag, "file", "", "Optional path to an unsaved Architect Spec Markdown file to validate (mutually exclusive with --branch).")
+	cmd.Flags().StringVar(&branchFlag, "branch", "", "Explicit branch name when validating the active saved spec (mutually exclusive with --file; required on detached HEAD or non-git directories).")
 	common.bind(cmd.Flags(), "Output spec validation results as JSON.")
 	return cmd
 }
@@ -317,6 +320,17 @@ func (a *App) newSpecShowCommand() *cobra.Command {
 				)
 				if m.AuthorAgentID != "" {
 					rows = append(rows, [3]string{"INFO", "author_agent_id", m.AuthorAgentID})
+				}
+				if m.AuthorModelTier != "" || m.AuthorEffort != "" {
+					tierEffort := m.AuthorModelTier
+					if m.AuthorEffort != "" {
+						if tierEffort != "" {
+							tierEffort += "/" + m.AuthorEffort
+						} else {
+							tierEffort = m.AuthorEffort
+						}
+					}
+					rows = append(rows, [3]string{"INFO", "author_model", tierEffort})
 				}
 				rows = append(rows, ownerCheckinRow(m.OwnerCheckinRequired, m.OwnerCheckinReasons))
 				for _, rev := range m.Revisions {

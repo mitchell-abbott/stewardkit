@@ -94,14 +94,27 @@ func DomainQuery(domain string) string {
 // BuildSimplifyDomains constructs the ordered specialist domains (`refactoring`,
 // and optionally `triage`) for `stewardkit sweep-prep --simplify`.
 func BuildSimplifyDomains(paths []string, includeTriage bool) []InferredDomain {
+	return BuildSimplifyDomainsWithCoordinator(paths, includeTriage, false)
+}
+
+// BuildSimplifyDomainsWithCoordinator constructs the ordered specialist domains
+// (`coordinator` when includeCoordinator is true and paths is non-empty,
+// `refactoring`, and optionally `triage`) for `stewardkit sweep-prep --simplify`.
+func BuildSimplifyDomainsWithCoordinator(paths []string, includeTriage, includeCoordinator bool) []InferredDomain {
 	uniquePaths := dedupeNonEmptyStrings(paths)
-	domains := []InferredDomain{
-		{
-			Domain: "refactoring",
-			Query:  DomainQuery("refactoring"),
+	domains := make([]InferredDomain, 0, 3)
+	if includeCoordinator && len(uniquePaths) > 0 {
+		domains = append(domains, InferredDomain{
+			Domain: "coordinator",
+			Query:  DomainQuery("coordinator"),
 			Files:  slices.Clone(uniquePaths),
-		},
+		})
 	}
+	domains = append(domains, InferredDomain{
+		Domain: "refactoring",
+		Query:  DomainQuery("refactoring"),
+		Files:  slices.Clone(uniquePaths),
+	})
 	if includeTriage {
 		domains = append(domains, InferredDomain{
 			Domain: "triage",
@@ -194,13 +207,15 @@ var (
 	}
 
 	architectHubNames = map[string]bool{
-		"schema.go":        true,
-		"types.go":         true,
-		"config.go":        true,
-		"interfaces.go":    true,
-		"embed.go":         true,
 		".stewardkit.toml": true,
 		"schema.prisma":    true,
+	}
+
+	architectHubStems = map[string]bool{
+		"schema":     true,
+		"types":      true,
+		"config":     true,
+		"interfaces": true,
 	}
 )
 
@@ -440,6 +455,7 @@ type MatchFromDiffOptions struct {
 	SameSpotConflict     bool
 	KeptSecurityFindings bool
 	IsPlanning           bool
+	Config               *config.Config
 	IsBaseline           bool
 	ForceVerifierAudit   bool
 	ForceReleaseAudit    bool
@@ -684,6 +700,12 @@ func isArchitectHubPath(relPath string) bool {
 		return true
 	}
 	suffix := strings.ToLower(perfspecs.PosixSuffix(lowerName))
+	if suffix != "" {
+		stem := strings.TrimSuffix(lowerName, suffix)
+		if architectHubStems[stem] && languageExtDomain[suffix] != "" {
+			return true
+		}
+	}
 	if apiDesignExts[suffix] {
 		return true
 	}
@@ -719,6 +741,19 @@ func uniqueTriggerPaths[T any](triggers []T, getPath func(T) string, skipSynthet
 	return out
 }
 
+var canonicalContainerRoots = map[string]bool{
+	"internal": true,
+	"pkg":      true,
+	"cmd":      true,
+	"src":      true,
+	"lib":      true,
+	"packages": true,
+	"crates":   true,
+	"apps":     true,
+	"services": true,
+	"modules":  true,
+}
+
 func topLevelPackageSubtree(relPath string) string {
 	norm := normalizeMatchPath(relPath)
 	if norm == "" {
@@ -728,7 +763,7 @@ func topLevelPackageSubtree(relPath string) string {
 	if len(parts) < 3 {
 		return ""
 	}
-	if parts[0] == "internal" || parts[0] == "src" {
+	if canonicalContainerRoots[parts[0]] {
 		return parts[0] + "/" + parts[1]
 	}
 	return ""
@@ -1006,16 +1041,16 @@ func MatchSkillsFromPaths(
 	return MatchSkillsForDomains(inferred, inventory, opts)
 }
 
-// MatchSimplifySkills routes `refactoring` (and `triage` when opts.IncludeTriage is true)
-// through StewardKit's full 4-tier specialist precedence (`repo` > `installed` > `cache` >
-// `tailor_required`), honoring orchestration_mode, tailor_missing, invalid_repo_skill,
-// and require_specialist_skills.
+// MatchSimplifySkills routes `refactoring` (and optionally `coordinator` / `triage`
+// via opts.IncludeCoordinator / opts.IncludeTriage) through StewardKit's full 4-tier
+// specialist precedence (`repo` > `installed` > `cache` > `tailor_required`), honoring
+// orchestration_mode, tailor_missing, invalid_repo_skill, and require_specialist_skills.
 func MatchSimplifySkills(
 	paths []string,
 	inventory *SkillsInventory,
 	opts MatchFromPathsOptions,
 ) (DiffSkillRouting, error) {
-	domains := BuildSimplifyDomains(paths, opts.IncludeTriage)
+	domains := BuildSimplifyDomainsWithCoordinator(paths, opts.IncludeTriage, opts.IncludeCoordinator)
 	return MatchSkillsForDomains(domains, inventory, opts)
 }
 
@@ -1935,15 +1970,18 @@ func MatchSkillsFromDiff(
 		}
 	}
 
-	resolvedCfg, err := config.ResolveWithSources(ctx, root, config.LoadOptions{
-		HomeDir:  resolvedHome,
-		Env:      opts.Env,
-		Platform: opts.Platform,
-	})
-	if err != nil {
-		return nil, DiffSkillRouting{}, nil, err
+	cfg := opts.Config
+	if cfg == nil {
+		resolvedCfg, rerr := config.ResolveWithSources(ctx, root, config.LoadOptions{
+			HomeDir:  resolvedHome,
+			Env:      opts.Env,
+			Platform: opts.Platform,
+		})
+		if rerr != nil {
+			return nil, DiffSkillRouting{}, nil, rerr
+		}
+		cfg = resolvedCfg.Config
 	}
-	cfg := resolvedCfg.Config
 	if cfg.Mode == config.ModeExcluded {
 		return nil, DiffSkillRouting{}, nil, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
 	}
@@ -1997,6 +2035,13 @@ func MatchSkillsFromDiff(
 		return nil, DiffSkillRouting{}, nil, newSkillsError("unexpected base commit OID for %q: %q", prescreens.RedactSecretsInText(effectiveBase), prescreens.RedactSecretsInText(baseSHA))
 	}
 
+	diffBaseSHA := baseSHA
+	if mbRes, mbErr := gitutil.RunGit(ctx, gitToplevel, "merge-base", baseSHA, headSHA); mbErr == nil && mbRes.ExitCode == 0 {
+		if mb := strings.TrimSpace(mbRes.Stdout); oidHexRE.MatchString(mb) {
+			diffBaseSHA = mb
+		}
+	}
+
 	nameStatusRes, err := gitutil.RunGit(
 		ctx,
 		gitToplevel,
@@ -2007,7 +2052,7 @@ func MatchSkillsFromDiff(
 		"--no-color",
 		"--name-status",
 		"-z",
-		baseSHA+".."+headSHA,
+		diffBaseSHA+".."+headSHA,
 		"--",
 		scope,
 	)
@@ -2064,7 +2109,7 @@ func MatchSkillsFromDiff(
 			"--no-color",
 			"--src-prefix=a/",
 			"--dst-prefix=b/",
-			baseSHA + ".." + headSHA,
+			diffBaseSHA + ".." + headSHA,
 			"--",
 			scope,
 		}

@@ -169,7 +169,7 @@ func buildPerformanceAuditMethodology() []string {
 
 // quoteYAMLString encodes s as a strictly valid YAML 1.2 double-quoted scalar
 // using JSON encoding (with HTML escaping disabled) so every value round-trips
-// losslessly through ParseFrontmatter's json.Unmarshal decoder.
+// losslessly through ParseFrontmatter's go.yaml.in/yaml/v4 decoder.
 func quoteYAMLString(s string) string {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -247,6 +247,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Group repeated instances of the same defect into a single root-cause failure class so fixes eliminate the entire class in one round.",
 			"Whenever reporting a class-level Bar finding (path normalization, containment, validation, redaction, parsing, auth/guard/error checks), inspect upfront-provided repo-wide grep/file-list outputs for sibling sinks in the same package/surface and enumerate EVERY affected sibling site in the initial report — never report 1 hunk site and leave identical siblings for the next round.",
 			"Cite exact file paths, line numbers, symbols, and concrete failure scenarios for every finding.",
+			"When an `## Architect Spec Contract` section is attached to the review brief, cross-check the implementation against it alongside docs.intent and flag silent architectural, interface, schema, config, or statechart drift as a Bar finding.",
 		},
 		FailureModes: []string{
 			"Rubber-stamping diffs without tracing callers, state transitions, or cross-OS path/error semantics.",
@@ -337,7 +338,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Compiling regexes, parsing configs, or walking entire directory trees repeatedly inside per-item loops.",
 			"Loading entire untrusted or large files into memory without byte caps or streaming limits.",
 			"Forgetting to close files, root/directory handles, HTTP response bodies, or DB cursors on error paths.",
-			"Spawning unbounded goroutines/workers without semaphore limits or context cancellation.",
+			"Spawning unbounded background tasks/workers/threads without semaphore limits or context cancellation.",
 			"Reporting 1 hot-path/unbounded site while leaving identical sibling sinks in the same package/surface unenumerated for later rounds.",
 		},
 		SecurityPerfChecks: []string{
@@ -346,7 +347,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		},
 		VerificationIdioms: []string{
 			"Require benchmarks, complexity assertions, or bounded-work unit tests for performance-sensitive paths.",
-			"Verify race detector (`-race`) cleanliness on concurrent data structures and caches.",
+			"Verify stack race/concurrency detector cleanliness on concurrent data structures and caches.",
 		},
 		WorkflowGuardrails: []string{
 			"Operate strictly read-only on the frozen diff and provided context; never recommend speculative micro-optimizations that harm clarity or safety without measurable impact.",
@@ -374,6 +375,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Apply proof-by-run evidence discipline (interrogate): complex behavioral findings MUST be backed by either a concrete code-path trace (from shell-less reviewers) or a reproducible verifier/test command proof before surviving triage; drop speculative hand-waving with explicit rationale.",
 			"Classify every candidate finding into exactly one bucket: Kept (meets StewardKit's 7-item Bar with verified evidence), Nit (routed to docs.nits_dir/<category>.md), or Dropped (false positive, already handled, or hypothetical under bar.real_cases_only — always preserving explicit Dropped rationale for docs.findings).",
 			"On Round 2+ pre-commit fix-verification triage: confirm each kept finding was fixed across the ENTIRE failure class (not patched at one call site), require a complete `Sibling-Class Coverage Table` across all sibling sinks/callers in the touched package/surface and return **FAIL** on any partial single-site patch before stamping `fix-verify --siblings-checked <N>`, confirm a regression test pins the failure class, verify no new regressions or same-spot conflicts were introduced, and verify safety guards were never weakened.",
+			"When an `## Architect Spec Contract` section is attached to the review brief, verify fixes and findings stay aligned with it (or flag unapproved drift alongside docs.intent).",
 			"Escalate same-spot conflicts (where fixing finding A re-opens finding B) so both regression test sets pass simultaneously and the design tradeoff is recorded in docs.how_it_works.",
 		},
 		FailureModes: []string{
@@ -462,7 +464,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		FailureModes: []string{
 			"Documenting stale CLI flags, removed config keys, wrong default values, or unimplemented features.",
 			"Embedding concrete test counts, coverage percentages, or timing figures in Markdown files when bar.no_test_figures_in_docs is enabled.",
-			"Editing bar.protected_files (such as docs/intent.md) without explicit owner approval.",
+			"Editing bar.protected_files (such as docs.intent) without explicit owner approval.",
 			"Forgetting to update docs.tests when adding, renaming, or removing top-level test functions.",
 		},
 		SecurityPerfChecks: []string{
@@ -546,7 +548,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		},
 		FailureModes: []string{
 			"Swallowing errors, returning partial mutated state on failure, or failing open when validation/config loading fails.",
-			"Data races on shared caches/maps, leaked goroutines/threads/file descriptors, or missing context cancellation.",
+			"Data races on shared caches/maps, leaked background tasks/workers/threads/file descriptors, or missing context cancellation.",
 			"Shell/command injection via string-concatenated commands, path traversal/symlink escapes, or cross-OS path separator/case assumptions.",
 			"Unbounded reads, quadratic parsing/lookups, or non-deterministic map-iteration output order.",
 		},
@@ -556,7 +558,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Keep hot paths allocation-conscious, sort outputs deterministically, and verify concurrency safety under race detection.",
 		},
 		VerificationIdioms: []string{
-			"Write table-driven unit and contract tests covering happy paths, boundary conditions, malformed inputs, concurrency (`-race`), and negative security cases (symlinks, traversal, secrets, cross-OS paths).",
+			"Write table-driven unit and contract tests covering happy paths, boundary conditions, malformed inputs, concurrency/race checks, and negative security cases (symlinks, traversal, secrets, cross-OS paths).",
 			"Run the repository's configured test, vet/lint, and cross-OS build checks before declaring work complete.",
 		},
 		WorkflowGuardrails: []string{
@@ -764,7 +766,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 		CoreMethodology: []string{
 			"Pin every bug or security/performance finding as a failing test first, verify it fails for the right reason, then verify it passes after the class-wide fix.",
 			"Design tests to be 100% deterministic and hermetic: use temp dirs, injectable clocks/env maps, isolated home/cache dirs, and zero wall-clock sleeps or external network dependencies.",
-			"Cover the full contract matrix: non-default config values, boundary inputs, error paths, concurrency (`-race`), and cross-OS path/permission edge cases.",
+			"Cover the full contract matrix: non-default config values, boundary inputs, error paths, concurrency/race checks, and cross-OS path/permission edge cases.",
 		},
 		FailureModes: []string{
 			"Doc-reading tests that inspect `.md` files to assert behavior instead of exercising real code (violates tests.check_doc_readers).",
@@ -777,7 +779,7 @@ var canonicalBlueprints = map[string]DomainBlueprint{
 			"Keep test suites fast and bounded so developers and CI run them continuously with race detection enabled.",
 		},
 		VerificationIdioms: []string{
-			"Run the full test suite with race detection and uncached execution (e.g. `go test -race -count=1 ./...` or configured tests.command).",
+			"Run the full test suite with stack race/concurrency detection and uncached execution via the configured `tests.command` (or language equivalent).",
 			"Verify `stewardkit check-tests` passes with 1:1 docs.tests parity and zero doc-reading tests.",
 		},
 		WorkflowGuardrails: []string{

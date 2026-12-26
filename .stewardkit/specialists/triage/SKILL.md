@@ -7,8 +7,8 @@ recommended_model_tier: flagship
 recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "a31b2c2a440d4b9ab86c53532c2d7ea98941e4ed94cc0e56d9438bcb517ae917"
-generated_at: "2026-12-25T07:15:00Z"
+rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
+generated_at: "2026-12-26T01:28:00Z"
 ---
 
 # Independent Triage & Fix-Verification Specialist (`triage`) — StewardKit
@@ -22,7 +22,7 @@ This specialist governs independent findings triage and Round 2+ pre-commit fix 
 - **Module & Direct Dependencies (`go.mod`):** `github.com/mitchell-abbott/stewardkit` (`go 1.26`), using vetted pure-Go direct dependencies (`github.com/spf13/cobra`, `github.com/spf13/pflag`, `github.com/pelletier/go-toml/v2`, `mvdan.cc/sh/v3`, `go.yaml.in/yaml/v4`, `github.com/yuin/goldmark`, `github.com/bmatcuk/doublestar/v4`) plus Go stdlib (`embed.FS` via `embed.go`, `os.Root`, `time/tzdata`, linear-time RE2 `regexp`).
 - **Codebase Topology:**
   - `cmd/stewardkit/` — static CLI entrypoint exposing all 18 subcommands (`install-global`, `init`, `sync`, `uninstall-repo`, `config`, `user-config`, `check-tests`, `check-bar`, `scaffold-ci`, `nits`, `findings`, `doctor`, `sweep-prep`, `sweep-stamp`, `sweep-verify`, `spec`, `skills`, `hooks`) plus built-in Cobra completions.
-  - `internal/` — compiled Go packages (`checkbar`, `checks`, `cli`, `config`, `detect`, `doctor`, `findings`, `fsutil`, `gitutil`, `harnesses`, `hooks`, `installer`, `markers`, `mdutil`, `nits`, `perfspecs`, `prescreens`, `scaffoldci`, `simplify`, `skills`, `sweepprep`, `sweepreceipt`, `templates`, `testparity`, `testparsers`, `timeutil`, `version`).
+  - `internal/` — compiled Go packages (`checkbar`, `checks`, `cli`, `config`, `detect`, `doctor`, `findings`, `fsutil`, `gitutil`, `harnesses`, `hooks`, `installer`, `markers`, `mdutil`, `nits`, `perfspecs`, `prescreens`, `scaffoldci`, `simplify`, `skills`, `sweepprep`, `sweepreceipt`, `templates`, `testparity`, `testparsers`, `testutil`, `timeutil`, `version`).
   - `tools/` — pure-Go maintenance utilities (`bump-version`, `check-pr-target`, `render-manifests`).
   - `rules/AGENTS.md` and `skills/steward-{init,orchestrate,sweep,intent-bar,simplify}/SKILL.md` — bundled global workflow rules and 5 portable 4-heading Odysseus-compatible workflow skills embedded into the binary via `embed.go`.
 - **Active Repository Policy (`.stewardkit.toml`):**

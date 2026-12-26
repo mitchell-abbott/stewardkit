@@ -756,7 +756,6 @@ var (
 				{"added line matches O_NOFOLLOW", "O_NOFOLLOW", regexp.MustCompile(`\bO_NOFOLLOW\b`)},
 				{"added line matches symlink", "symlink", regexp.MustCompile(`\bsymlink(?:_to)?\b`)},
 				{"added line matches isjunction", "isjunction", regexp.MustCompile(`\bisjunction\b`)},
-				{"added line matches assert_contained_path", "assert_contained_path", regexp.MustCompile(`\bassert_contained_path\b`)},
 				{"added line matches chmod", "chmod", regexp.MustCompile(`\bchmod\b`)},
 				{"added line matches chown", "chown", regexp.MustCompile(`\bchown\b`)},
 				{"added line matches os.open", "os.open", regexp.MustCompile(`\bos\.open\b`)},
@@ -2245,7 +2244,6 @@ func detectPathReleaseCategories(relPath string) [][2]string {
 		name == "version" ||
 		name == "version.txt" ||
 		name == "version.go" ||
-		strings.HasPrefix(lowerNorm, "internal/version/") ||
 		lowerNorm == "plugin.json" ||
 		lowerNorm == ".claude-plugin/plugin.json" ||
 		lowerNorm == ".claude-plugin/marketplace.json" {

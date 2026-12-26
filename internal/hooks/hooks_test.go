@@ -17,6 +17,7 @@ import (
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/findings"
 	"github.com/mitchell-abbott/stewardkit/internal/gitutil"
+	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/installer"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 	"github.com/mitchell-abbott/stewardkit/internal/sweepreceipt"
@@ -1816,6 +1817,79 @@ func TestHooksCompactReminderAndHarnessInstall(t *testing.T) {
 			}
 			if HasInstalledSubagentSpawnHook(repoDir, homeDir, env, "") {
 				t.Errorf("expected HasInstalledSubagentSpawnHook=false for non-subagent harness %q", id)
+			}
+		}
+
+		// I7B-2: bundled Antigravity plugin hooks.json probe (read-only) + grouped JSON matcher check.
+		agRepo := t.TempDir()
+		agHome := t.TempDir()
+		agEnv := testEnv(agHome)
+		agSpec, ok := harnesses.Lookup("antigravity")
+		if !ok {
+			t.Fatal("missing antigravity harness spec")
+		}
+		agPaths, err := harnesses.ResolveSpecPaths(agSpec, config.ResolveOptions{HomeDir: agHome, Env: agEnv})
+		if err != nil {
+			t.Fatalf("ResolveSpecPaths(antigravity): %v", err)
+		}
+		agPluginHooks := filepath.Join(agPaths.GlobalDir, "hooks.json")
+		writeTestFile(t, agPluginHooks, `{"stewardkit-guard":{"PreToolUse":[{"matcher":"Write|Edit|Bash","hooks":[{"type":"command","command":"stewardkit hooks guard --event PreToolUse --format antigravity"}]}]}}`, 0o644)
+		if HasInstalledSubagentSpawnHook(agRepo, agHome, agEnv, "") {
+			t.Errorf("expected HasInstalledSubagentSpawnHook=false for Write|Edit|Bash-only grouped matcher")
+		}
+		writeTestFile(t, agPluginHooks, `{"stewardkit-guard":{"PreToolUse":[{"matcher":"invoke_subagent|Bash","hooks":[{"type":"command","command":"stewardkit hooks guard --event PreToolUse --format antigravity"}]}]}}`, 0o644)
+		if !HasInstalledSubagentSpawnHook(agRepo, agHome, agEnv, "") {
+			t.Errorf("expected HasInstalledSubagentSpawnHook=true for bundled antigravity plugin hooks.json matching invoke_subagent")
+		}
+		// Claude Write|Edit|Bash-only grouped matcher must return false; wildcard/absent returns true.
+		clRepo := t.TempDir()
+		clHome := t.TempDir()
+		clEnv := testEnv(clHome)
+		writeTestFile(t, filepath.Join(clRepo, ".claude", "settings.json"), `{"hooks":{"PreToolUse":[{"matcher":"Write|Edit|Bash","hooks":[{"type":"command","command":"stewardkit hooks guard --event PreToolUse --format claude"}]}]}}`, 0o644)
+		if HasInstalledSubagentSpawnHook(clRepo, clHome, clEnv, "") {
+			t.Errorf("expected HasInstalledSubagentSpawnHook=false for claude Write|Edit|Bash-only matcher")
+		}
+		writeTestFile(t, filepath.Join(clRepo, ".claude", "settings.json"), `{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"stewardkit hooks guard --event PreToolUse --format claude"}]}]}}`, 0o644)
+		if !HasInstalledSubagentSpawnHook(clRepo, clHome, clEnv, "") {
+			t.Errorf("expected HasInstalledSubagentSpawnHook=true for claude '*' matcher")
+		}
+
+		// R4 I7B-2: symlinked Antigravity plugin dir returns true; leaf-symlink hooks.json returns false.
+		if runtime.GOOS != "windows" {
+			symRealDir := t.TempDir()
+			realHooksJSON := filepath.Join(symRealDir, "hooks.json")
+			writeTestFile(t, realHooksJSON, `{"stewardkit-guard":{"PreToolUse":[{"matcher":"invoke_subagent","hooks":[{"type":"command","command":"stewardkit hooks guard --event PreToolUse --format antigravity"}]}]}}`, 0o644)
+
+			agSymHome := t.TempDir()
+			agSymEnv := testEnv(agSymHome)
+			agSymPaths, err := harnesses.ResolveSpecPaths(agSpec, config.ResolveOptions{HomeDir: agSymHome, Env: agSymEnv})
+			if err != nil {
+				t.Fatalf("ResolveSpecPaths(agSym): %v", err)
+			}
+			if err := os.MkdirAll(filepath.Dir(agSymPaths.GlobalDir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(symRealDir, agSymPaths.GlobalDir); err != nil {
+				t.Fatal(err)
+			}
+			if !HasInstalledSubagentSpawnHook(t.TempDir(), agSymHome, agSymEnv, "") {
+				t.Errorf("expected HasInstalledSubagentSpawnHook=true for symlinked antigravity plugin dir")
+			}
+
+			agLeafHome := t.TempDir()
+			agLeafEnv := testEnv(agLeafHome)
+			agLeafPaths, err := harnesses.ResolveSpecPaths(agSpec, config.ResolveOptions{HomeDir: agLeafHome, Env: agLeafEnv})
+			if err != nil {
+				t.Fatalf("ResolveSpecPaths(agLeaf): %v", err)
+			}
+			if err := os.MkdirAll(agLeafPaths.GlobalDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(realHooksJSON, filepath.Join(agLeafPaths.GlobalDir, "hooks.json")); err != nil {
+				t.Fatal(err)
+			}
+			if HasInstalledSubagentSpawnHook(t.TempDir(), agLeafHome, agLeafEnv, "") {
+				t.Errorf("expected HasInstalledSubagentSpawnHook=false for leaf-symlink antigravity hooks.json")
 			}
 		}
 	})

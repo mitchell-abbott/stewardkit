@@ -1211,7 +1211,7 @@ func detectNewPackagesOrSubsystemsForOS(
 			reasons = append(reasons, fmt.Sprintf(
 				"unable to verify existing package/subsystem directory %q (%s)",
 				safeRel,
-				prescreens.RedactSecretsInText(statErr.Error()),
+				prescreens.SanitizeSubprocessErrorText(statErr.Error()),
 			))
 		case fsutil.IsInfoSymlinkOrJunction(info) || !info.IsDir():
 			reasons = append(reasons, fmt.Sprintf(

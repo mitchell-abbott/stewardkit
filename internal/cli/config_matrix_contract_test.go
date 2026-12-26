@@ -4516,8 +4516,8 @@ func TestConfigMatrixFindingsHygieneClearedActiveAndPrePush(t *testing.T) {
 	})
 }
 
-// TestConfigMatrixHygieneAllowAgentAllowOnce verifies the 12-key local / 40-key
-// user / 63-key ConfigDict / 65-key total schema contract, profile-aware defaults
+// TestConfigMatrixHygieneAllowAgentAllowOnce verifies the 12-key local / 41-key
+// user / 64-key ConfigDict / 66-key total schema contract, profile-aware defaults
 // (light=true, standard=false, strict=false), local/user overrides, and fail-closed
 // rejection of hygiene.allow_agent_allow_once in shared .stewardkit.toml.
 func TestConfigMatrixHygieneAllowAgentAllowOnce(t *testing.T) {

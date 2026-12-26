@@ -17,6 +17,7 @@ import (
 
 	"github.com/mitchell-abbott/stewardkit/internal/config"
 	"github.com/mitchell-abbott/stewardkit/internal/fsutil"
+	"github.com/mitchell-abbott/stewardkit/internal/harnesses"
 	"github.com/mitchell-abbott/stewardkit/internal/prescreens"
 )
 
@@ -2380,6 +2381,31 @@ func isStewardKitGuardHookCommand(cmd string) bool {
 	return strings.HasPrefix(strings.TrimSpace(cmd), "stewardkit hooks guard")
 }
 
+func groupedMatcherCoversSubagentSpawn(rawMatcher any) bool {
+	if rawMatcher == nil {
+		return true
+	}
+	str, ok := rawMatcher.(string)
+	if !ok {
+		return false
+	}
+	m := strings.TrimSpace(str)
+	if m == "" || m == "*" {
+		return true
+	}
+	for _, part := range strings.Split(m, "|") {
+		tok := strings.TrimSpace(part)
+		tok = strings.TrimPrefix(tok, "^")
+		tok = strings.TrimSuffix(tok, "$")
+		tok = strings.TrimPrefix(tok, "(")
+		tok = strings.TrimSuffix(tok, ")")
+		if subagentSpawnTools[strings.ToLower(strings.TrimSpace(tok))] {
+			return true
+		}
+	}
+	return false
+}
+
 func hookListHasStewardKitGuard(rawList any, grouped bool) bool {
 	list, ok := rawList.([]any)
 	if !ok {
@@ -2391,6 +2417,9 @@ func hookListHasStewardKitGuard(rawList any, grouped bool) bool {
 			continue
 		}
 		if grouped {
+			if !groupedMatcherCoversSubagentSpawn(entryMap["matcher"]) {
+				continue
+			}
 			hooksSlice, ok := entryMap["hooks"].([]any)
 			if !ok {
 				continue
@@ -2509,6 +2538,27 @@ func HasInstalledSubagentSpawnHook(repoRoot, homeDir string, env map[string]stri
 			if target, err := resolveHarnessTarget(capEntry, repoRoot, userOpts); err == nil {
 				if targetHasStewardKitPreToolGuard(capEntry, target, ev) {
 					return true
+				}
+			}
+		}
+		if capEntry.ID == "antigravity" {
+			if spec, ok := harnesses.Lookup("antigravity"); ok {
+				if paths, err := harnesses.ResolveSpecPaths(spec, config.ResolveOptions{
+					HomeDir:  homeDir,
+					Env:      env,
+					Platform: platform,
+				}); err == nil && strings.TrimSpace(paths.GlobalDir) != "" {
+					if resolvedBase, segs, rerr := resolveUserDotfilesAbsDir(paths.GlobalDir); rerr == nil && len(segs) == 0 {
+						pluginTarget := resolvedHarnessTarget{
+							baseDir:  resolvedBase,
+							fileName: "hooks.json",
+							dirPerm:  0o700,
+							filePerm: 0o600,
+						}
+						if targetHasStewardKitPreToolGuard(capEntry, pluginTarget, ev) {
+							return true
+						}
+					}
 				}
 			}
 		}

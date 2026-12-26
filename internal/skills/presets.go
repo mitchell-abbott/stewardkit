@@ -167,12 +167,17 @@ func ResolveCoordinatorBindingReadOnly(
 	cfg *config.Config,
 	resolveOpts config.ResolveOptions,
 	filterHarnesses []string,
+	nowFn ...func() time.Time,
 ) *DomainSkillMatch {
 	if cfg == nil || cfg.Mode == config.ModeExcluded {
 		return nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	var clockFn func() time.Time
+	if len(nowFn) > 0 {
+		clockFn = nowFn[0]
 	}
 	tierMap := cfg.Specialists.TierMap
 
@@ -243,6 +248,7 @@ func ResolveCoordinatorBindingReadOnly(
 			HomeDir:         resolveOpts.HomeDir,
 			Env:             resolveOpts.Env,
 			Platform:        resolveOpts.Platform,
+			Now:             clockFn,
 		}
 		if rootHandle, storeDir, _, oerr := openVerifiedActiveStoreRoot(cacheOpts); oerr == nil {
 			rec, exists := validateTailoredSkillInOpenRoot(ctx, rootHandle, storeDir, "coordinator", TailoredStorageCache, cacheOpts, nil)
@@ -319,14 +325,28 @@ func ResolveDomainTierMapModelsForEffort(
 	tierMap map[string]config.HarnessTierMap,
 	filterHarnesses []string,
 ) map[string][]string {
-	filtered := FilterTierMapForHarnesses(tierMap, filterHarnesses)
-	if len(filtered) == 0 {
+	if len(tierMap) == 0 {
 		return nil
 	}
-	out := make(map[string][]string, len(filtered))
+	var allowed map[string]bool
+	if len(filterHarnesses) > 0 {
+		allowed = make(map[string]bool, len(filterHarnesses))
+		for _, h := range filterHarnesses {
+			if norm := strings.ToLower(strings.TrimSpace(h)); norm != "" {
+				allowed[norm] = true
+			}
+		}
+		if len(allowed) == 0 {
+			return nil
+		}
+	}
+	out := make(map[string][]string, len(tierMap))
 	for _, h := range harnesses.CanonicalIDs() {
-		hm, ok := filtered[h]
-		if !ok {
+		if allowed != nil && !allowed[h] {
+			continue
+		}
+		hm, ok := tierMap[h]
+		if !ok || hm.IsEmpty() {
 			continue
 		}
 		if models, _ := hm.ResolveModelsForEffort(domain, tier, effort); len(models) > 0 {
@@ -407,7 +427,7 @@ func ComputeCoordinatorRecommendation(
 		reasons = append(reasons, "initial architecture/plan design")
 	}
 	if signals.HighStakesWorkflow {
-		reasons = append(reasons, "high-stakes compliance/incident/security workflow")
+		reasons = append(reasons, "high-stakes compliance/incident/security/audit workflow")
 	}
 	if signals.SameSpotConflict {
 		reasons = append(reasons, "same-spot conflict resolution")
@@ -811,6 +831,19 @@ func SwarmPresetByName(name string) (SwarmPreset, bool) {
 	return SwarmPreset{}, false
 }
 
+// normalizeManifestLanguageForPerfSpecs maps non-canonical manifest language
+// labels emitted by tailor_context.go onto canonical perfspecs.LanguagePerfSpecs keys.
+func normalizeManifestLanguageForPerfSpecs(lang string) string {
+	switch strings.TrimSpace(lang) {
+	case "JavaScript", "TypeScript":
+		return "JS/TS/TSX"
+	case "C++", "C":
+		return "C/C++"
+	default:
+		return strings.TrimSpace(lang)
+	}
+}
+
 // InferStackDomainsFromRepoContext derives canonical stack domains purely from
 // InspectRepoContext's filesystem-detected languages and manifests without
 // importing internal/detect (zero import cycle, works in brand-new/non-git repos).
@@ -832,8 +865,16 @@ func InferStackDomainsFromRepoContext(pkt *RepoContextPacket) []string {
 		out = append(out, dom)
 	}
 	for _, lang := range pkt.Languages {
-		if spec, ok := perfspecs.LanguagePerfSpecs[lang]; ok {
+		normLang := normalizeManifestLanguageForPerfSpecs(lang)
+		if spec, ok := perfspecs.LanguagePerfSpecs[normLang]; ok {
 			add(spec.SkillsDomain)
+			continue
+		}
+		switch normLang {
+		case "GDScript":
+			add("game-dev")
+		case "F#":
+			add("backend")
 		}
 	}
 	for _, m := range pkt.Manifests {
@@ -1058,18 +1099,18 @@ func ListBlueprints(ctx context.Context, opts ListBlueprintsOptions) (Blueprints
 	}
 	expandedRepo, err := config.ExpandUser(rawRepo)
 	if err != nil {
-		return BlueprintsListResult{}, wrapSkillsError(err, "unable to resolve repository directory %s: %v", prescreens.RedactSecretsInText(rawRepo), err)
+		return BlueprintsListResult{}, wrapSkillsError(err, "unable to resolve repository directory %s: %s", prescreens.RedactSecretsInText(rawRepo), prescreens.RedactSecretsInText(err.Error()))
 	}
 	root, err := fsutil.ResolvePathStrictCycles(expandedRepo)
 	if err != nil {
-		return BlueprintsListResult{}, wrapSkillsError(err, "unable to resolve repository directory %s: %v", prescreens.RedactSecretsInText(rawRepo), err)
+		return BlueprintsListResult{}, wrapSkillsError(err, "unable to resolve repository directory %s: %s", prescreens.RedactSecretsInText(rawRepo), prescreens.RedactSecretsInText(err.Error()))
 	}
 	info, statErr := os.Stat(root)
 	if statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
 			return BlueprintsListResult{}, newSkillsError("repository directory does not exist: %s", prescreens.RedactSecretsInText(rawRepo))
 		}
-		return BlueprintsListResult{}, wrapSkillsError(statErr, "unable to inspect repository directory %s: %v", prescreens.RedactSecretsInText(rawRepo), statErr)
+		return BlueprintsListResult{}, wrapSkillsError(statErr, "unable to inspect repository directory %s: %s", prescreens.RedactSecretsInText(rawRepo), prescreens.RedactSecretsInText(statErr.Error()))
 	}
 	if !info.IsDir() {
 		return BlueprintsListResult{}, newSkillsError("repository path is not a directory: %s", prescreens.RedactSecretsInText(root))
@@ -1079,11 +1120,11 @@ func ListBlueprints(ctx context.Context, opts ListBlueprintsOptions) (Blueprints
 	if opts.HomeDir != "" {
 		expandedHome, hErr := config.ExpandUser(opts.HomeDir)
 		if hErr != nil {
-			return BlueprintsListResult{}, wrapSkillsError(hErr, "unable to resolve home directory %s: %v", prescreens.RedactSecretsInText(opts.HomeDir), hErr)
+			return BlueprintsListResult{}, wrapSkillsError(hErr, "unable to resolve home directory %s: %s", prescreens.RedactSecretsInText(opts.HomeDir), prescreens.RedactSecretsInText(hErr.Error()))
 		}
 		resolvedHome, hErr = fsutil.ResolvePathStrictCycles(expandedHome)
 		if hErr != nil {
-			return BlueprintsListResult{}, wrapSkillsError(hErr, "unable to resolve home directory %s: %v", prescreens.RedactSecretsInText(opts.HomeDir), hErr)
+			return BlueprintsListResult{}, wrapSkillsError(hErr, "unable to resolve home directory %s: %s", prescreens.RedactSecretsInText(opts.HomeDir), prescreens.RedactSecretsInText(hErr.Error()))
 		}
 	}
 
@@ -1295,6 +1336,7 @@ type PresetOrDomainsMatchOptions struct {
 	Platform             string
 	CacheDirOverride     string
 	Now                  *time.Time
+	Config               *config.Config
 }
 
 // PresetMatchResult is the structured result returned by MatchSkillsForPresetOrDomains.
@@ -1464,18 +1506,18 @@ func MatchSkillsForPresetOrDomains(
 	}
 	expandedRepo, err := config.ExpandUser(rawRepo)
 	if err != nil {
-		return PresetMatchResult{}, wrapSkillsError(err, "unable to resolve repository directory %s: %v", prescreens.RedactSecretsInText(rawRepo), err)
+		return PresetMatchResult{}, wrapSkillsError(err, "unable to resolve repository directory %s: %s", prescreens.RedactSecretsInText(rawRepo), prescreens.RedactSecretsInText(err.Error()))
 	}
 	root, err := fsutil.ResolvePathStrictCycles(expandedRepo)
 	if err != nil {
-		return PresetMatchResult{}, wrapSkillsError(err, "unable to resolve repository directory %s: %v", prescreens.RedactSecretsInText(rawRepo), err)
+		return PresetMatchResult{}, wrapSkillsError(err, "unable to resolve repository directory %s: %s", prescreens.RedactSecretsInText(rawRepo), prescreens.RedactSecretsInText(err.Error()))
 	}
 	info, statErr := os.Stat(root)
 	if statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
 			return PresetMatchResult{}, newSkillsError("repository directory does not exist: %s", prescreens.RedactSecretsInText(rawRepo))
 		}
-		return PresetMatchResult{}, wrapSkillsError(statErr, "unable to inspect repository directory %s: %v", prescreens.RedactSecretsInText(rawRepo), statErr)
+		return PresetMatchResult{}, wrapSkillsError(statErr, "unable to inspect repository directory %s: %s", prescreens.RedactSecretsInText(rawRepo), prescreens.RedactSecretsInText(statErr.Error()))
 	}
 	if !info.IsDir() {
 		return PresetMatchResult{}, newSkillsError("repository path is not a directory: %s", prescreens.RedactSecretsInText(root))
@@ -1485,23 +1527,26 @@ func MatchSkillsForPresetOrDomains(
 	if opts.HomeDir != "" {
 		expandedHome, hErr := config.ExpandUser(opts.HomeDir)
 		if hErr != nil {
-			return PresetMatchResult{}, wrapSkillsError(hErr, "unable to resolve home directory %s: %v", prescreens.RedactSecretsInText(opts.HomeDir), hErr)
+			return PresetMatchResult{}, wrapSkillsError(hErr, "unable to resolve home directory %s: %s", prescreens.RedactSecretsInText(opts.HomeDir), prescreens.RedactSecretsInText(hErr.Error()))
 		}
 		resolvedHome, hErr = fsutil.ResolvePathStrictCycles(expandedHome)
 		if hErr != nil {
-			return PresetMatchResult{}, wrapSkillsError(hErr, "unable to resolve home directory %s: %v", prescreens.RedactSecretsInText(opts.HomeDir), hErr)
+			return PresetMatchResult{}, wrapSkillsError(hErr, "unable to resolve home directory %s: %s", prescreens.RedactSecretsInText(opts.HomeDir), prescreens.RedactSecretsInText(hErr.Error()))
 		}
 	}
 
-	resolvedCfg, err := config.ResolveWithSources(ctx, root, config.LoadOptions{
-		HomeDir:  resolvedHome,
-		Env:      opts.Env,
-		Platform: opts.Platform,
-	})
-	if err != nil {
-		return PresetMatchResult{}, err
+	cfg := opts.Config
+	if cfg == nil {
+		resolvedCfg, rerr := config.ResolveWithSources(ctx, root, config.LoadOptions{
+			HomeDir:  resolvedHome,
+			Env:      opts.Env,
+			Platform: opts.Platform,
+		})
+		if rerr != nil {
+			return PresetMatchResult{}, rerr
+		}
+		cfg = resolvedCfg.Config
 	}
-	cfg := resolvedCfg.Config
 	if cfg.Mode == config.ModeExcluded {
 		return PresetMatchResult{}, newSkillsError("directory is excluded by user config (projectless.exclude_paths)")
 	}
@@ -1573,21 +1618,21 @@ func MatchSkillsForPresetOrDomains(
 				Domains: phDoms,
 			}
 		}
-		// Append any explicit --domain overrides to crew (and to the build phase where sensible).
+		// Append any explicit --domain overrides to crew and the appropriate preset phase.
 		for _, d := range explicitDomains {
+			targetIdx := len(phases) - 1
 			switch preset.Name {
 			case "full-sdlc":
-				if len(phases) > 2 && !slices.Contains(phases[2].Domains, d) {
-					phases[2].Domains = append(phases[2].Domains, d)
-				}
-			case "arena":
-				if len(phases) > 0 && !slices.Contains(phases[0].Domains, d) {
-					phases[0].Domains = append(phases[0].Domains, d)
-				}
+				targetIdx = 2
+			case "arena", "discovery", "compliance-review", "incident-response":
+				targetIdx = 0
 			case "design-to-build":
-				if len(phases) > 1 && !slices.Contains(phases[1].Domains, d) {
-					phases[1].Domains = append(phases[1].Domains, d)
-				}
+				targetIdx = 1
+			case "launch-readiness":
+				targetIdx = len(phases) - 1
+			}
+			if targetIdx >= 0 && targetIdx < len(phases) && !slices.Contains(phases[targetIdx].Domains, d) {
+				phases[targetIdx].Domains = append(phases[targetIdx].Domains, d)
 			}
 		}
 		// Orchestration-mode parity for mutating presets: auto-append git-workflow

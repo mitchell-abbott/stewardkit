@@ -7,8 +7,8 @@ recommended_model_tier: flagship
 recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "a31b2c2a440d4b9ab86c53532c2d7ea98941e4ed94cc0e56d9438bcb517ae917"
-generated_at: "2026-12-25T07:15:00Z"
+rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
+generated_at: "2026-12-26T01:28:00Z"
 ---
 
 # Code Review Specialist (`stewardkit`)
@@ -21,7 +21,7 @@ This specialist performs strictly read-only, diff-scoped code reviews for `stewa
 - **Vetted Pure-Go Dependency Surface (`go.mod`):** Direct zero-CGo dependencies — `github.com/spf13/cobra` (`github.com/spf13/pflag`), `github.com/pelletier/go-toml/v2`, `mvdan.cc/sh/v3`, `go.yaml.in/yaml/v4`, `github.com/yuin/goldmark`, and `github.com/bmatcuk/doublestar/v4` — alongside Go stdlib (`embed.FS` via `embed.go`, `os.Root`, `time/tzdata`, linear-time RE2 `regexp`). Flag any unvetted dependency addition or runtime assumption outside this surface.
 - **Dual-Native Plugin & Repository Layout:**
   - `cmd/stewardkit/main.go` and `embed.go` (`KitAssets` embedding `skills`, `rules/AGENTS.md`, `assets/logo.svg`, `plugin.json`, `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`).
-  - `internal/` packages powering all 18 CLI subcommands plus Cobra completions: `checkbar`, `checks`, `cli`, `config`, `detect`, `doctor`, `findings`, `fsutil`, `gitutil`, `harnesses`, `hooks`, `installer`, `markers`, `mdutil`, `nits`, `perfspecs`, `prescreens`, `scaffoldci`, `simplify`, `skills`, `sweepprep`, `sweepreceipt`, `templates`, `testparity`, `testparsers`, `timeutil`, `version`.
+  - `internal/` packages powering all 18 CLI subcommands plus Cobra completions: `checkbar`, `checks`, `cli`, `config`, `detect`, `doctor`, `findings`, `fsutil`, `gitutil`, `harnesses`, `hooks`, `installer`, `markers`, `mdutil`, `nits`, `perfspecs`, `prescreens`, `scaffoldci`, `simplify`, `skills`, `sweepprep`, `sweepreceipt`, `templates`, `testparity`, `testparsers`, `testutil`, `timeutil`, `version`.
   - `skills/steward-{init,orchestrate,sweep,intent-bar,simplify}/SKILL.md` (5 Odysseus 4-heading skills) and `rules/AGENTS.md` (slim global pointer under Antigravity's byte cap, zero YAML frontmatter).
   - `tools/` pure-Go maintenance utilities (`bump-version`, `check-pr-target`, `render-manifests`) and `.stewardkit.toml`, `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `docs/intent.md`, `docs/how-it-works.md`, `docs/tests.md`.
 - **Review Scope Boundary:** Inspect the full frozen non-exempt diff (`<default_branch>..HEAD`) plus its complete interaction surface (callers, CLI flags, JSON payloads, config loaders/serializers, templates, embedded assets, harness adapters, cross-OS helpers, tests, and docs). Never perform whole-repo re-reads during standard PR sweeps (only when handed an explicit `--baseline` subsystem chunk from `stewardkit sweep-prep --baseline`), and ignore `bar.exempt_review_files` (`docs/findings.md`, `docs/nits`) except on cross-boundary renames kept visible by `sweep-prep`.

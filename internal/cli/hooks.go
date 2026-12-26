@@ -332,49 +332,46 @@ func extractHookStdinMeta(raw []byte) hookStdinMeta {
 			probe.CamelWorkspaceRoots,
 		)
 	}
-	for _, cand := range []string{
+	if ev := firstNonEmptyTrimmedString(
 		probe.HookEventName,
 		probe.CamelHookEventName,
 		probe.Event,
 		probe.HookName,
 		probe.AgentActionName,
-	} {
-		if trimmed := strings.TrimSpace(cand); trimmed != "" {
-			probe.HookEventName = normalizeCompactStdinEvent(trimmed)
-			break
-		}
+	); ev != "" {
+		probe.HookEventName = normalizeCompactStdinEvent(ev)
 	}
-	for _, cand := range []string{
+	if sid := firstNonEmptyTrimmedString(
 		probe.SessionID,
 		probe.CamelSessionID,
 		probe.TrajectoryID,
 		probe.CamelTrajectoryID,
-	} {
-		if trimmed := strings.TrimSpace(cand); trimmed != "" {
-			probe.SessionID = trimmed
-			break
-		}
+	); sid != "" {
+		probe.SessionID = sid
 	}
-	for _, cand := range []string{
+	if cid := firstNonEmptyTrimmedString(
 		probe.ConversationID,
 		probe.CamelConversationID,
 		probe.SessionID,
-	} {
-		if trimmed := strings.TrimSpace(cand); trimmed != "" {
-			probe.ConversationID = trimmed
-			break
-		}
+	); cid != "" {
+		probe.ConversationID = cid
 	}
-	for _, cand := range []string{
+	if at := firstNonEmptyTrimmedString(
 		probe.AgentType,
 		probe.CamelAgentType,
-	} {
-		if trimmed := strings.TrimSpace(cand); trimmed != "" {
-			probe.AgentType = trimmed
-			break
-		}
+	); at != "" {
+		probe.AgentType = at
 	}
 	return probe
+}
+
+func firstNonEmptyTrimmedString(cands ...string) string {
+	for _, cand := range cands {
+		if trimmed := strings.TrimSpace(cand); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 func isTerminalReader(r io.Reader) bool {

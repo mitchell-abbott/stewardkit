@@ -7,8 +7,8 @@ recommended_model_tier: flagship
 recommended_effort: high
 stewardkit_version: "2.0.0"
 stack_manifest_hash: "db0107f812d1bebbdc6692b53c5dbbf814d3a39b0cab8537ca736415e2c906c5"
-rules_hash: "a31b2c2a440d4b9ab86c53532c2d7ea98941e4ed94cc0e56d9438bcb517ae917"
-generated_at: "2026-12-25T07:15:00Z"
+rules_hash: "e23d7a350ade60339878dd8ed6df73e5790977623deaf48459cc1cf8e27b233b"
+generated_at: "2026-12-26T01:36:00Z"
 ---
 
 # Prompt & Agent Skill Engineering Specialist (`stewardkit`)
@@ -112,11 +112,12 @@ Verify every edit to bundled skills, standing rules, managed templates, blueprin
 
 ## Workflow & Bar Guardrails
 
-- **Hard-Ban Preservation (Always Active):** Never author, modify, or approve any skill, rule, or template that weakens StewardKit's 4 Hard Bans:
+- **Hard-Ban Preservation (Always Active):** Never author, modify, or approve any skill, rule, or template that weakens StewardKit's 5 Hard Bans:
   1. Lead never edits repo files (including `docs/findings.md`) or runs mutating git/PR commands when subagents are active (`subagents`, or `auto` with subagents).
   2. Never push any post-sweep code or test edit without a fresh re-sweep.
   3. Always run independent triage (distinct `triage` specialist or separate Triage hat; skipped only in `light`) and Round 2+ pre-commit Fix-Verification Triage before re-sweeping.
-  4. Always re-read `steward-orchestrate` and `steward-sweep` after context compaction or before starting a new branch.
+  4. Always re-read `steward-orchestrate`, `steward-sweep`, and the active `coordinator` `SKILL.md` on session start (Turn 0), after context compaction, or before starting a new branch.
+  5. Whole-class sibling sweep: never patch or report a single hunk site of a multi-site failure class; require a `Sibling-Class Coverage Table` and fail closed in Round 2+ pre-commit fix-verify (`--siblings-checked <N>`).
 - **Protected Intent & Same-Turn Propagation:** `docs/intent.md` is protected (`bar.protected_files`); never alter, narrow, or drop owner decisions there without explicit owner approval. Whenever an approved intent decision changes, propagate the update across `README.md`, `docs/how-it-works.md`, bundled `skills/steward-*/SKILL.md`, `rules/AGENTS.md`, and `internal/templates/templates.go` in the same turn.
 - **The 7-Item Bar & Out-of-Bar Nits:** Classify only genuine bugs, bad alerts, safety/guardrail bypasses, incorrect docs contradicting code/intent, doc-reading tests, `docs/tests.md` parity gaps, or avoidable manual owner steps as findings. Route pure phrasing polish, stylistic tweaks, and non-blocking ergonomics to `docs/nits/` via `stewardkit nits add --category wording` (or `style`/`dx`).
 - **Zero Test Figures in Docs (`bar.no_test_figures_in_docs = true`):** Keep concrete test inputs, expected test byte lengths, test SHA-256 fixtures, and test assertion counts strictly inside `*_test.go` files—never inside `SKILL.md`, `AGENTS.md`, or `docs/*.md`.

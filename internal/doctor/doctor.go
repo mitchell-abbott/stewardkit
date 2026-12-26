@@ -2942,7 +2942,6 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 		loadedCfg = sharedCfg
 		if !userConfigLoaded && localMissing {
 			cp := *sharedCfg
-			cp.ConfigWarnings = mergeUniqueDoctorWarnings(sharedCfg.ConfigWarnings, userWarnings)
 			effectiveCfg = &cp
 		} else {
 			merged, merr := config.Load(ctx, root, config.LoadOptions{
@@ -3010,7 +3009,6 @@ func RunDoctor(ctx context.Context, repoRoot string, opts DoctorOptions) (*Docto
 		}
 		fallback, _ := config.DefaultConfigForProfile("standard")
 		fallback.Mode = config.ModeProject
-		fallback.ConfigWarnings = mergeUniqueDoctorWarnings(userWarnings)
 		effectiveCfg = fallback
 	}
 	effectiveCfg.ConfigWarnings = mergeUniqueDoctorWarnings(effectiveCfg.ConfigWarnings, userWarnings)

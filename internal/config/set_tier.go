@@ -604,7 +604,7 @@ func SetUserConfigTierMap(opts ResolveOptions, setOpts SetTierMapOptions) (*SetT
 		return nil, err
 	}
 	if !exists {
-		return nil, newConfigError("user config not found at %s (run 'stewardkit user-config init' first)", ucFile)
+		return nil, newConfigError("user config not found at %s (run 'stewardkit user-config init' first)", prescreens.RedactSecretsInText(ucFile))
 	}
 
 	resolvedParent := filepath.Dir(resolvedFile)
@@ -613,15 +613,15 @@ func SetUserConfigTierMap(opts ResolveOptions, setOpts SetTierMapOptions) (*SetT
 	rawText, err := fsutil.ReadRegularUTF8InRoot(resolvedParent, base, MaxConfigBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, newConfigError("user config not found at %s (run 'stewardkit user-config init' first)", ucFile)
+			return nil, newConfigError("user config not found at %s (run 'stewardkit user-config init' first)", prescreens.RedactSecretsInText(ucFile))
 		}
 		if errors.Is(err, fsutil.ErrSymlinkOrJunction) {
-			return nil, newConfigError("refusing to overwrite symlinked user config: %s", ucFile)
+			return nil, newConfigError("refusing to overwrite symlinked user config: %s", prescreens.RedactSecretsInText(ucFile))
 		}
 		if errors.Is(err, fsutil.ErrNotRegularFile) {
-			return nil, newConfigError("user config path must be a regular file: %s", ucFile)
+			return nil, newConfigError("user config path must be a regular file: %s", prescreens.RedactSecretsInText(ucFile))
 		}
-		return nil, wrapConfigError(err, "unable to read %s: %v", ucFile, err)
+		return nil, wrapConfigError(err, "unable to read %s: %s", prescreens.RedactSecretsInText(ucFile), prescreens.RedactSecretsInText(err.Error()))
 	}
 
 	res, err := SetUserConfigTierMapTOML(rawText, ucFile, setOpts)
@@ -644,12 +644,12 @@ func SetUserConfigTierMap(opts ResolveOptions, setOpts SetTierMapOptions) (*SetT
 	}
 	if err := fsutil.WriteFileAtomicInRoot(resolvedParent, base, []byte(res.Content), 0); err != nil {
 		if errors.Is(err, fsutil.ErrSymlinkOrJunction) {
-			return nil, newConfigError("refusing to overwrite symlinked user config: %s", ucFile)
+			return nil, newConfigError("refusing to overwrite symlinked user config: %s", prescreens.RedactSecretsInText(ucFile))
 		}
 		if errors.Is(err, fsutil.ErrNotRegularFile) {
-			return nil, newConfigError("user config path must be a regular file: %s", ucFile)
+			return nil, newConfigError("user config path must be a regular file: %s", prescreens.RedactSecretsInText(ucFile))
 		}
-		return nil, wrapConfigError(err, "unable to write user config %s: %v", ucFile, err)
+		return nil, wrapConfigError(err, "unable to write user config %s: %s", prescreens.RedactSecretsInText(ucFile), prescreens.RedactSecretsInText(err.Error()))
 	}
 	return res, nil
 }

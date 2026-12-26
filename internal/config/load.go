@@ -702,6 +702,13 @@ func isTempDirPath(p string) bool {
 	return false
 }
 
+// DetectMaskedUserConfigWarning returns a user_config_masked diagnostic string
+// when XDG_CONFIG_HOME points to a temporary directory outside HOME on POSIX
+// platforms, or "" when no masking is detected.
+func DetectMaskedUserConfigWarning(opts ResolveOptions) string {
+	return detectMaskedUserConfigWarning(opts)
+}
+
 func detectMaskedUserConfigWarning(opts ResolveOptions) string {
 	plat, homePath, _, _, err := resolveHomeEnv(opts)
 	if err != nil || isWindowsPlatform(plat) || strings.TrimSpace(homePath) == "" {

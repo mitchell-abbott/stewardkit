@@ -297,21 +297,23 @@ func TestSkillsBlueprintsPresetMatchSweepStampAndCompactReminderCLI(t *testing.T
 	if code != 0 {
 		t.Fatalf("skills blueprints --json failed (%d): out=%s err=%s", code, bpJSON, errOut)
 	}
-	var bpResp struct {
-		OK         bool `json:"ok"`
-		Count      int  `json:"count"`
-		Blueprints []struct {
-			Domain               string `json:"domain"`
-			Kind                 string `json:"kind"`
-			Role                 string `json:"role"`
-			WriteAuthority       string `json:"write_authority"`
-			RecommendedModelTier string `json:"recommended_model_tier"`
-			RecommendedEffort    string `json:"recommended_effort"`
-			MinModelTier         string `json:"min_model_tier"`
-			MinEffort            string `json:"min_effort"`
-			Status               string `json:"status"`
-		} `json:"blueprints"`
+	type blueprintEntryResp struct {
+		Domain               string `json:"domain"`
+		Kind                 string `json:"kind"`
+		Role                 string `json:"role"`
+		WriteAuthority       string `json:"write_authority"`
+		RecommendedModelTier string `json:"recommended_model_tier"`
+		RecommendedEffort    string `json:"recommended_effort"`
+		MinModelTier         string `json:"min_model_tier"`
+		MinEffort            string `json:"min_effort"`
+		Status               string `json:"status"`
 	}
+	type blueprintsListResp struct {
+		OK         bool                 `json:"ok"`
+		Count      int                  `json:"count"`
+		Blueprints []blueprintEntryResp `json:"blueprints"`
+	}
+	var bpResp blueprintsListResp
 	if err := json.Unmarshal([]byte(bpJSON), &bpResp); err != nil {
 		t.Fatalf("unmarshal skills blueprints: %v\n%s", err, bpJSON)
 	}
@@ -324,20 +326,7 @@ func TestSkillsBlueprintsPresetMatchSweepStampAndCompactReminderCLI(t *testing.T
 	if code != 0 {
 		t.Fatalf("skills blueprints --kind role failed (%d): %s", code, roleJSON)
 	}
-	var roleResp struct {
-		OK         bool `json:"ok"`
-		Count      int  `json:"count"`
-		Blueprints []struct {
-			Domain               string `json:"domain"`
-			Kind                 string `json:"kind"`
-			Role                 string `json:"role"`
-			WriteAuthority       string `json:"write_authority"`
-			RecommendedModelTier string `json:"recommended_model_tier"`
-			RecommendedEffort    string `json:"recommended_effort"`
-			MinModelTier         string `json:"min_model_tier"`
-			MinEffort            string `json:"min_effort"`
-		} `json:"blueprints"`
-	}
+	var roleResp blueprintsListResp
 	if err := json.Unmarshal([]byte(roleJSON), &roleResp); err != nil {
 		t.Fatalf("unmarshal skills blueprints --kind role: %v\n%s", err, roleJSON)
 	}

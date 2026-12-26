@@ -1784,4 +1784,49 @@ func TestBuildCompactReminder_ArchitectSpecReinjection(t *testing.T) {
 			t.Errorf("ModeExcluded should return empty silently, got %+v", exclRem)
 		}
 	})
+
+	t.Run("I7B_7_IsLeadStopCapableFormat_I7B_12_hint_and_I7B_19_five_hard_bans", func(t *testing.T) {
+		t.Parallel()
+		wantLeadStop := map[string]bool{
+			"antigravity": true,
+			"codex":       true,
+			"copilot":     true,
+			"junie":       true,
+			"qwen":        true,
+			"cursor":      true,
+			"windsurf":    true,
+			"factory":     true,
+		}
+		for _, capEntry := range HarnessHookRegistry() {
+			if capEntry.Status != HarnessHookSupported {
+				continue
+			}
+			got := IsLeadStopCapableFormat(capEntry.WireFormat)
+			if got != wantLeadStop[capEntry.ID] {
+				t.Errorf("IsLeadStopCapableFormat(%q / %s) = %v, want %v", capEntry.WireFormat, capEntry.ID, got, wantLeadStop[capEntry.ID])
+			}
+		}
+		md := formatCompactReminderMarkdown(&CompactReminderResult{
+			OK:                      true,
+			Mode:                    config.ModeProject,
+			Event:                   GuardEventSessionStart,
+			Profile:                 "strict",
+			OrchestrationMode:       "subagents",
+			ModelRouting:            "recommended",
+			CoordinatorModelRouting: "advisory",
+		}, nil)
+		for _, want := range []string{
+			"5. **Whole-class sibling sweep:**",
+			"### Standing Guardrails",
+			"require_specialist_skills = true",
+			"stewardkit user-config init",
+		} {
+			if !strings.Contains(md, want) {
+				t.Errorf("compact reminder missing %q:\n%s", want, md)
+			}
+		}
+		if strings.Contains(md, "\n6. **") {
+			t.Errorf("expected exactly 5 numbered Hard Bans, found item 6:\n%s", md)
+		}
+	})
 }

@@ -627,6 +627,43 @@ func TestUniversalHarnessParityContract(t *testing.T) {
 				}
 			}
 		}
+
+		// I7B-7: Lock hooks.IsLeadStopCapableFormat against HarnessHookRegistry() (8 lead-Stop harnesses incl. junie).
+		wantLeadStop := map[string]bool{
+			"antigravity": true,
+			"codex":       true,
+			"copilot":     true,
+			"junie":       true,
+			"qwen":        true,
+			"cursor":      true,
+			"windsurf":    true,
+			"factory":     true,
+		}
+		gotLeadStopCount := 0
+		for _, capEntry := range hooks.HarnessHookRegistry() {
+			if capEntry.Status != hooks.HarnessHookSupported {
+				continue
+			}
+			got := hooks.IsLeadStopCapableFormat(capEntry.WireFormat)
+			if got {
+				gotLeadStopCount++
+			}
+			if got != wantLeadStop[capEntry.ID] {
+				t.Errorf("IsLeadStopCapableFormat(%q) for harness %q = %v, want %v", capEntry.WireFormat, capEntry.ID, got, wantLeadStop[capEntry.ID])
+			}
+		}
+		if gotLeadStopCount != len(wantLeadStop) {
+			t.Errorf("lead-Stop capable harness count = %d, want %d", gotLeadStopCount, len(wantLeadStop))
+		}
+
+		// I7B-18: Lock tailor_context.go rule candidate derivation to harnesses.AllRepoRuleCandidates().
+		tcBytes, err := os.ReadFile(filepath.Join("..", "..", "internal", "skills", "tailor_context.go"))
+		if err != nil {
+			t.Fatalf("read tailor_context.go: %v", err)
+		}
+		if !strings.Contains(string(tcBytes), "harnesses.AllRepoRuleCandidates()") {
+			t.Errorf("internal/skills/tailor_context.go must derive ruleCandidates from harnesses.AllRepoRuleCandidates()")
+		}
 	})
 
 	t.Run("no_unlinked_hardcoded_harness_lists_ast", func(t *testing.T) {

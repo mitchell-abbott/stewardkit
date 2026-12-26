@@ -830,4 +830,41 @@ func TestSpecCLIRound2Regressions(t *testing.T) {
 			t.Fatalf("expected subsequent save after token consumption to fail closed, got code=%d out=%s", code, out)
 		}
 	})
+
+	t.Run("i7b_16_validate_file_branch_mutual_exclusion_and_show_author_model", func(t *testing.T) {
+		t.Parallel()
+		repo := filepath.Join(tmp, "i7b_16_repo")
+		setupSpecGitRepo(t, repo, "feat/i7b-16", true)
+
+		code, out, _ := runCLI(t, nil, "spec", "validate", repo, "--file", specPath, "--branch", "feat/i7b-16", "--home", home, "--json")
+		if code != 2 || !strings.Contains(strings.ToLower(out), "mutually exclusive") {
+			t.Fatalf("expected exit 2 mutually exclusive error, got code=%d out=%s", code, out)
+		}
+
+		seedArchitectSpawn(t, repo, config.ModeProject, home)
+		code, saveOut, saveErr := runCLI(t, nil, "spec", "save", repo, "--file", specPath, "--model-tier", "flagship", "--effort", "high", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("spec save failed (%d): out=%s err=%s", code, saveOut, saveErr)
+		}
+		code, showOut, showErr := runCLI(t, nil, "spec", "show", repo, "--home", home)
+		if code != 0 {
+			t.Fatalf("spec show failed (%d): out=%s err=%s", code, showOut, showErr)
+		}
+		if !strings.Contains(showOut, "author_model") || !strings.Contains(showOut, "flagship/high") {
+			t.Errorf("expected human spec show to render author_model=flagship/high:\n%s", showOut)
+		}
+
+		// I7B-4: human user-config show prints specialists.architect_handoff when configured.
+		ucHome := t.TempDir()
+		if code, initOut, initErr := runCLI(t, nil, "user-config", "init", "--home", ucHome, "--architect-handoff", "always", "--json"); code != 0 {
+			t.Fatalf("user-config init failed (%d): out=%s err=%s", code, initOut, initErr)
+		}
+		code, ucShowOut, ucShowErr := runCLI(t, nil, "user-config", "show", "--home", ucHome)
+		if code != 0 {
+			t.Fatalf("user-config show failed (%d): out=%s err=%s", code, ucShowOut, ucShowErr)
+		}
+		if !strings.Contains(ucShowOut, "specialists.architect_handoff") || !strings.Contains(ucShowOut, "always") {
+			t.Errorf("expected human user-config show to print specialists.architect_handoff=always:\n%s", ucShowOut)
+		}
+	})
 }

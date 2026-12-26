@@ -3430,7 +3430,7 @@ func TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3(t *testing.T) 
 				})
 			}
 
-			// 2. .domains.<pass> override accepts adjacent tier >= floor without false contradiction.
+			// 2. Explicit tier mappings block .domains.<pass> wildcard mismatches; domain-only overrides still accept floor-meeting tiers.
 			dRepo, dHome, dCfg := initTestRepo(t, "strict", "subagents")
 			dCfg.Specialists.TierMap = map[string]config.HarnessTierMap{
 				"antigravity": {
@@ -3461,13 +3461,38 @@ func TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3(t *testing.T) 
 			}, dOpts); err != nil {
 				t.Fatalf("RecordObservedSpawn(domain override): %v", err)
 			}
-			// Stamping flagship/xhigh meets security-audit's flagship floor and matches Domains["security-audit"].
+			// Custom-Domain-Model is explicitly mapped in Frontier: stamping flagship MUST be rejected
+			// (.Domains cannot bypass an explicit tier-map contradiction), while frontier MUST succeed.
 			if _, err := StampPass(ctx, dRepo, StampOptions{
 				BaseRef: "main", Pass: PassSecurityAudit, AgentID: "sec-d", LoadedSkill: "security-audit",
 				ModelTier: config.ModelTierFlagship, Effort: config.EffortXHigh, SeverityTally: "0/0/0/0",
 				HomeDir: dHome, Config: dCfg,
+			}); err == nil || !strings.Contains(err.Error(), "contradicts observed spawn model") {
+				t.Fatalf("StampPass(security-audit mismatched flagship) err = %v, want contradiction error", err)
+			}
+			if _, err := StampPass(ctx, dRepo, StampOptions{
+				BaseRef: "main", Pass: PassSecurityAudit, AgentID: "sec-d", LoadedSkill: "security-audit",
+				ModelTier: config.ModelTierFrontier, Effort: config.EffortXHigh, SeverityTally: "0/0/0/0",
+				HomeDir: dHome, Config: dCfg,
 			}); err != nil {
-				t.Fatalf("StampPass(security-audit with .domains override): %v", err)
+				t.Fatalf("StampPass(security-audit matching frontier): %v", err)
+			}
+			// Custom-Triage-Model is ONLY in Domains[PassTriage] (unmapped in any tier key): floor-meeting flagship succeeds.
+			if err := RecordObservedSpawn(dRepo, config.ModeProject, ObservedSpawnEntry{
+				TreeHash:       dTreeHash,
+				Domain:         PassTriage,
+				Model:          "Custom-Triage-Model",
+				ResolvedTier:   config.ModelTierFrontier,
+				ResolvedEffort: config.EffortHigh,
+			}, dOpts); err != nil {
+				t.Fatalf("RecordObservedSpawn(domain-only triage): %v", err)
+			}
+			if _, err := StampPass(ctx, dRepo, StampOptions{
+				BaseRef: "main", Pass: PassTriage, AgentID: "tri-d", LoadedSkill: "triage",
+				ModelTier: config.ModelTierFlagship, Effort: config.EffortHigh,
+				HomeDir: dHome, Config: dCfg,
+			}); err != nil {
+				t.Fatalf("StampPass(triage domain-only override): %v", err)
 			}
 
 			// 3. Stale cross-branch TreeHash="" entry (older than rec.CreatedAt) must NOT shadow current receipt.
@@ -4328,6 +4353,120 @@ func TestSweepReceiptProfileScaledEnforcementAndFixVerifyHardBan3(t *testing.T) 
 					t.Fatalf("StampPass(%s) err = %v, want *ReceiptError containing %q", tc.name, err, tc.want)
 				}
 			})
+		}
+	})
+
+	t.Run("I7B_3_observed_model_matches_active_harness_and_no_domains_wildcard", func(t *testing.T) {
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		cfg.Mode = config.ModeProject
+		cfg.Specialists.TierMap = map[string]config.HarnessTierMap{
+			"antigravity": {
+				Standard: []string{"DualModel"},
+				Flagship: []string{"Neon"},
+				Domains: map[string][]string{
+					PassCodeReview: {"DualModel", "DomainOnlyCR"},
+				},
+			},
+			"claude": {
+				Standard: []string{"SharedModel"},
+				Flagship: []string{"Opus"},
+			},
+		}
+
+		// (a) Active-harness scoping: antigravity's Neon matches antigravity, NOT claude.
+		if !observedModelMatchesConfiguredTier("Neon", "antigravity", config.ModelTierFrontier, config.ModelTierFlagship, PassCodeReview, cfg) {
+			t.Errorf("expected Neon to match flagship on antigravity")
+		}
+		if observedModelMatchesConfiguredTier("Neon", "claude", config.ModelTierFrontier, config.ModelTierFlagship, PassCodeReview, cfg) {
+			t.Errorf("expected Neon NOT to match flagship on claude")
+		}
+
+		// (b) Explicit tier mapping blocks .Domains wildcard bypass for a different stampTier.
+		if observedModelMatchesConfiguredTier("DualModel", "antigravity", config.ModelTierFrontier, config.ModelTierFlagship, PassCodeReview, cfg) {
+			t.Errorf("expected DualModel (explicitly mapped to Standard) NOT to wildcard-match Flagship via .Domains")
+		}
+		if !observedModelMatchesConfiguredTier("SharedModel", "claude", config.ModelTierFlagship, config.ModelTierStandard, PassCodeReview, cfg) {
+			t.Errorf("expected SharedModel to match its explicit Standard tier on claude")
+		}
+
+		// (c) Domain-only model (absent from all TierModels keys) matches via .Domains when tierMeetsFloor.
+		if !observedModelMatchesConfiguredTier("DomainOnlyCR", "antigravity", config.ModelTierFrontier, config.ModelTierFlagship, PassCodeReview, cfg) {
+			t.Errorf("expected DomainOnlyCR to match Flagship via .Domains when unmapped in TierModels")
+		}
+
+		// (d) Legacy Harness == "" fallback scans all harnesses deterministically.
+		if !observedModelMatchesConfiguredTier("Opus", "", config.ModelTierFrontier, config.ModelTierFlagship, PassCodeReview, cfg) {
+			t.Errorf("expected legacy empty harness to match Opus on claude")
+		}
+
+		// (e) evaluateObservedSpawnMatch forwards obs.Harness cleanly.
+		now := time.Now().UTC()
+		entries := []ObservedSpawnEntry{
+			{
+				Timestamp:      now.Format(time.RFC3339Nano),
+				TreeHash:       "abc",
+				Domain:         PassCodeReview,
+				Model:          "Neon",
+				ResolvedTier:   config.ModelTierFrontier,
+				ResolvedEffort: config.EffortHigh,
+				Harness:        "claude",
+			},
+		}
+		issues := evaluateObservedSpawnMatch(PassCodeReview, PassStamp{
+			Pass:      PassCodeReview,
+			ModelTier: config.ModelTierFlagship,
+			Effort:    config.EffortHigh,
+		}, "abc", now.Add(-time.Second), entries, cfg)
+		if len(issues) != 1 || !strings.Contains(issues[0], "contradicts observed spawn model") {
+			t.Errorf("expected cross-harness mismatch issue from evaluateObservedSpawnMatch, got %v", issues)
+		}
+	})
+
+	t.Run("record_observed_spawns_batch_and_empty_noop", func(t *testing.T) {
+		repo, home, _ := initTestRepo(t, "strict", "subagents")
+		resolveOpts := config.ResolveOptions{HomeDir: home}
+
+		// Empty slice is a zero-I/O no-op.
+		if err := RecordObservedSpawns(repo, config.ModeProject, nil, resolveOpts); err != nil {
+			t.Fatalf("RecordObservedSpawns(empty): %v", err)
+		}
+		if entries, err := LoadObservedSpawns(repo, config.ModeProject, resolveOpts); err != nil || len(entries) != 0 {
+			t.Fatalf("expected 0 entries after empty batch, got %v err=%v", entries, err)
+		}
+
+		// ModeExcluded fails closed even for empty slice.
+		if err := RecordObservedSpawns(repo, config.ModeExcluded, nil, resolveOpts); err == nil {
+			t.Fatalf("expected ModeExcluded error")
+		}
+
+		// Batch append persists all normalized entries under one lock/write.
+		capable := false
+		batch := []ObservedSpawnEntry{
+			{Domain: "Backend", Model: "Model-A", ResolvedTier: "STANDARD", ResolvedEffort: "HIGH", Harness: "Claude"},
+			{Domain: "Security-Audit", Model: "Model-B", ResolvedTier: "FRONTIER", ResolvedEffort: "XHIGH", Harness: "Antigravity"},
+			{Domain: "Architect", Model: "inherit", ModelCapable: &capable, Source: "INHERIT_EXEMPT", Harness: "Cline"},
+		}
+		if err := RecordObservedSpawns(repo, config.ModeProject, batch, resolveOpts); err != nil {
+			t.Fatalf("RecordObservedSpawns(batch): %v", err)
+		}
+		got, err := LoadObservedSpawns(repo, config.ModeProject, resolveOpts)
+		if err != nil {
+			t.Fatalf("LoadObservedSpawns: %v", err)
+		}
+		if len(got) != 3 {
+			t.Fatalf("len(got) = %d, want 3", len(got))
+		}
+		if got[0].Domain != "backend" || got[0].Harness != "claude" || got[0].ResolvedTier != "standard" {
+			t.Errorf("unexpected entry[0]: %+v", got[0])
+		}
+		if got[1].Domain != "security-audit" || got[1].Harness != "antigravity" {
+			t.Errorf("unexpected entry[1]: %+v", got[1])
+		}
+		if got[2].Domain != "architect" || got[2].Source != "inherit_exempt" || got[2].ModelCapable == nil || *got[2].ModelCapable {
+			t.Errorf("unexpected entry[2]: %+v", got[2])
 		}
 	})
 }

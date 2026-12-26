@@ -466,7 +466,7 @@ func extractSubagentSkillPathsCapped(prompt string) ([]string, bool) {
 	}
 	scanPrompt := prompt[:scanEnd]
 	seen := make(map[string]bool)
-	delimitedEndToMinStart := make(map[int]int)
+	var delimitedEndToMinStart map[int]int
 	out := make([]string, 0, 4)
 	scanRE := func(firstRE, nextRE *regexp.Regexp, passIdx int) bool {
 		off := 0
@@ -492,17 +492,22 @@ func extractSubagentSkillPathsCapped(prompt string) ([]string, bool) {
 				// (e.g. backticked Target SKILL.md Path + single-quoted validation command)
 				// both suppress pass-4 suffix splitting.
 				if cand != "" && startsAsSkillPath(cand) {
+					if delimitedEndToMinStart == nil {
+						delimitedEndToMinStart = make(map[int]int)
+					}
 					if prev, exists := delimitedEndToMinStart[tEnd]; !exists || tStart < prev {
 						delimitedEndToMinStart[tEnd] = tStart
 					}
 				}
-			} else if minStart, ok := delimitedEndToMinStart[tEnd]; ok && minStart < tStart {
-				advance := loc[1]
-				if advance <= 0 {
-					advance = 1
+			} else if delimitedEndToMinStart != nil {
+				if minStart, ok := delimitedEndToMinStart[tEnd]; ok && minStart < tStart {
+					advance := loc[1]
+					if advance <= 0 {
+						advance = 1
+					}
+					off += advance
+					continue
 				}
-				off += advance
-				continue
 			}
 			if cand != "" && !seen[cand] {
 				if len(out) >= maxSubagentSkillPathChecks {
@@ -815,12 +820,8 @@ func isCacheTailoredSkillPath(raw, resolvedRoot string, cfg *config.Config, opts
 			Env:      opts.Env,
 			Platform: opts.Platform,
 		}); err == nil && kind == skills.TailoredStorageCache && expectedDir != "" {
-			canonExpected := filepath.Clean(expectedDir)
-			canonExpanded := filepath.Clean(expanded)
-			if canEvalHostSymlinksForPlatform(opts.Platform) {
-				canonExpected = canonicalizeStoreDirForMatch(expectedDir)
-				canonExpanded = canonicalizeStoreDirForMatch(expanded)
-			}
+			canonExpected := canonicalizePathForPlatform(expectedDir, opts.Platform)
+			canonExpanded := canonicalizePathForPlatform(expanded, opts.Platform)
 			if _, inside := containmentRelativePath(canonExpected, canonExpanded, opts.Platform); inside {
 				return true
 			}
@@ -1453,8 +1454,13 @@ func resolveActiveHarnessTierMap(
 		}
 		return config.HarnessTierMap{}, false
 	}
-	for _, hm := range tierMap {
-		if !hm.IsEmpty() {
+	keys := make([]string, 0, len(tierMap))
+	for k := range tierMap {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if hm := tierMap[k]; !hm.IsEmpty() {
 			return hm, true
 		}
 	}
@@ -1478,9 +1484,12 @@ func resolveTierMapModelMaxTier(
 				inAnyTierMap = true
 			}
 		}
-		for _, domModels := range hm.Domains {
-			if modelListContains(domModels, reqModel) {
-				inAnyTierMap = true
+		if !inAnyTierMap {
+			for _, domModels := range hm.Domains {
+				if modelListContains(domModels, reqModel) {
+					inAnyTierMap = true
+					break
+				}
 			}
 		}
 		for _, tier := range config.ValidModelTiers {
@@ -1546,7 +1555,8 @@ func quoteShellPathArg(raw string) string {
 			return ""
 		}
 		switch r {
-		case '\'', '"', '`', '$', '&', '|', ';', '<', '>', '(', ')', '!', '^', '%':
+		case '\'', '"', '`', '$', '&', '|', ';', '<', '>', '(', ')', '!', '^', '%',
+			'\u2018', '\u2019', '\u201a', '\u201b':
 			return ""
 		}
 		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
@@ -1559,6 +1569,30 @@ func quoteShellPathArg(raw string) string {
 		return s
 	}
 	return "'" + s + "'"
+}
+
+func isAntigravityNonLeadWorker(env map[string]string, conversationID string, requireConvID bool) bool {
+	leadConvID := strings.TrimSpace(lookupEnv(env, "STEWARDKIT_LEAD_CONVERSATION_ID"))
+	if leadConvID == "" {
+		return false
+	}
+	convID := strings.TrimSpace(conversationID)
+	if requireConvID && convID == "" {
+		return false
+	}
+	return convID != leadConvID
+}
+
+func newModelBelowFloorDeny(resolvedRoot, detail string) *requiredAllowOnce {
+	return &requiredAllowOnce{
+		action: sweepreceipt.AllowActionAll,
+		rule:   "model_below_floor",
+		reason: fmt.Sprintf(
+			"subagent spawn blocked: %s; grant a single-use exception via '%s'",
+			detail,
+			formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionAll),
+		),
+	}
 }
 
 func formatAllowOnceCmd(resolvedRoot, action string) string {
@@ -1656,11 +1690,8 @@ func checkCoordinatorAckPending(
 	if strings.TrimSpace(input.AgentType) != "" {
 		return nil
 	}
-	if input.antigravityFormat {
-		leadConvID := strings.TrimSpace(lookupEnv(opts.Env, "STEWARDKIT_LEAD_CONVERSATION_ID"))
-		if leadConvID != "" && strings.TrimSpace(input.ConversationID) != leadConvID {
-			return nil
-		}
+	if input.antigravityFormat && isAntigravityNonLeadWorker(opts.Env, input.ConversationID, false) {
+		return nil
 	}
 	now := time.Now().UTC()
 	if opts.Now != nil {
@@ -1720,42 +1751,48 @@ func checkCoordinatorAckPending(
 	}
 }
 
-// recordObservedSubagentSpawn persists permitted subagent/swarm spawns for
-// sweep-review domains via sweepreceipt.RecordObservedSpawn so sweep-stamp can
-// cross-verify stamped tier/effort against the actual launched model.
-func recordObservedSubagentSpawn(
+// recordObservedSubagentSpawns persists permitted subagent/swarm spawns for
+// sweep-review domains in a single batched write via sweepreceipt.RecordObservedSpawns
+// (reading active_freeze.json once) so sweep-stamp and spec save can cross-verify
+// stamped tier/effort against the actual launched model.
+func recordObservedSubagentSpawns(
 	ctx context.Context,
 	resolvedRoot string,
 	cfg *config.Config,
 	opts GuardOptions,
-	tel resolvedWorkerModelTelemetry,
+	tels []resolvedWorkerModelTelemetry,
 ) {
-	if cfg == nil || cfg.Mode == config.ModeExcluded || strings.TrimSpace(resolvedRoot) == "" {
+	if len(tels) == 0 || cfg == nil || cfg.Mode == config.ModeExcluded || strings.TrimSpace(resolvedRoot) == "" {
 		return
 	}
-	dom := strings.ToLower(strings.TrimSpace(tel.domain))
-	if !sweepReviewSpawnDomains[dom] {
-		return
-	}
+	entries := make([]sweepreceipt.ObservedSpawnEntry, 0, len(tels))
 	ts := ""
 	if opts.Now != nil {
 		ts = opts.Now().UTC().Format(time.RFC3339Nano)
 	}
-	treeHash := ""
-	if freezeRes, ferr := sweepreceipt.ReadFreezeState(ctx, resolvedRoot, sweepreceipt.FreezeOptions{
-		HomeDir:  opts.HomeDir,
-		Config:   cfg,
-		Env:      opts.Env,
-		Platform: opts.Platform,
-		Now:      opts.Now,
-	}); ferr == nil && freezeRes != nil && freezeRes.Active && freezeRes.State != nil {
-		treeHash = strings.TrimSpace(freezeRes.State.NonExemptTreeHash)
-	}
-	modelCapable := tel.modelCapable
-	_ = sweepreceipt.RecordObservedSpawn(
-		resolvedRoot,
-		cfg.Mode,
-		sweepreceipt.ObservedSpawnEntry{
+	var (
+		freezeLoaded bool
+		treeHash     string
+	)
+	for _, tel := range tels {
+		dom := strings.ToLower(strings.TrimSpace(tel.domain))
+		if !sweepReviewSpawnDomains[dom] {
+			continue
+		}
+		if !freezeLoaded {
+			freezeLoaded = true
+			if freezeRes, ferr := sweepreceipt.ReadFreezeState(ctx, resolvedRoot, sweepreceipt.FreezeOptions{
+				HomeDir:  opts.HomeDir,
+				Config:   cfg,
+				Env:      opts.Env,
+				Platform: opts.Platform,
+				Now:      opts.Now,
+			}); ferr == nil && freezeRes != nil && freezeRes.Active && freezeRes.State != nil {
+				treeHash = strings.TrimSpace(freezeRes.State.NonExemptTreeHash)
+			}
+		}
+		modelCapable := tel.modelCapable
+		entries = append(entries, sweepreceipt.ObservedSpawnEntry{
 			Timestamp:      ts,
 			TreeHash:       treeHash,
 			Domain:         dom,
@@ -1766,7 +1803,15 @@ func recordObservedSubagentSpawn(
 			Harness:        tel.harness,
 			ModelCapable:   &modelCapable,
 			Source:         tel.source,
-		},
+		})
+	}
+	if len(entries) == 0 {
+		return
+	}
+	_ = sweepreceipt.RecordObservedSpawns(
+		resolvedRoot,
+		cfg.Mode,
+		entries,
 		config.ResolveOptions{
 			HomeDir:  opts.HomeDir,
 			Env:      opts.Env,
@@ -1816,6 +1861,20 @@ func evaluateSingleWorkerModels(
 		}
 	}
 
+	addFloorOrRecAdvisory := func(label string, belowFloor, belowRec bool) {
+		if belowFloor {
+			addAdvisory(fmt.Sprintf(
+				"Model routing advisory (%s): %s is below minimum floor (%s/%s) and recommended %s/%s.",
+				safeDom, label, minTier, minEffort, recTier, recEffort,
+			))
+		} else if belowRec {
+			addAdvisory(fmt.Sprintf(
+				"Model routing advisory (%s): %s meets minimum floor (%s/%s) but is below recommended %s/%s.",
+				safeDom, label, minTier, minEffort, recTier, recEffort,
+			))
+		}
+	}
+
 	tel := resolvedWorkerModelTelemetry{
 		domain:       bound.boundDomain,
 		loadedSkill:  bound.boundSkill,
@@ -1849,42 +1908,21 @@ func evaluateSingleWorkerModels(
 				tel.source = "explicit"
 			}
 			if enforceFloors && !config.ModelTierMeetsFloor(lowerModel, minTier) {
-				return &requiredAllowOnce{
-					action: sweepreceipt.AllowActionModelInherit,
-					rule:   "model_below_floor",
-					reason: fmt.Sprintf(
-						"subagent spawn blocked: literal model tier %q is below minimum floor %q for bound specialist domain %q (recommended: %s/%s); use a >= %s tier/model or grant a single-use exception via '%s'",
-						prescreens.RedactSecretsInText(reqModel),
-						prescreens.RedactSecretsInText(minTier),
-						safeDom,
-						recTier,
-						recEffort,
-						prescreens.RedactSecretsInText(minTier),
-						formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionModelInherit),
-					),
-				}, "", &tel
-			}
-			if !config.ModelTierMeetsFloor(lowerModel, minTier) {
-				addAdvisory(fmt.Sprintf(
-					"Model routing advisory (%s): literal tier %q is below minimum floor (%s/%s) and recommended %s/%s.",
-					safeDom,
+				return newModelBelowFloorDeny(resolvedRoot, fmt.Sprintf(
+					"literal model tier %q is below minimum floor %q for bound specialist domain %q (recommended: %s/%s); use a >= %s tier/model",
 					prescreens.RedactSecretsInText(reqModel),
-					minTier,
-					minEffort,
+					prescreens.RedactSecretsInText(minTier),
+					safeDom,
 					recTier,
 					recEffort,
-				))
-			} else if !config.ModelTierMeetsFloor(lowerModel, recTier) {
-				addAdvisory(fmt.Sprintf(
-					"Model routing advisory (%s): literal tier %q meets minimum floor (%s/%s) but is below recommended %s/%s.",
-					safeDom,
-					prescreens.RedactSecretsInText(reqModel),
-					minTier,
-					minEffort,
-					recTier,
-					recEffort,
-				))
+					prescreens.RedactSecretsInText(minTier),
+				)), "", &tel
 			}
+			addFloorOrRecAdvisory(
+				fmt.Sprintf("literal tier %q", prescreens.RedactSecretsInText(reqModel)),
+				!config.ModelTierMeetsFloor(lowerModel, minTier),
+				!config.ModelTierMeetsFloor(lowerModel, recTier),
+			)
 			continue
 		}
 
@@ -1898,46 +1936,23 @@ func evaluateSingleWorkerModels(
 				tel.source = "explicit"
 			}
 			if enforceFloors && modelEffort != "" && !config.EffortMeetsFloor(modelEffort, minEffort) {
-				return &requiredAllowOnce{
-					action: sweepreceipt.AllowActionModelInherit,
-					rule:   "model_below_floor",
-					reason: fmt.Sprintf(
-						"subagent spawn blocked: model %q specifies effort %q, below minimum effort floor %q for bound specialist domain %q (recommended: %s/%s); use a >= %s effort model or grant a single-use exception via '%s'",
-						prescreens.RedactSecretsInText(reqModel),
-						prescreens.RedactSecretsInText(modelEffort),
-						prescreens.RedactSecretsInText(minEffort),
-						safeDom,
-						recTier,
-						recEffort,
-						prescreens.RedactSecretsInText(minEffort),
-						formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionModelInherit),
-					),
-				}, "", &tel
+				return newModelBelowFloorDeny(resolvedRoot, fmt.Sprintf(
+					"model %q specifies effort %q, below minimum effort floor %q for bound specialist domain %q (recommended: %s/%s); use a >= %s effort model",
+					prescreens.RedactSecretsInText(reqModel),
+					prescreens.RedactSecretsInText(modelEffort),
+					prescreens.RedactSecretsInText(minEffort),
+					safeDom,
+					recTier,
+					recEffort,
+					prescreens.RedactSecretsInText(minEffort),
+				)), "", &tel
 			}
 			if modelEffort != "" {
-				if !config.EffortMeetsFloor(modelEffort, minEffort) {
-					addAdvisory(fmt.Sprintf(
-						"Model routing advisory (%s): model %q effort %q is below minimum floor (%s/%s) and recommended %s/%s.",
-						safeDom,
-						prescreens.RedactSecretsInText(reqModel),
-						prescreens.RedactSecretsInText(modelEffort),
-						minTier,
-						minEffort,
-						recTier,
-						recEffort,
-					))
-				} else if !config.EffortMeetsFloor(modelEffort, recEffort) {
-					addAdvisory(fmt.Sprintf(
-						"Model routing advisory (%s): model %q effort %q meets minimum floor (%s/%s) but is below recommended %s/%s.",
-						safeDom,
-						prescreens.RedactSecretsInText(reqModel),
-						prescreens.RedactSecretsInText(modelEffort),
-						minTier,
-						minEffort,
-						recTier,
-						recEffort,
-					))
-				}
+				addFloorOrRecAdvisory(
+					fmt.Sprintf("model %q effort %q", prescreens.RedactSecretsInText(reqModel), prescreens.RedactSecretsInText(modelEffort)),
+					!config.EffortMeetsFloor(modelEffort, minEffort),
+					!config.EffortMeetsFloor(modelEffort, recEffort),
+				)
 			}
 			continue
 		}
@@ -1963,44 +1978,34 @@ func evaluateSingleWorkerModels(
 		// Enforce minimum tier floor even when domainOverride == true (a .domains.<domain>
 		// override must never silently bypass a domain's minimum floor).
 		if enforceFloors && maxTier != "" && !config.ModelTierMeetsFloor(maxTier, minTier) {
-			return &requiredAllowOnce{
-				action: sweepreceipt.AllowActionModelInherit,
-				rule:   "model_below_floor",
-				reason: fmt.Sprintf(
-					"subagent spawn blocked: model %q resolves to max tier %q in specialists.tier_map, below minimum floor %q for bound specialist domain %q (recommended: %s/%s); use a >= %s model or grant a single-use exception via '%s'",
-					prescreens.RedactSecretsInText(reqModel),
-					prescreens.RedactSecretsInText(maxTier),
-					prescreens.RedactSecretsInText(minTier),
-					safeDom,
-					recTier,
-					recEffort,
-					prescreens.RedactSecretsInText(minTier),
-					formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionModelInherit),
-				),
-			}, "", &tel
+			return newModelBelowFloorDeny(resolvedRoot, fmt.Sprintf(
+				"model %q resolves to max tier %q in specialists.tier_map, below minimum floor %q for bound specialist domain %q (recommended: %s/%s); use a >= %s model",
+				prescreens.RedactSecretsInText(reqModel),
+				prescreens.RedactSecretsInText(maxTier),
+				prescreens.RedactSecretsInText(minTier),
+				safeDom,
+				recTier,
+				recEffort,
+				prescreens.RedactSecretsInText(minTier),
+			)), "", &tel
 		}
 
 		// Enforce minimum effort floor whenever the concrete model carries an explicit
 		// effort token (including .domains.<domain> overrides and unmapped models).
 		if enforceFloors && modelEffort != "" && !config.EffortMeetsFloor(modelEffort, minEffort) {
-			return &requiredAllowOnce{
-				action: sweepreceipt.AllowActionModelInherit,
-				rule:   "model_below_floor",
-				reason: fmt.Sprintf(
-					"subagent spawn blocked: model %q specifies effort %q, below minimum effort floor %q for bound specialist domain %q (recommended: %s/%s); use a >= %s effort model or grant a single-use exception via '%s'",
-					prescreens.RedactSecretsInText(reqModel),
-					prescreens.RedactSecretsInText(modelEffort),
-					prescreens.RedactSecretsInText(minEffort),
-					safeDom,
-					recTier,
-					recEffort,
-					prescreens.RedactSecretsInText(minEffort),
-					formatAllowOnceCmd(resolvedRoot, sweepreceipt.AllowActionModelInherit),
-				),
-			}, "", &tel
+			return newModelBelowFloorDeny(resolvedRoot, fmt.Sprintf(
+				"model %q specifies effort %q, below minimum effort floor %q for bound specialist domain %q (recommended: %s/%s); use a >= %s effort model",
+				prescreens.RedactSecretsInText(reqModel),
+				prescreens.RedactSecretsInText(modelEffort),
+				prescreens.RedactSecretsInText(minEffort),
+				safeDom,
+				recTier,
+				recEffort,
+				prescreens.RedactSecretsInText(minEffort),
+			)), "", &tel
 		}
 
-		// Option B (A1): Unmapped concrete models when tier_map IS configured are allowed
+		// Unmapped concrete models when tier_map IS configured are allowed
 		// with a non-blocking advisory so newly released/local models never break spawns.
 		if !inTierMap || maxTier == "" {
 			if !domainOverride {
@@ -2015,29 +2020,11 @@ func evaluateSingleWorkerModels(
 					minEffort,
 				))
 			} else if modelEffort != "" {
-				if !config.EffortMeetsFloor(modelEffort, minEffort) {
-					addAdvisory(fmt.Sprintf(
-						"Model routing advisory (%s): model %q effort %q is below minimum floor (%s/%s) and recommended %s/%s.",
-						safeDom,
-						prescreens.RedactSecretsInText(reqModel),
-						prescreens.RedactSecretsInText(modelEffort),
-						minTier,
-						minEffort,
-						recTier,
-						recEffort,
-					))
-				} else if !config.EffortMeetsFloor(modelEffort, recEffort) {
-					addAdvisory(fmt.Sprintf(
-						"Model routing advisory (%s): model %q effort %q meets minimum floor (%s/%s) but is below recommended %s/%s.",
-						safeDom,
-						prescreens.RedactSecretsInText(reqModel),
-						prescreens.RedactSecretsInText(modelEffort),
-						minTier,
-						minEffort,
-						recTier,
-						recEffort,
-					))
-				}
+				addFloorOrRecAdvisory(
+					fmt.Sprintf("model %q effort %q", prescreens.RedactSecretsInText(reqModel), prescreens.RedactSecretsInText(modelEffort)),
+					!config.EffortMeetsFloor(modelEffort, minEffort),
+					!config.EffortMeetsFloor(modelEffort, recEffort),
+				)
 			}
 		} else {
 			belowFloorTier := !config.ModelTierMeetsFloor(maxTier, minTier)
@@ -2049,31 +2036,11 @@ func evaluateSingleWorkerModels(
 				if effDesc == "" {
 					effDesc = "unspecified"
 				}
-				if belowFloorTier || belowFloorEffort {
-					addAdvisory(fmt.Sprintf(
-						"Model routing advisory (%s): model %q (%s/%s) is below minimum floor (%s/%s) and recommended %s/%s.",
-						safeDom,
-						prescreens.RedactSecretsInText(reqModel),
-						maxTier,
-						effDesc,
-						minTier,
-						minEffort,
-						recTier,
-						recEffort,
-					))
-				} else {
-					addAdvisory(fmt.Sprintf(
-						"Model routing advisory (%s): model %q (%s/%s) meets minimum floor (%s/%s) but is below recommended %s/%s.",
-						safeDom,
-						prescreens.RedactSecretsInText(reqModel),
-						maxTier,
-						effDesc,
-						minTier,
-						minEffort,
-						recTier,
-						recEffort,
-					))
-				}
+				addFloorOrRecAdvisory(
+					fmt.Sprintf("model %q (%s/%s)", prescreens.RedactSecretsInText(reqModel), maxTier, effDesc),
+					belowFloorTier || belowFloorEffort,
+					belowRecTier || belowRecEffort,
+				)
 			}
 		}
 	}
@@ -2161,7 +2128,7 @@ func evaluateSubagentModelFloor(
 		bestDenyDom     string
 		bestDenyTel     *resolvedWorkerModelTelemetry
 
-		bestAdv       string
+		advisories    []string
 		bestAdvTier   int
 		bestAdvEffort int
 		bestAdvDom    string
@@ -2205,23 +2172,23 @@ func evaluateSubagentModelFloor(
 			}
 			continue
 		}
-		if adv != "" {
-			if bestAdv == "" ||
-				tRank > bestAdvTier ||
-				(tRank == bestAdvTier && eRank > bestAdvEffort) ||
-				(tRank == bestAdvTier && eRank == bestAdvEffort && dom < bestAdvDom) {
-				bestAdv = adv
-				bestAdvTier = tRank
-				bestAdvEffort = eRank
-				bestAdvDom = dom
-				bestTel = tel
-			}
+		if adv != "" && !slices.Contains(advisories, adv) {
+			advisories = append(advisories, adv)
+		}
+		if bestTel == nil ||
+			tRank > bestAdvTier ||
+			(tRank == bestAdvTier && eRank > bestAdvEffort) ||
+			(tRank == bestAdvTier && eRank == bestAdvEffort && dom < bestAdvDom) {
+			bestAdvTier = tRank
+			bestAdvEffort = eRank
+			bestAdvDom = dom
+			bestTel = tel
 		}
 	}
 	if bestDeny != nil {
 		return bestDeny, "", bestDenyTel
 	}
-	return nil, bestAdv, bestTel
+	return nil, strings.Join(advisories, "\n"), bestTel
 }
 
 func normalizeSubagentSkillPathKey(raw, homeDir string, caseInsensitive bool) string {
@@ -2237,43 +2204,54 @@ func normalizeSubagentSkillPathKey(raw, homeDir string, caseInsensitive bool) st
 	return key
 }
 
-func collectLoadedSkillClausePaths(texts []string, homeDir string, caseInsensitive bool) (map[string]bool, bool) {
+func forEachLoadedSkillClause(text string, fn func(line string, idx int, clause string, onNewLine bool) bool) {
 	const needle = "loaded skill:"
+	for start := 0; start < len(text); {
+		end := len(text)
+		for i := start; i < len(text); i++ {
+			if text[i] == '\n' || text[i] == '\r' {
+				end = i
+				break
+			}
+		}
+		line := text[start:end]
+		start = end + 1
+		if line == "" {
+			continue
+		}
+		newLine := true
+		for pos := 0; pos < len(line); {
+			relIdx := indexFoldASCII(line[pos:], needle)
+			if relIdx < 0 {
+				break
+			}
+			idx := pos + relIdx
+			after := line[idx:]
+			clauseLen := loadedSkillClauseEnd(after)
+			clause := after[:clauseLen]
+			if !fn(line, idx, clause, newLine) {
+				return
+			}
+			newLine = false
+			pos = idx + clauseLen
+		}
+	}
+}
+
+func collectLoadedSkillClausePaths(texts []string, homeDir string, caseInsensitive bool) (map[string]bool, bool) {
 	paths := make(map[string]bool)
 	capExceeded := false
 	for _, text := range texts {
-		for start := 0; start < len(text); {
-			end := len(text)
-			for i := start; i < len(text); i++ {
-				if text[i] == '\n' || text[i] == '\r' {
-					end = i
-					break
-				}
+		forEachLoadedSkillClause(text, func(_ string, _ int, clause string, _ bool) bool {
+			clausePaths, truncated := extractSubagentSkillPathsCapped(clause)
+			if truncated {
+				capExceeded = true
 			}
-			line := text[start:end]
-			start = end + 1
-			if line == "" {
-				continue
+			for _, cand := range clausePaths {
+				paths[normalizeSubagentSkillPathKey(cand, homeDir, caseInsensitive)] = true
 			}
-			for pos := 0; pos < len(line); {
-				relIdx := indexFoldASCII(line[pos:], needle)
-				if relIdx < 0 {
-					break
-				}
-				idx := pos + relIdx
-				after := line[idx:]
-				clauseLen := loadedSkillClauseEnd(after)
-				clause := after[:clauseLen]
-				clausePaths, truncated := extractSubagentSkillPathsCapped(clause)
-				if truncated {
-					capExceeded = true
-				}
-				for _, cand := range clausePaths {
-					paths[normalizeSubagentSkillPathKey(cand, homeDir, caseInsensitive)] = true
-				}
-				pos = idx + clauseLen
-			}
-		}
+			return true
+		})
 	}
 	return paths, capExceeded
 }
@@ -2302,71 +2280,51 @@ func loadedSkillClauseEnd(after string) int {
 }
 
 func extractLoadedSkillDomainsFromText(text string, resolveOne func(string, bool) (string, bool), dst map[string]bool) (capExceeded bool) {
-	const needle = "loaded skill:"
-	for start := 0; start < len(text); {
-		end := len(text)
-		for i := start; i < len(text); i++ {
-			if text[i] == '\n' || text[i] == '\r' {
-				end = i
-				break
+	var prefixDoms map[string]bool
+	prefixScanned := 0
+	forEachLoadedSkillClause(text, func(line string, idx int, clause string, onNewLine bool) bool {
+		if onNewLine {
+			prefixDoms = nil
+			prefixScanned = 0
+		}
+		foundAfter := false
+		clausePaths, truncated := extractSubagentSkillPathsCapped(clause)
+		if truncated {
+			capExceeded = true
+		}
+		for _, cand := range clausePaths {
+			if dom, ok := resolveOne(cand, true); ok {
+				dst[dom] = true
+				foundAfter = true
 			}
 		}
-		line := text[start:end]
-		start = end + 1
-		if line == "" {
-			continue
-		}
-		var prefixDoms map[string]bool
-		prefixScanned := 0
-		for pos := 0; pos < len(line); {
-			relIdx := indexFoldASCII(line[pos:], needle)
-			if relIdx < 0 {
-				break
-			}
-			idx := pos + relIdx
-			after := line[idx:]
-			clauseLen := loadedSkillClauseEnd(after)
-			clause := after[:clauseLen]
-
-			foundAfter := false
-			clausePaths, truncated := extractSubagentSkillPathsCapped(clause)
-			if truncated {
-				capExceeded = true
-			}
-			for _, cand := range clausePaths {
-				if dom, ok := resolveOne(cand, true); ok {
-					dst[dom] = true
-					foundAfter = true
+		if !foundAfter && idx > 0 {
+			if len(prefixDoms) <= 1 && idx > prefixScanned {
+				if prefixDoms == nil {
+					prefixDoms = make(map[string]bool, 2)
 				}
-			}
-			if !foundAfter && idx > 0 {
-				if len(prefixDoms) <= 1 && idx > prefixScanned {
-					if prefixDoms == nil {
-						prefixDoms = make(map[string]bool, 2)
-					}
-					prefixPaths, prefixTruncated := extractSubagentSkillPathsCapped(line[prefixScanned:idx])
-					if prefixTruncated {
-						capExceeded = true
-					}
-					for _, cand := range prefixPaths {
-						if dom, ok := resolveOne(cand, false); ok {
-							prefixDoms[dom] = true
-							if len(prefixDoms) > 1 {
-								break
-							}
+				prefixPaths, prefixTruncated := extractSubagentSkillPathsCapped(line[prefixScanned:idx])
+				if prefixTruncated {
+					capExceeded = true
+				}
+				for _, cand := range prefixPaths {
+					if dom, ok := resolveOne(cand, false); ok {
+						prefixDoms[dom] = true
+						if len(prefixDoms) > 1 {
+							break
 						}
 					}
-					prefixScanned = idx
 				}
-				if len(prefixDoms) == 1 {
-					for dom := range prefixDoms {
-						dst[dom] = true
-					}
+				prefixScanned = idx
+			}
+			if len(prefixDoms) == 1 {
+				for dom := range prefixDoms {
+					dst[dom] = true
 				}
 			}
-			pos = idx + clauseLen
 		}
-	}
+		return true
+	})
 	return capExceeded
 }
 
@@ -2898,15 +2856,16 @@ func canonicalizeStoreDirForMatch(rawDir string) string {
 	return clean
 }
 
-func storeDirsEqual(a, b, platform string) bool {
-	na := filepath.Clean(a)
-	nb := filepath.Clean(b)
+func canonicalizePathForPlatform(raw, platform string) string {
 	if canEvalHostSymlinksForPlatform(platform) {
-		na = canonicalizeStoreDirForMatch(a)
-		nb = canonicalizeStoreDirForMatch(b)
+		return canonicalizeStoreDirForMatch(raw)
 	}
-	ca := strings.TrimRight(filepath.ToSlash(na), "/")
-	cb := strings.TrimRight(filepath.ToSlash(nb), "/")
+	return filepath.Clean(raw)
+}
+
+func storeDirsEqual(a, b, platform string) bool {
+	ca := strings.TrimRight(filepath.ToSlash(canonicalizePathForPlatform(a, platform)), "/")
+	cb := strings.TrimRight(filepath.ToSlash(canonicalizePathForPlatform(b, platform)), "/")
 	if isCaseInsensitivePlatform(platform) {
 		return strings.EqualFold(ca, cb)
 	}
@@ -2965,7 +2924,9 @@ func validCacheAuthorTargetDomain(expanded, resolvedRoot string, cfg *config.Con
 		Env:      opts.Env,
 		Platform: opts.Platform,
 	}); err == nil && kind == skills.TailoredStorageCache {
-		if storeDirsEqual(storeDir, expectedDir, opts.Platform) {
+		ca := strings.TrimRight(filepath.ToSlash(normStoreDir), "/")
+		cb := strings.TrimRight(filepath.ToSlash(canonicalizePathForPlatform(expectedDir, opts.Platform)), "/")
+		if ca == cb || (isCaseInsensitivePlatform(opts.Platform) && strings.EqualFold(ca, cb)) {
 			return canon, true
 		}
 	}
@@ -2997,96 +2958,75 @@ func isBareSkillMDToken(raw string) bool {
 func loadedSkillClausesAllBindSpecialistAuthor(prompt, homeDir string) bool {
 	const needle = "loaded skill:"
 	foundAny := false
-	for start := 0; start < len(prompt); {
-		end := len(prompt)
-		for i := start; i < len(prompt); i++ {
-			if prompt[i] == '\n' || prompt[i] == '\r' {
-				end = i
-				break
-			}
+	allValid := true
+	forEachLoadedSkillClause(prompt, func(_ string, _ int, clause string, _ bool) bool {
+		foundAny = true
+		clausePaths, truncated := extractSubagentSkillPathsCapped(clause)
+		if truncated {
+			allValid = false
+			return false
 		}
-		line := prompt[start:end]
-		start = end + 1
-		if line == "" {
-			continue
+		qualifiedPaths := make([]string, 0, len(clausePaths))
+		for _, cand := range clausePaths {
+			if isBareSkillMDToken(cand) {
+				continue
+			}
+			qualifiedPaths = append(qualifiedPaths, cand)
 		}
-		for pos := 0; pos < len(line); {
-			relIdx := indexFoldASCII(line[pos:], needle)
-			if relIdx < 0 {
-				break
-			}
-			foundAny = true
-			idx := pos + relIdx
-			after := line[idx:]
-			clauseLen := loadedSkillClauseEnd(after)
-			clause := after[:clauseLen]
-			clausePaths, truncated := extractSubagentSkillPathsCapped(clause)
-			if truncated {
-				return false
-			}
-			qualifiedPaths := make([]string, 0, len(clausePaths))
-			for _, cand := range clausePaths {
-				if isBareSkillMDToken(cand) {
-					continue
-				}
-				qualifiedPaths = append(qualifiedPaths, cand)
-			}
-			if len(qualifiedPaths) > 0 {
-				for _, cand := range qualifiedPaths {
-					if !isSpecialistAuthorSkillPath(cand, homeDir) {
-						return false
-					}
-				}
-			} else {
-				afterColon := strings.TrimLeft(clause[len(needle):], " \t")
-				if afterColon == "" || afterColon[0] == '<' || strings.IndexByte(",.;)]:", afterColon[0]) >= 0 {
-					pos = idx + clauseLen
-					continue
-				}
-				if strings.IndexByte("`'\"", afterColon[0]) >= 0 {
-					if len(afterColon) == 1 || strings.IndexByte(" \t,.;:)]`'\">", afterColon[1]) >= 0 {
-						pos = idx + clauseLen
-						continue
-					}
-				}
-				rest := strings.TrimLeft(afterColon, "`'\"(")
-				lowerRest := strings.ToLower(rest)
-				matchesAuthor := false
-				for _, prefix := range []string{"specialist-author", "stewardkit-tailored-specialist-author"} {
-					if strings.HasPrefix(lowerRest, prefix) {
-						if len(lowerRest) == len(prefix) {
-							matchesAuthor = true
-							break
-						}
-						next := lowerRest[len(prefix)]
-						if next == ' ' || next == '\t' || next == '(' || next == ')' || next == '[' || next == '`' || next == '\'' || next == '"' || next == '.' || next == ',' || next == ';' || next == ':' {
-							matchesAuthor = true
-							break
-						}
-					}
-				}
-				if !matchesAuthor {
+		if len(qualifiedPaths) > 0 {
+			for _, cand := range qualifiedPaths {
+				if !isSpecialistAuthorSkillPath(cand, homeDir) {
+					allValid = false
 					return false
 				}
 			}
-			pos = idx + clauseLen
+		} else {
+			afterColon := strings.TrimLeft(clause[len(needle):], " \t")
+			if afterColon == "" || afterColon[0] == '<' || strings.IndexByte(",.;)]:", afterColon[0]) >= 0 {
+				return true
+			}
+			if strings.IndexByte("`'\"", afterColon[0]) >= 0 {
+				if len(afterColon) == 1 || strings.IndexByte(" \t,.;:)]`'\">", afterColon[1]) >= 0 {
+					return true
+				}
+			}
+			rest := strings.TrimLeft(afterColon, "`'\"(")
+			lowerRest := strings.ToLower(rest)
+			matchesAuthor := false
+			for _, prefix := range []string{"specialist-author", "stewardkit-tailored-specialist-author"} {
+				if strings.HasPrefix(lowerRest, prefix) {
+					if len(lowerRest) == len(prefix) {
+						matchesAuthor = true
+						break
+					}
+					next := lowerRest[len(prefix)]
+					if next == ' ' || next == '\t' || next == '(' || next == ')' || next == '[' || next == '`' || next == '\'' || next == '"' || next == '.' || next == ',' || next == ';' || next == ':' {
+						matchesAuthor = true
+						break
+					}
+				}
+			}
+			if !matchesAuthor {
+				allValid = false
+				return false
+			}
 		}
-	}
-	return foundAny
+		return true
+	})
+	return foundAny && allValid
 }
 
 func isValidSpecialistAuthorPrompt(prompt, resolvedRoot string, cfg *config.Config, opts GuardOptions) bool {
 	if cfg == nil || strings.EqualFold(strings.TrimSpace(cfg.Specialists.TailorMissing), "off") {
 		return false
 	}
-	lowerPrompt := strings.ToLower(prompt)
-	if !strings.Contains(lowerPrompt, "specialist author") && !strings.Contains(lowerPrompt, "specialist-author") {
+	if indexFoldASCII(prompt, "specialist author") < 0 && indexFoldASCII(prompt, "specialist-author") < 0 {
 		return false
 	}
-	hasCommandMarker := strings.Contains(lowerPrompt, "skills tailor-brief") ||
-		strings.Contains(lowerPrompt, "skills validate") ||
-		(strings.Contains(lowerPrompt, "specialist author brief:") &&
-			(strings.Contains(lowerPrompt, "target skill.md path:") || strings.Contains(lowerPrompt, "target skill.md path**:")))
+	hasCommandMarker := indexFoldASCII(prompt, "skills tailor-brief") >= 0 ||
+		indexFoldASCII(prompt, "skills validate") >= 0 ||
+		(indexFoldASCII(prompt, "specialist author brief:") >= 0 &&
+			(indexFoldASCII(prompt, "target skill.md path:") >= 0 || indexFoldASCII(prompt, "target skill.md path**:") >= 0))
 	if !hasCommandMarker {
 		return false
 	}
@@ -3190,25 +3130,14 @@ func discoverRepoSpecialistDomains(resolvedRoot string, cfg *config.Config) []st
 	return domains
 }
 
-func isSubagentBindingEnforced(resolvedRoot string, cfg *config.Config, nonGitGlobal bool) (bool, []string) {
+func isSubagentBindingEnforced(cfg *config.Config, nonGitGlobal bool) bool {
 	if cfg == nil || strings.EqualFold(strings.TrimSpace(cfg.OrchestrationMode), "single-agent") {
-		return false, nil
+		return false
 	}
-	if strings.EqualFold(strings.TrimSpace(cfg.Profile), "light") && !cfg.RequireSpecialistSkills {
-		return false, nil
+	if nonGitGlobal || !cfg.RequireSpecialistSkills {
+		return false
 	}
-	if cfg.Mode != config.ModeProject {
-		if nonGitGlobal || !cfg.RequireSpecialistSkills {
-			return false, nil
-		}
-		return true, nil
-	}
-	repoDomains := discoverRepoSpecialistDomains(resolvedRoot, cfg)
-	isAutoTailor := strings.EqualFold(strings.TrimSpace(cfg.Specialists.TailorMissing), "auto")
-	if !cfg.RequireSpecialistSkills && len(repoDomains) == 0 && !isAutoTailor {
-		return false, nil
-	}
-	return true, repoDomains
+	return true
 }
 
 func formatUnboundSubagentReason(subagentType string, hasSkillRef, hasExistingSkill, hasCitationReq bool, repoDomains []string) string {
@@ -4123,7 +4052,9 @@ func checkPreToolUseSubagentSpawn(
 	taskTexts := extractSubagentTaskStrings(input.ToolInput)
 	workers, workerCapExceeded, promptCapExceeded, rawWorkerPromptBytes := extractNestedSwarmWorkers(input.ToolInput)
 
-	enforced, repoDomains := isSubagentBindingEnforced(resolvedRoot, cfg, nonGitGlobal)
+	enforced := isSubagentBindingEnforced(cfg, nonGitGlobal)
+	var repoDomains []string
+	repoDomainsLoaded := false
 	activeSubagentEval := !strings.EqualFold(strings.TrimSpace(cfg.OrchestrationMode), "single-agent")
 	blockedNewActive := cfg.Mode == config.ModeProject && !nonGitGlobal && resolvedRoot != "" && len(cfg.Bar.BlockedNewGlobs) > 0
 
@@ -4310,10 +4241,12 @@ func checkPreToolUseSubagentSpawn(
 
 			if enforced {
 				hasValidPrimaryAuthor := false
-				for _, lp := range u.labeledPrompts {
-					if !isCompanionTaskKey(lp.key) && isValidSpecialistAuthorPrompt(lp.text, resolver.resolvedRoot, resolver.cfg, resolver.opts) {
-						hasValidPrimaryAuthor = true
-						break
+				if bound.boundDomain == "specialist-author" && len(bound.loadedDomains) == 1 {
+					for _, lp := range u.labeledPrompts {
+						if !isCompanionTaskKey(lp.key) && isValidSpecialistAuthorPrompt(lp.text, resolver.resolvedRoot, resolver.cfg, resolver.opts) {
+							hasValidPrimaryAuthor = true
+							break
+						}
 					}
 				}
 				allValid := len(u.prompts) > 0
@@ -4333,6 +4266,10 @@ func checkPreToolUseSubagentSpawn(
 					}
 				}
 				if !allValid {
+					if !repoDomainsLoaded {
+						repoDomainsLoaded = true
+						repoDomains = discoverRepoSpecialistDomains(resolvedRoot, cfg)
+					}
 					subagentType := ""
 					if len(u.types) > 0 {
 						subagentType = u.types[0]
@@ -4366,7 +4303,7 @@ func checkPreToolUseSubagentSpawn(
 						action: sweepreceipt.AllowActionAll,
 						rule:   "subagent_domain_mismatch",
 						reason: fmt.Sprintf(
-							"subagent specialist domain check limit exceeded: prompt referenced more than %d unique SKILL.md paths; bind exactly one specialist domain per subagent spawn",
+							"subagent specialist domain check limit exceeded: prompt referenced more than %d unique SKILL.md paths or task entries; bind exactly one specialist domain per subagent spawn",
 							maxSubagentSkillPathChecks,
 						),
 					})
@@ -4407,19 +4344,55 @@ func checkPreToolUseSubagentSpawn(
 					maybeCheckArchitectSpec(bound.boundDomain, unitTexts)
 				}
 			} else {
-				// Global Mode or light profile: fail closed on exceeded skill path inspection
-				// budget, otherwise evaluate model floor/advisory when a single specialist domain
-				// is bound.
+				// Non-enforced binding (require_specialist_skills = false): allow unbound prompts
+				// cleanly, fail closed on exceeded skill path inspection budget, preserve Project
+				// Mode non-light explicit-skill subagent_domain_mismatch checks, and evaluate
+				// model floor/advisory + architect spec gates.
+				projectExplicitMismatch := cfg.Mode == config.ModeProject && !strings.EqualFold(strings.TrimSpace(cfg.Profile), "light")
 				if bound.skillCapExceeded {
 					required = append(required, requiredAllowOnce{
 						action: sweepreceipt.AllowActionAll,
 						rule:   "subagent_domain_mismatch",
 						reason: fmt.Sprintf(
-							"subagent specialist domain check limit exceeded: prompt referenced more than %d unique SKILL.md paths; bind exactly one specialist domain per subagent spawn",
+							"subagent specialist domain check limit exceeded: prompt referenced more than %d unique SKILL.md paths or task entries; bind exactly one specialist domain per subagent spawn",
 							maxSubagentSkillPathChecks,
 						),
 					})
+				} else if projectExplicitMismatch && bound.explicitReservedStewardRef {
+					required = append(required, requiredAllowOnce{
+						action: sweepreceipt.AllowActionAll,
+						rule:   "subagent_domain_mismatch",
+						reason: "subagent domain mismatch blocked: bundled workflow skills (skills/steward-*/SKILL.md) cannot be used as specialist bindings; bind a matched specialist SKILL.md via 'stewardkit skills match'",
+					})
+				} else if projectExplicitMismatch && len(bound.loadedDomains) >= 2 {
+					required = append(required, requiredAllowOnce{
+						action: sweepreceipt.AllowActionAll,
+						rule:   "subagent_domain_mismatch",
+						reason: fmt.Sprintf(
+							"subagent domain bundling blocked: prompt binds multiple specialist domains (%s); bind exactly one specialist domain per subagent spawn and delegate other domains separately",
+							strings.Join(prescreens.RedactStringSlice(bound.loadedDomains), ", "),
+						),
+					})
 				} else {
+					if projectExplicitMismatch && bound.boundDomain == "git-workflow" {
+						scanTexts := append(slices.Clone(u.prompts), u.taskTexts...)
+						if mutatingCmds := findSubagentMutatingStewardkitCommands(scanTexts); len(mutatingCmds) > 0 {
+							required = append(required, requiredAllowOnce{
+								action: sweepreceipt.AllowActionAll,
+								rule:   "subagent_domain_mismatch",
+								reason: fmt.Sprintf(
+									"subagent domain mismatch blocked: specialist domain %q cannot run content-mutating stewardkit command(s) (%s); delegate repository content, doc, or ledger mutations to the matched domain specialist (e.g. documentation or backend) before delegating git/PR lifecycle work to git-workflow",
+									prescreens.RedactSecretsInText(bound.boundDomain),
+									strings.Join(prescreens.RedactStringSlice(mutatingCmds), ", "),
+								),
+							})
+						}
+					}
+					if projectExplicitMismatch && bound.boundDomain != "" {
+						if typeMismatch := checkSubagentTypeCompatibility(u.types, bound.boundDomain, cfg); typeMismatch != nil {
+							required = append(required, *typeMismatch)
+						}
+					}
 					floorAllow, floorAdvisory, tel := evaluateSubagentModelFloor(input, resolvedRoot, bound, u.models, effectiveFormat, cfg)
 					if tel != nil {
 						observedSpawns = append(observedSpawns, *tel)
@@ -4446,9 +4419,7 @@ func checkPreToolUseSubagentSpawn(
 	}
 
 	if len(required) == 0 {
-		for _, tel := range observedSpawns {
-			recordObservedSubagentSpawn(ctx, resolvedRoot, cfg, opts, tel)
-		}
+		recordObservedSubagentSpawns(ctx, resolvedRoot, cfg, opts, observedSpawns)
 		if len(advisoryLines) > 0 {
 			return allowGuardDecision(cfg.Mode, event, "", strings.Join(advisoryLines, "\n"), false), nil
 		}
@@ -4456,8 +4427,8 @@ func checkPreToolUseSubagentSpawn(
 	}
 	dec, err := resolveRequiredAllowOnce(ctx, resolvedRoot, effectiveCwd, cfg, event, input, opts, required, "grant")
 	if err == nil && dec != nil && dec.Decision == GuardDecisionAllow {
+		recordObservedSubagentSpawns(ctx, resolvedRoot, cfg, opts, observedSpawns)
 		for _, tel := range observedSpawns {
-			recordObservedSubagentSpawn(ctx, resolvedRoot, cfg, opts, tel)
 			bindingLine := formatVerifiedSpawnBinding(tel)
 			if bindingLine != "" {
 				alreadyPresent := false
@@ -4554,7 +4525,7 @@ func evaluatePostToolUseSubagent(resolvedRoot string, cfg *config.Config, input 
 	if isNonSpawnSwarmCall(input.ToolName, input.ToolInput) {
 		return allowGuardDecision(cfg.Mode, GuardEventPostToolUse, "", "", false)
 	}
-	if enforced, _ := isSubagentBindingEnforced(resolvedRoot, cfg, nonGitGlobal); !enforced {
+	if !isSubagentBindingEnforced(cfg, nonGitGlobal) {
 		return allowGuardDecision(cfg.Mode, GuardEventPostToolUse, "", "", false)
 	}
 	labeledPrompts := extractLabeledStringFields(input.ToolInput, subagentPromptKeys)
@@ -4718,10 +4689,7 @@ func normalizeTargetForExactMatch(rawTarget, resolvedRoot, effectiveCwd, tildeHo
 	} else {
 		candidate = expanded
 	}
-	if canEvalHostSymlinksForPlatform(platform) {
-		return canonicalizeStoreDirForMatch(candidate)
-	}
-	return filepath.Clean(candidate)
+	return canonicalizePathForPlatform(candidate, platform)
 }
 
 func isSimpleRelativeLeaf(raw string) bool {
@@ -5290,19 +5258,28 @@ func evaluateArchitectSpecScope(
 	}
 	hasBoundary := false
 	codeOrConfigCount := 0
+	matchesGlob := func(m *gitutil.BlockedGlobMatcher, p subagentExtractedRepoPath) bool {
+		if m == nil {
+			return false
+		}
+		if matchesBlockedGlobForPlatform(m, p.rel, opts.Platform) {
+			return true
+		}
+		return p.isDir && matchesBlockedGlobForPlatform(m, p.rel+"/"+subagentBlockedNewDirProbeFile, opts.Platform)
+	}
+	secPaths := make([]string, 0, len(paths))
 	for _, p := range paths {
+		if p.isDir {
+			secPaths = append(secPaths, p.rel+"/"+subagentBlockedNewDirProbeFile)
+		} else {
+			secPaths = append(secPaths, p.rel)
+		}
+	}
+	hasAnySecSurface := len(skills.DetectSecuritySurfaces(secPaths, "", "")) > 0
+	for i, p := range paths {
 		display := p.rel
 		if p.isDir {
 			display = p.rel + "/"
-		}
-		matchesGlob := func(m *gitutil.BlockedGlobMatcher) bool {
-			if m == nil {
-				return false
-			}
-			if matchesBlockedGlobForPlatform(m, p.rel, opts.Platform) {
-				return true
-			}
-			return p.isDir && matchesBlockedGlobForPlatform(m, p.rel+"/"+subagentBlockedNewDirProbeFile, opts.Platform)
 		}
 		if !p.isDir && isNonDocCodeOrConfigPath(p.rel) {
 			codeOrConfigCount++
@@ -5315,15 +5292,15 @@ func evaluateArchitectSpecScope(
 					break
 				}
 			}
-			if matchesGlob(blockedMatcher) {
+			if matchesGlob(blockedMatcher, p) {
 				hasBoundary = true
 				addTrigger("blocked_new_glob:" + sanitizeGuardAdvisoryInline(display))
 			}
-			if matchesGlob(ratchetMatcher) {
+			if matchesGlob(ratchetMatcher, p) {
 				hasBoundary = true
 				addTrigger("ratchet_no_growth:" + sanitizeGuardAdvisoryInline(display))
 			}
-			if matchesGlob(secMatcher) {
+			if matchesGlob(secMatcher, p) {
 				hasBoundary = true
 				addTrigger("security_audit_path:" + sanitizeGuardAdvisoryInline(display))
 			}
@@ -5332,11 +5309,7 @@ func evaluateArchitectSpecScope(
 			hasBoundary = true
 			addTrigger("hub_path:" + sanitizeGuardAdvisoryInline(display))
 		}
-		secPath := p.rel
-		if p.isDir {
-			secPath = p.rel + "/" + subagentBlockedNewDirProbeFile
-		}
-		if len(skills.DetectSecuritySurfaces([]string{secPath}, "", "")) > 0 {
+		if hasAnySecSurface && len(skills.DetectSecuritySurfaces([]string{secPaths[i]}, "", "")) > 0 {
 			hasBoundary = true
 			addTrigger("security_surface:" + sanitizeGuardAdvisoryInline(display))
 		}
@@ -5492,16 +5465,67 @@ func checkPreToolUseSubagentMessage(
 	scanTexts = append(scanTexts, prompts...)
 	scanTexts = append(scanTexts, taskTexts...)
 
-	leadConvID := strings.TrimSpace(lookupEnv(opts.Env, "STEWARDKIT_LEAD_CONVERSATION_ID"))
-	convID := strings.TrimSpace(input.ConversationID)
 	isAuthenticatedWorker := strings.TrimSpace(input.AgentType) != "" ||
-		(input.antigravityFormat && leadConvID != "" && convID != "" && convID != leadConvID)
+		(input.antigravityFormat && isAntigravityNonLeadWorker(opts.Env, input.ConversationID, true))
 
 	blockedNewActive := cfg.Mode == config.ModeProject && !nonGitGlobal && resolvedRoot != "" && len(cfg.Bar.BlockedNewGlobs) > 0
 	archActive, archHandoff := isArchitectSpecGateActive(resolvedRoot, cfg, nonGitGlobal)
 
+	// I7B-1 (OD-1 Option A): classify worker replies (authenticated worker, leading
+	// "Loaded skill:" prefix, or verified non-coding SKILL.md domain binding) BEFORE
+	// evaluating either blocked_new_globs or architect_spec_missing so compliant
+	// Antigravity worker replies pass even when STEWARDKIT_LEAD_CONVERSATION_ID is unset.
+	isWorkerReply := isAuthenticatedWorker
+	if !isWorkerReply && len(scanTexts) > 0 {
+		for _, t := range scanTexts {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(t)), "loaded skill:") {
+				isWorkerReply = true
+				break
+			}
+		}
+	}
+	var (
+		archSpecChecked bool
+		archBranch      string
+		archHasSpec     bool
+		archSpecErr     error
+	)
+	if !blockedNewActive && archActive && len(scanTexts) > 0 && !isWorkerReply {
+		archSpecChecked = true
+		archBranch, archHasSpec, archSpecErr = checkArchitectSpecState(resolvedRoot, cfg, opts)
+		if archHasSpec && archSpecErr == nil {
+			return allowGuardDecision(cfg.Mode, event, "", "", false), nil
+		}
+	}
+	if !isWorkerReply && len(scanTexts) > 0 {
+		hasSkillCandidate := false
+		for _, t := range scanTexts {
+			if lastSkillMDSuffixEnd(t) >= 0 {
+				hasSkillCandidate = true
+				break
+			}
+		}
+		if hasSkillCandidate {
+			resolver := newSubagentSkillResolver(resolvedRoot, cfg, opts)
+			bound := resolver.resolveBoundInfo(ctx, prompts, taskTexts)
+			resolver.close()
+			if len(bound.loadedDomains) > 0 {
+				hasCodingDomain := false
+				for _, dom := range bound.loadedDomains {
+					if isArchitectSpecCodingDomain(dom) {
+						hasCodingDomain = true
+						break
+					}
+				}
+				if !hasCodingDomain {
+					isWorkerReply = true
+				}
+			}
+		}
+	}
+
 	var required []requiredAllowOnce
-	if blockedNewActive && !isAuthenticatedWorker {
+	if blockedNewActive && !isWorkerReply {
 		if blockedHits := matchSubagentBlockedNewPaths(scanTexts, resolvedRoot, effectiveCwd, cfg.Bar.BlockedNewGlobs, opts); len(blockedHits) > 0 {
 			required = append(required, requiredAllowOnce{
 				action: sweepreceipt.AllowActionProtectedFile,
@@ -5515,51 +5539,16 @@ func checkPreToolUseSubagentMessage(
 		}
 	}
 
-	if archActive && len(scanTexts) > 0 {
-		skipSpecGate := isAuthenticatedWorker
-		if !skipSpecGate {
-			for _, t := range scanTexts {
-				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(t)), "loaded skill:") {
-					skipSpecGate = true
-					break
-				}
-			}
+	if archActive && len(scanTexts) > 0 && !isWorkerReply {
+		if !archSpecChecked {
+			archBranch, archHasSpec, archSpecErr = checkArchitectSpecState(resolvedRoot, cfg, opts)
 		}
-		if !skipSpecGate {
-			hasSkillCandidate := false
-			for _, t := range scanTexts {
-				if lastSkillMDSuffixEnd(t) >= 0 {
-					hasSkillCandidate = true
-					break
-				}
-			}
-			if hasSkillCandidate {
-				resolver := newSubagentSkillResolver(resolvedRoot, cfg, opts)
-				bound := resolver.resolveBoundInfo(ctx, prompts, taskTexts)
-				resolver.close()
-				if len(bound.loadedDomains) > 0 {
-					hasCodingDomain := false
-					for _, dom := range bound.loadedDomains {
-						if isArchitectSpecCodingDomain(dom) {
-							hasCodingDomain = true
-							break
-						}
-					}
-					if !hasCodingDomain {
-						skipSpecGate = true
-					}
-				}
-			}
-		}
-		if !skipSpecGate {
-			branch, hasSpec, specErr := checkArchitectSpecState(resolvedRoot, cfg, opts)
-			if !hasSpec || specErr != nil {
-				if reqAllow, _ := evaluateArchitectSpecBlockOrAdvisory(
-					branch, specErr, archHandoff, true,
-					scanTexts, resolvedRoot, effectiveCwd, cfg, opts,
-				); reqAllow != nil {
-					required = append(required, *reqAllow)
-				}
+		if !archHasSpec || archSpecErr != nil {
+			if reqAllow, _ := evaluateArchitectSpecBlockOrAdvisory(
+				archBranch, archSpecErr, archHandoff, true,
+				scanTexts, resolvedRoot, effectiveCwd, cfg, opts,
+			); reqAllow != nil {
+				required = append(required, *reqAllow)
 			}
 		}
 	}

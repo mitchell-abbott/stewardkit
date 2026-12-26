@@ -4949,9 +4949,17 @@ func redundantFlag(x int) bool {
 		if rep.SimplifyReport == nil || len(rep.SimplifyReport.ComplexityHotspots) == 0 {
 			t.Errorf("expected complexity hotspots in baseline simplify report: %+v", rep.SimplifyReport)
 		}
-		if rep.SpecialistRouting == nil || len(rep.SpecialistRouting.Domains) != 2 ||
-			rep.SpecialistRouting.Domains[0].Domain != "refactoring" {
-			t.Errorf("expected top-level refactoring+triage routing in baseline simplify: %+v", rep.SpecialistRouting)
+		if rep.SpecialistRouting == nil || len(rep.SpecialistRouting.Domains) < 3 ||
+			rep.SpecialistRouting.Domains[0].Domain != "coordinator" ||
+			rep.SpecialistRouting.Domains[1].Domain != "refactoring" ||
+			rep.SpecialistRouting.Domains[2].Domain != "triage" {
+			t.Errorf("expected top-level coordinator+refactoring+triage routing in baseline simplify: %+v", rep.SpecialistRouting)
+		}
+		// I7B-6: multi-chunk baseline simplify escalates CoordinatorRecommendation (IsBaseline: true).
+		if len(rep.Chunks) > 1 {
+			if rep.SpecialistRouting.CoordinatorRecommendation == nil || rep.SpecialistRouting.CoordinatorRecommendation.Phase != "escalated" {
+				t.Errorf("I7B-6: expected escalated coordinator recommendation for multi-chunk baseline simplify (%d chunks), got %+v", len(rep.Chunks), rep.SpecialistRouting.CoordinatorRecommendation)
+			}
 		}
 		for _, want := range []string{
 			"**Owner Plan Check-In Required**",
@@ -8444,7 +8452,8 @@ func TestSweepPrepRound1OpenFindingsFreezeInlineTierMapAndSingleBaselineHeader(t
 	runGitTest(t, repo, "add", "-A")
 	runGitTest(t, repo, "commit", "-m", "feat: touch app with open finding")
 
-	// 1. Round 1 (PrevSHA == nil) with open finding + Freeze: true escalates coordinator and renders inline tier_map models & Min Floor.
+	// 1. Round 1 (PrevSHA == nil) with open finding + fresh Freeze: true escalates on open findings
+	//    but NOT on "active sweep freeze" (I7B-13 OD-4 Option A); re-running while freeze lockfile exists escalates on freeze.
 	rep, err := PrepareSweep(ctx, repo, SweepOptions{
 		HomeDir:          home,
 		DiskUsageFn:      ampleDisk,
@@ -8466,8 +8475,25 @@ func TestSweepPrepRound1OpenFindingsFreezeInlineTierMapAndSingleBaselineHeader(t
 	if !strings.Contains(rec.Reason, "open findings active") {
 		t.Errorf("CoordinatorRecommendation.Reason = %q, want mention of open findings active", rec.Reason)
 	}
-	if !strings.Contains(rec.Reason, "active sweep freeze") {
-		t.Errorf("CoordinatorRecommendation.Reason = %q, want mention of active sweep freeze", rec.Reason)
+	if strings.Contains(rec.Reason, "active sweep freeze") {
+		t.Errorf("CoordinatorRecommendation.Reason = %q, fresh Round 1 --freeze should NOT report pre-existing active sweep freeze", rec.Reason)
+	}
+	repFrozen, err := PrepareSweep(ctx, repo, SweepOptions{
+		HomeDir:          home,
+		DiskUsageFn:      ampleDisk,
+		SkipChecks:       true,
+		Freeze:           true,
+		CacheDirOverride: cacheDir,
+		Harnesses:        []string{"claude"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareSweep(pre-existing freeze): %v", err)
+	}
+	if repFrozen.SpecialistRouting == nil || repFrozen.SpecialistRouting.CoordinatorRecommendation == nil {
+		t.Fatalf("expected non-nil CoordinatorRecommendation on pre-existing freeze")
+	}
+	if !strings.Contains(repFrozen.SpecialistRouting.CoordinatorRecommendation.Reason, "active sweep freeze") {
+		t.Errorf("pre-existing freeze Reason = %q, want mention of active sweep freeze", repFrozen.SpecialistRouting.CoordinatorRecommendation.Reason)
 	}
 	for _, want := range []string{
 		"- **Configured Coordinator Models (`tier_map`):** `claude`: `c-flag`",
@@ -8785,6 +8811,114 @@ func TestSweepPrepRound1OpenFindingsFreezeInlineTierMapAndSingleBaselineHeader(t
 		}
 		if got := inferSweepRound("abc1234", nil); got != 2 {
 			t.Errorf("inferSweepRound(prevSHA, nil) = %d, want 2", got)
+		}
+		if got := inferSweepRound("abc1234", &findings.FindingsListResult{ClosedCount: 1}); got != 3 {
+			t.Errorf("inferSweepRound(prevSHA, ClosedCount=1) = %d, want 3", got)
+		}
+	})
+
+	t.Run("i7b_14_debugger_routing_team_and_global_chat", func(t *testing.T) {
+		hasDebugger := func(sr *skills.DiffSkillRouting) bool {
+			if sr == nil {
+				return false
+			}
+			for _, d := range sr.Domains {
+				if d.Domain == "debugger" {
+					return true
+				}
+			}
+			return false
+		}
+		makeRepoWithEdit := func(tomlBody string) (string, string, string) {
+			r := t.TempDir()
+			h := t.TempDir()
+			c := t.TempDir()
+			runGitTest(t, r, "init", "-b", "main")
+			runGitTest(t, r, "config", "user.email", "test@example.com")
+			runGitTest(t, r, "config", "user.name", "Test User")
+			if tomlBody != "" {
+				writeFile(t, filepath.Join(r, config.ConfigFilename), tomlBody)
+			}
+			writeFile(t, filepath.Join(r, "docs", "intent.md"), "# Intent\n")
+			writeFile(t, filepath.Join(r, "app.go"), "package app\nfunc One() int { return 1 }\n")
+			runGitTest(t, r, "add", "-A")
+			runGitTest(t, r, "commit", "-m", "init")
+			runGitTest(t, r, "checkout", "-b", "feat/i7b14")
+			writeFile(t, filepath.Join(r, "app.go"), "package app\nfunc One() int { return 2 }\n")
+			runGitTest(t, r, "add", "app.go")
+			runGitTest(t, r, "commit", "-m", "round1")
+			prevRes, perr := gitutil.RunGit(ctx, r, "rev-parse", "HEAD")
+			if perr != nil || prevRes.ExitCode != 0 {
+				t.Fatalf("rev-parse HEAD failed: %v %s", perr, prevRes.Stderr)
+			}
+			prev := strings.TrimSpace(prevRes.Stdout)
+			writeFile(t, filepath.Join(r, "app.go"), "package app\nfunc One() int { return 3 }\n")
+			runGitTest(t, r, "add", "app.go")
+			runGitTest(t, r, "commit", "-m", "round2")
+			return r, h, prev + "::" + c
+		}
+
+		for _, tc := range []struct {
+			name     string
+			tomlBody string
+		}{
+			{
+				name:     "team_empty_findings",
+				tomlBody: "[stewardkit]\nschema_version = 1\nprofile = \"standard\"\norchestration_mode = \"subagents\"\n[stewardkit.docs]\nfindings = \"\"\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n",
+			},
+			{
+				name:     "global_chat",
+				tomlBody: "",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				r, h, pair := makeRepoWithEdit(tc.tomlBody)
+				parts := strings.SplitN(pair, "::", 2)
+				prev, c := parts[0], parts[1]
+				if tc.tomlBody == "" {
+					ucPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: h})
+					if err != nil {
+						t.Fatal(err)
+					}
+					ucOpts := config.DefaultUserConfigInitOptions()
+					ucOpts.StateMode = "chat"
+					orch := "subagents"
+					ucOpts.OrchestrationMode = &orch
+					ucOpts.MinFreeDiskGB = 0.0
+					if _, err := config.WriteUserConfig(ucPath, ucOpts); err != nil {
+						t.Fatal(err)
+					}
+				}
+				rep, err := PrepareSweep(ctx, r, SweepOptions{
+					HomeDir:          h,
+					DiskUsageFn:      ampleDisk,
+					SkipChecks:       true,
+					PrevSHA:          &prev,
+					CacheDirOverride: c,
+					Harnesses:        []string{"claude"},
+				})
+				if err != nil {
+					t.Fatalf("PrepareSweep(%s): %v", tc.name, err)
+				}
+				if !hasDebugger(rep.SpecialistRouting) {
+					t.Errorf("I7B-14 (%s): expected debugger domain in PrepareSweep with prevSHA", tc.name)
+				}
+				writeFile(t, filepath.Join(r, "app.go"), "package app\nfunc One() int { return 4 }\n")
+				pcRep, err := PrepareSweep(ctx, r, SweepOptions{
+					HomeDir:          h,
+					DiskUsageFn:      ampleDisk,
+					SkipChecks:       true,
+					PreCommit:        true,
+					CacheDirOverride: c,
+					Harnesses:        []string{"claude"},
+				})
+				if err != nil {
+					t.Fatalf("PreparePreCommitSweep(%s): %v", tc.name, err)
+				}
+				if !hasDebugger(pcRep.SpecialistRouting) {
+					t.Errorf("I7B-14 (%s): expected debugger domain in pre-commit sweep without active findings ledger", tc.name)
+				}
+			})
 		}
 	})
 

@@ -16,10 +16,10 @@ import (
 const (
 	// Exact byte counts and SHA-256 digests of synced CLAUDE.md/GEMINI.md
 	// and .github/instructions/stewardkit.instructions.md.
-	expectedRulesFileBytes   = 3478
-	expectedRulesFileSHA256  = "6e8afaab6dd62616500df7bf240553fbafa334c92b84bc500a4d1cfaa0111b10"
-	expectedCopilotFileBytes = 3625
-	expectedCopilotSHA256    = "379b5d84710ade5c4a6b8ed1f72feeb8e75147b284d8242b1b63a1c70214fcd8"
+	expectedRulesFileBytes   = 3463
+	expectedRulesFileSHA256  = "89108ce21052b1c2d72f9f8b07389f42ed5a325557ea8a2f34915237d1c112a9"
+	expectedCopilotFileBytes = 3610
+	expectedCopilotSHA256    = "520596d49a9f9a715b31fc81beb6ff57a0ab5731b509b5960f3e7f5b047c922d"
 )
 
 func sha256Hex(s string) string {
@@ -53,7 +53,7 @@ func TestRenderedRulesBlockByteExactParityAndConfigPointers(t *testing.T) {
 		t.Errorf("wrapped rules block SHA-256 = %s, want %s", gotHash, expectedRulesFileSHA256)
 	}
 
-	// Copilot instructions default rendering must match v0.9.0 byte-for-byte.
+	// Copilot instructions default rendering must match expected byte-exact parity.
 	copilotTarget := harnesses.RepoTarget{
 		RelPath:   ".github/instructions/stewardkit.instructions.md",
 		Kind:      harnesses.TargetKindCopilotInstructions,
@@ -126,6 +126,7 @@ func TestRenderedRulesBlockByteExactParityAndConfigPointers(t *testing.T) {
 		"tests.ignore_globs",
 		"steward-simplify",
 		"simplify.auto_sweep",
+		"5. Whole-class sweep:",
 		"enumerate all sibling sinks",
 		"--siblings-checked",
 		"fail-closed on partial fix",

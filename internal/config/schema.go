@@ -1963,6 +1963,7 @@ func (u *UserConfig) FlatItems() []KeyValue {
 		"min_match_score",
 		"ttl_days",
 		"installed_stale_days",
+		"architect_handoff",
 		"model_routing",
 		"coordinator_model_routing",
 		"tier_map",
