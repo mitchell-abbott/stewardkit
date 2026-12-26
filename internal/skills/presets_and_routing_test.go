@@ -1511,7 +1511,7 @@ storage = "cache"
 	}
 }
 
-func TestItem5CoordinatorEscalationSurfacesSubtreesAndStackDeps(t *testing.T) {
+func TestCoordinatorEscalationSurfacesSubtreesAndStackDeps(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)

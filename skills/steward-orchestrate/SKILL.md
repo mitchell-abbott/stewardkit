@@ -52,7 +52,7 @@ Check effective `profile` and `orchestration_mode` (`auto` | `subagents` | `sing
 
 #### Single-Agent Mode & Auto Fallback
 
-- **Never fabricate delegation.** When `orchestration_mode = single-agent` or under `auto` fallback (no subagents available), `require_specialist_skills` and `tailor_missing = "prompt"` pauses do not apply (optional local `SKILL.md` reads or dedicated **Specialist Author** hat + `skills validate` remain allowed). Switch hats sequentially: (1) Architect coherence → (2) Implementer/Tests → (3) Technical Writer docs → (4) Checkpoint + isolated read-only Reviewer (`steward-sweep`, plus dedicated single-agent Security/Performance audit passes when enabled and triggered) + separate Triage (and Round 2+ pre-commit Fix-Verification Triage) → (5) Git delivery & cleanup.
+- **Never fabricate delegation.** When `orchestration_mode = single-agent` or under `auto` fallback (no subagents available), `require_specialist_skills` and `tailor_missing = "prompt"` pauses do not apply (optional local `SKILL.md` reads or dedicated **Specialist Author** hat + `skills validate` remain allowed). Switch hats sequentially: (1) Architect coherence → (2) Implementer/Tests → (3) Documentation docs → (4) Checkpoint + isolated read-only Reviewer (`steward-sweep`, plus dedicated single-agent Security/Performance audit passes when enabled and triggered) + separate Triage (and Round 2+ pre-commit Fix-Verification Triage) → (5) Git delivery & cleanup.
 
 ### 2. Canonical Unmanaged Repo Rules
 

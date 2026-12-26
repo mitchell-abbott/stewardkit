@@ -458,7 +458,7 @@ func TestExtractDocumentedConfigKeys_NestedTierMapSubtables(t *testing.T) {
 	}
 }
 
-func TestCheckDocsParity_Item5InventoryCounts(t *testing.T) {
+func TestCheckDocsParity_SpecialistRoutingInventoryCounts(t *testing.T) {
 	t.Parallel()
 
 	localKeys, err := collectLocalAllowlistKeys()

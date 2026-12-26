@@ -4592,7 +4592,7 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 			// both emit backtick + single-quoted occurrences in RenderTailorBrief and pass cleanly.
 			spaceRepoTOML := minimalProjectTOML + "\n[stewardkit.specialists]\nstorage = \"repo\"\ntailor_missing = \"auto\"\n"
 			spaceBase := t.TempDir()
-			spaceRepoDir := filepath.Join(spaceBase, "Mac Extension", "repo")
+			spaceRepoDir := filepath.Join(spaceBase, "My Workspace", "repo")
 			if err := os.MkdirAll(spaceRepoDir, 0o755); err != nil {
 				t.Fatalf("mkdir spaceRepoDir: %v", err)
 			}
@@ -5233,7 +5233,7 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 		}
 
 		// Scenario 5: space-containing repo path whose Pass-4 tail exists inside repo as symlink or broken file.
-		spacedRepo := filepath.Join(base, "Mac Extension", "repo")
+		spacedRepo := filepath.Join(base, "My Workspace", "repo")
 		spacedHome := filepath.Join(base, "spaced-home")
 		spacedEnv := testEnv(spacedHome)
 		writeTestFile(t, filepath.Join(spacedRepo, ".stewardkit.toml"), strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1)+"\n[stewardkit.specialists]\nstorage = \"repo\"\ntailor_missing = \"auto\"\narchitect_handoff = \"off\"\n", 0o644)
@@ -5250,7 +5250,7 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 		}), spacedOpts); derr != nil || dec.Decision != GuardDecisionAllow {
 			t.Errorf("R6-1 scenario 5 positive control (no tail) = (%+v, %v), want allow", dec, derr)
 		}
-		tailPath := filepath.Join(spacedRepo, "Extension", "repo", ".stewardkit", "specialists", "backend", "SKILL.md")
+		tailPath := filepath.Join(spacedRepo, "Workspace", "repo", ".stewardkit", "specialists", "backend", "SKILL.md")
 		writeTestFile(t, tailPath, "---\nname: broken\ntailored: true\nrecommended_model_tier: gpt-99\n---\n# stub\n", 0o644)
 		if dec, derr := EvaluateGuard(ctx, spacedRepo, mustJSON(t, GuardInput{
 			ToolName:  "Agent",
