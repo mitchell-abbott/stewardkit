@@ -87,11 +87,11 @@ func (e *SkillsError) Unwrap() error {
 }
 
 func newSkillsError(format string, args ...any) error {
-	return &SkillsError{Msg: fmt.Sprintf(format, args...)}
+	return &SkillsError{Msg: prescreens.RedactSecretsInText(fmt.Sprintf(format, args...))}
 }
 
 func wrapSkillsError(err error, format string, args ...any) error {
-	return &SkillsError{Msg: fmt.Sprintf(format, args...), Err: err}
+	return &SkillsError{Msg: prescreens.RedactSecretsInText(fmt.Sprintf(format, args...)), Err: err}
 }
 
 // DiscoveredSkill represents a single specialist (or managed) skill discovered on disk.

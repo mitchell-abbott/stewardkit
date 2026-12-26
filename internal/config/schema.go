@@ -399,11 +399,11 @@ func (e *ConfigError) Unwrap() error {
 }
 
 func newConfigError(format string, args ...any) error {
-	return &ConfigError{Msg: fmt.Sprintf(format, args...)}
+	return &ConfigError{Msg: prescreens.RedactSecretsInText(fmt.Sprintf(format, args...))}
 }
 
 func wrapConfigError(err error, format string, args ...any) error {
-	return &ConfigError{Msg: fmt.Sprintf(format, args...), Err: err}
+	return &ConfigError{Msg: prescreens.RedactSecretsInText(fmt.Sprintf(format, args...)), Err: err}
 }
 
 // GitConfig represents [stewardkit.git].

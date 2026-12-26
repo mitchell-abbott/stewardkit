@@ -1307,10 +1307,9 @@ func (r *subagentSkillResolver) resolveBoundInfo(
 		}
 		remainingBytes -= len(text)
 
-		if isValidSpecialistAuthorPrompt(text, r.resolvedRoot, r.cfg, r.opts) {
+		if authorPaths, validAuthor, authorCapped := matchSpecialistAuthorPrompt(r.rootHandle, text, r.resolvedRoot, r.cfg, r.opts); validAuthor {
 			loadedSet["specialist-author"] = true
-			authorPaths, _, capped := resolveValidatedSpecialistAuthorPaths(text, r.resolvedRoot, r.cfg, r.opts)
-			if capped {
+			if authorCapped {
 				skillCapExceeded = true
 			}
 			cappedAux := auxTaskTexts
@@ -3100,6 +3099,7 @@ func loadedSkillClausesAllBindSpecialistAuthor(prompt, homeDir string) bool {
 }
 
 func resolveValidatedSpecialistAuthorPaths(
+	rootHandle *os.Root,
 	prompt, resolvedRoot string,
 	cfg *config.Config,
 	opts GuardOptions,
@@ -3107,6 +3107,27 @@ func resolveValidatedSpecialistAuthorPaths(
 	spans, capped := extractSubagentSkillPathSpansCapped(prompt)
 	if capped || (len(spans.fromDelim) == 0 && len(spans.pass4) == 0) {
 		return nil, false, capped
+	}
+	var (
+		lazyRoot      *os.Root
+		lazyRootTried bool
+	)
+	defer func() {
+		if lazyRoot != nil {
+			_ = lazyRoot.Close()
+		}
+	}()
+	getRootHandle := func() *os.Root {
+		if rootHandle != nil {
+			return rootHandle
+		}
+		if !lazyRootTried && resolvedRoot != "" {
+			lazyRootTried = true
+			if opened, err := fsutil.OpenVerifiedDirRoot(resolvedRoot); err == nil {
+				lazyRoot = opened
+			}
+		}
+		return lazyRoot
 	}
 	isRepoStorage := cfg != nil && cfg.Mode == config.ModeProject && strings.EqualFold(strings.TrimSpace(cfg.Specialists.Storage), "repo")
 	hasValidTarget := false
@@ -3129,6 +3150,13 @@ func resolveValidatedSpecialistAuthorPaths(
 		isAuthorSkill := isSpecialistAuthorSkillPath(raw, opts.HomeDir)
 		if !isTarget && !isAuthorSkill {
 			return false, false
+		}
+		if !isTarget && isAuthorSkill {
+			f, _, _, openErr := openRegularNonSymlinkSkill(getRootHandle(), raw, resolvedRoot, opts)
+			if openErr != nil {
+				return false, false
+			}
+			_ = f.Close()
 		}
 		if isTarget {
 			hasValidTarget = true
@@ -3194,24 +3222,38 @@ func resolveValidatedSpecialistAuthorPaths(
 	return effectivePaths, true, false
 }
 
-func isValidSpecialistAuthorPrompt(prompt, resolvedRoot string, cfg *config.Config, opts GuardOptions) bool {
+func matchSpecialistAuthorPrompt(
+	rootHandle *os.Root,
+	prompt, resolvedRoot string,
+	cfg *config.Config,
+	opts GuardOptions,
+) (effectivePaths []string, valid bool, capped bool) {
 	if cfg == nil || strings.EqualFold(strings.TrimSpace(cfg.Specialists.TailorMissing), "off") {
-		return false
+		return nil, false, false
 	}
 	if indexFoldASCII(prompt, "specialist author") < 0 && indexFoldASCII(prompt, "specialist-author") < 0 {
-		return false
+		return nil, false, false
 	}
 	hasCommandMarker := indexFoldASCII(prompt, "skills tailor-brief") >= 0 ||
 		indexFoldASCII(prompt, "skills validate") >= 0 ||
 		(indexFoldASCII(prompt, "specialist author brief:") >= 0 &&
 			(indexFoldASCII(prompt, "target skill.md path:") >= 0 || indexFoldASCII(prompt, "target skill.md path**:") >= 0))
 	if !hasCommandMarker {
-		return false
+		return nil, false, false
 	}
 	if indexFoldASCII(prompt, "loaded skill:") >= 0 && !loadedSkillClausesAllBindSpecialistAuthor(prompt, opts.HomeDir) {
-		return false
+		return nil, false, false
 	}
-	_, valid, _ := resolveValidatedSpecialistAuthorPaths(prompt, resolvedRoot, cfg, opts)
+	return resolveValidatedSpecialistAuthorPaths(rootHandle, prompt, resolvedRoot, cfg, opts)
+}
+
+func isValidSpecialistAuthorPrompt(
+	rootHandle *os.Root,
+	prompt, resolvedRoot string,
+	cfg *config.Config,
+	opts GuardOptions,
+) bool {
+	_, valid, _ := matchSpecialistAuthorPrompt(rootHandle, prompt, resolvedRoot, cfg, opts)
 	return valid
 }
 
@@ -3310,7 +3352,7 @@ func validateSingleSubagentPrompt(
 	prompt string,
 	resolver *subagentSkillResolver,
 ) (ok, hasSkillRef, hasExistingSkill, hasCitationReq bool) {
-	if isValidSpecialistAuthorPrompt(prompt, resolver.resolvedRoot, resolver.cfg, resolver.opts) {
+	if isValidSpecialistAuthorPrompt(resolver.rootHandle, prompt, resolver.resolvedRoot, resolver.cfg, resolver.opts) {
 		return true, true, true, true
 	}
 	skillPaths := extractSubagentSkillPaths(prompt)
@@ -4395,7 +4437,7 @@ func checkPreToolUseSubagentSpawn(
 				hasValidPrimaryAuthor := false
 				if bound.boundDomain == "specialist-author" && len(bound.loadedDomains) == 1 {
 					for _, lp := range u.labeledPrompts {
-						if !isCompanionTaskKey(lp.key) && isValidSpecialistAuthorPrompt(lp.text, resolver.resolvedRoot, resolver.cfg, resolver.opts) {
+						if !isCompanionTaskKey(lp.key) && isValidSpecialistAuthorPrompt(resolver.rootHandle, lp.text, resolver.resolvedRoot, resolver.cfg, resolver.opts) {
 							hasValidPrimaryAuthor = true
 							break
 						}
@@ -4712,15 +4754,16 @@ func evaluatePostToolUseSubagent(resolvedRoot string, cfg *config.Config, input 
 	if totalEvalPrompts > 0 && totalEvalPrompts <= maxSubagentSkillPathChecks {
 		allAuthoring := true
 		for _, unit := range evalUnits {
+			validAuthor := make([]bool, len(unit))
 			hasValidPrimaryAuthor := false
-			for _, lp := range unit {
-				if !isCompanionTaskKey(lp.key) && isValidSpecialistAuthorPrompt(lp.text, resolvedRoot, cfg, opts) {
+			for i, lp := range unit {
+				validAuthor[i] = isValidSpecialistAuthorPrompt(nil, lp.text, resolvedRoot, cfg, opts)
+				if validAuthor[i] && !isCompanionTaskKey(lp.key) {
 					hasValidPrimaryAuthor = true
-					break
 				}
 			}
-			for _, lp := range unit {
-				if isValidSpecialistAuthorPrompt(lp.text, resolvedRoot, cfg, opts) {
+			for i, lp := range unit {
+				if validAuthor[i] {
 					continue
 				}
 				if hasValidPrimaryAuthor && isCompanionTaskKey(lp.key) && isBenignSpecialistAuthorCompanionTask(lp.text) {

@@ -751,6 +751,85 @@ profile = "strict"
 			}
 		}
 	})
+
+	t.Run("R5_SEC_2_UserAndProjectConfigErrorsRedactSecrets", func(t *testing.T) {
+		secretTok := "ghp_" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+		assertRedactedCfgErr := func(label string, err error) {
+			t.Helper()
+			if err == nil {
+				t.Fatalf("R5-SEC-2 %s: expected *ConfigError, got nil", label)
+			}
+			var cfgErr *config.ConfigError
+			if !errors.As(err, &cfgErr) {
+				t.Fatalf("R5-SEC-2 %s: expected *ConfigError, got %T (%v)", label, err, err)
+			}
+			if strings.Contains(err.Error(), secretTok) {
+				t.Fatalf("R5-SEC-2 %s: error leaked raw secret token: %q", label, err.Error())
+			}
+		}
+
+		// 1. User config path is a directory containing secret.
+		dirHome := filepath.Join(t.TempDir(), "u-"+secretTok)
+		ucDirPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: dirHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(ucDirPath, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, err = config.LoadUserConfig(config.ResolveOptions{HomeDir: dirHome})
+		assertRedactedCfgErr("user_config_dir", err)
+
+		// 2. Invalid TOML under secret-containing user config path.
+		badUserHome := filepath.Join(t.TempDir(), "badu-"+secretTok)
+		badUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: badUserHome})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(badUCPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(badUCPath, []byte("[stewardkit\nbroken = true\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err = config.LoadUserConfig(config.ResolveOptions{HomeDir: badUserHome})
+		assertRedactedCfgErr("user_config_invalid_toml", err)
+
+		// 3. Invalid TOML under secret-containing project config path via ResolveWithSources.
+		badProj := filepath.Join(t.TempDir(), "proj-"+secretTok)
+		if err := os.MkdirAll(badProj, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(badProj, config.ConfigFilename), []byte("[stewardkit\nbroken = true\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err = config.ResolveWithSources(ctx, badProj, config.LoadOptions{HomeDir: t.TempDir()})
+		assertRedactedCfgErr("project_config_invalid_toml", err)
+
+		// 4. Cyclic/broken symlink user config on POSIX.
+		if runtime.GOOS != "windows" {
+			cycHome := filepath.Join(t.TempDir(), "cyc-"+secretTok)
+			cycUCPath, err := config.UserConfigPath(config.ResolveOptions{HomeDir: cycHome})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Dir(cycUCPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			other := filepath.Join(filepath.Dir(cycUCPath), "other-"+secretTok)
+			if err := os.Symlink(other, cycUCPath); err != nil {
+				t.Skipf("os.Symlink unavailable: %v", err)
+			}
+			if err := os.Symlink(cycUCPath, other); err != nil {
+				t.Fatal(err)
+			}
+			_, err = config.LoadUserConfig(config.ResolveOptions{HomeDir: cycHome})
+			assertRedactedCfgErr("user_config_cyclic_symlink", err)
+			if !errors.Is(err, fsutil.ErrSymlinkLoop) {
+				t.Fatalf("R5-SEC-2 cyclic symlink lost errors.Is(fsutil.ErrSymlinkLoop): %v", err)
+			}
+		}
+	})
 }
 
 type namedStringCase struct {

@@ -1290,6 +1290,29 @@ func TestMatchSkillsFromDiffEndToEndAndAuditToggles(t *testing.T) {
 			_, err = CollectTailorChangedFiles(ctx, loopA, nil, "main", true)
 			assertRedactedErr("CollectTailorChangedFiles/cyclic_repo", err)
 		}
+
+		// R5-3: Invalid --base ref redacts embedded secret across MatchSkillsFromDiff and CollectTailorChangedFiles.
+		gitRepo := filepath.Join(tmp, "r5-3-git")
+		initGitRepo(t, gitRepo)
+		if err := os.WriteFile(filepath.Join(gitRepo, "README.md"), []byte("# R5-3\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runGitCmd(t, gitRepo, "add", "README.md")
+		runGitCmd(t, gitRepo, "commit", "-m", "init")
+		badBase := "refs/heads/bad.." + secretTok
+		_, _, _, err := MatchSkillsFromDiff(ctx, gitRepo, MatchFromDiffOptions{BaseRef: String(badBase), HomeDir: t.TempDir()})
+		assertRedactedErr("MatchSkillsFromDiff/invalid_base_ref", err)
+		_, err = CollectTailorChangedFiles(ctx, gitRepo, nil, badBase, true)
+		assertRedactedErr("CollectTailorChangedFiles/invalid_base_ref", err)
+
+		// R5-3: Direct *SkillsError constructors redact Msg while preserving errors.Is/Unwrap.
+		directErr := newSkillsError("raw token %s", secretTok)
+		assertRedactedErr("newSkillsError", directErr)
+		wrappedErr := wrapSkillsError(os.ErrPermission, "wrapped %s", secretTok)
+		assertRedactedErr("wrapSkillsError", wrappedErr)
+		if !errors.Is(wrappedErr, os.ErrPermission) {
+			t.Fatalf("R5-3 wrapSkillsError lost errors.Is(os.ErrPermission): %v", wrappedErr)
+		}
 	})
 }
 

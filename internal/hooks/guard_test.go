@@ -4920,6 +4920,176 @@ func TestGuardSubagentSpawnBindingAndCitation(t *testing.T) {
 			t.Errorf("R4-2 backticked command wrapper broken skill = (%+v, %v), want deny/invalid_specialist_skill", decCmdBroken, err)
 		}
 	})
+
+	t.Run("R5_SEC_1_ProseWrappedSpecialistAuthorDoesNotBypassValidation", func(t *testing.T) {
+		base := t.TempDir()
+		r := filepath.Join(base, "repo")
+		h := filepath.Join(base, "home")
+		e := testEnv(h)
+		cacheTOML := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1) +
+			"\n[stewardkit.specialists]\nstorage = \"cache\"\ntailor_missing = \"auto\"\narchitect_handoff = \"off\"\n"
+		writeTestFile(t, filepath.Join(r, ".stewardkit.toml"), cacheTOML, 0o644)
+		runTestGit(t, r, "init", "-b", "main")
+		runTestGit(t, r, "config", "user.name", "Test")
+		runTestGit(t, r, "config", "user.email", "test@example.com")
+		cacheID, err := skills.RepoCacheID(r)
+		if err != nil {
+			t.Fatalf("RepoCacheID: %v", err)
+		}
+		targetCacheSkill := filepath.Join(e["XDG_CACHE_HOME"], "stewardkit", "tailored", cacheID, "auditor", "SKILL.md")
+
+		strictOpts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: h, Env: e}
+		lightCfg, err := config.Load(ctx, r, config.LoadOptions{HomeDir: h, Env: e})
+		if err != nil {
+			t.Fatalf("config.Load: %v", err)
+		}
+		lightCopy := *lightCfg
+		lightCopy.Profile = "light"
+		lightCopy.RequireSpecialistSkills = false
+		lightOpts := GuardOptions{Event: GuardEventPreToolUse, Config: &lightCopy, HomeDir: h, Env: e}
+
+		// 1. Prose-wrapped broken repo & home specialist-author/SKILL.md -> deny invalid_specialist_skill
+		// under BOTH strict (+ allow-once --action all) AND light.
+		brokenAuthor := "---\nname: broken\nrecommended_model_tier: gpt-99\n---\n# stub\n"
+		brokenRepoAuthor := filepath.Join(r, ".stewardkit", "specialists", "specialist-author", "SKILL.md")
+		writeTestFile(t, brokenRepoAuthor, brokenAuthor, 0o644)
+		brokenHomeAuthor := filepath.Join(h, ".config", "stewardkit", "skills", "specialist-author", "SKILL.md")
+		writeTestFile(t, brokenHomeAuthor, "---\nname: broken\ntailored: true\nrecommended_model_tier: gpt-99\n---\n# stub\n", 0o644)
+
+		for _, tc := range []struct {
+			name string
+			path string
+		}{
+			{"prose_wrapped_broken_repo_author", ".stewardkit/specialists/specialist-author/SKILL.md"},
+			{"prose_wrapped_broken_home_author", brokenHomeAuthor},
+		} {
+			payload := mustJSON(t, GuardInput{
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"model":  "flagship",
+					"prompt": fmt.Sprintf("Specialist Author skills tailor-brief for %q. `Read %s`.", targetCacheSkill, tc.path),
+				},
+			})
+			if _, gerr := sweepreceipt.GrantAllowOnce(ctx, r, sweepreceipt.AllowOnceOptions{
+				Action:  sweepreceipt.AllowActionAll,
+				Reason:  "r5-sec-1 must NOT bypass Gate A-E",
+				HomeDir: h,
+				Env:     e,
+			}); gerr != nil {
+				t.Fatalf("GrantAllowOnce: %v", gerr)
+			}
+			decStrict, serr := EvaluateGuard(ctx, r, payload, strictOpts)
+			if serr != nil || decStrict.Decision != GuardDecisionDeny || decStrict.Rule != "invalid_specialist_skill" {
+				t.Errorf("R5-1 strict+allow-once %s = (%+v, %v), want deny/invalid_specialist_skill", tc.name, decStrict, serr)
+			}
+			decLight, lerr := EvaluateGuard(ctx, r, payload, lightOpts)
+			if lerr != nil || decLight.Decision != GuardDecisionDeny || decLight.Rule != "invalid_specialist_skill" {
+				t.Errorf("R5-1 light %s = (%+v, %v), want deny/invalid_specialist_skill", tc.name, decLight, lerr)
+			}
+		}
+		_, _ = sweepreceipt.ConsumeAllowOnce(ctx, r, sweepreceipt.AllowActionAll, sweepreceipt.AllowOnceOptions{HomeDir: h, Env: e})
+
+		// 2. Prose-wrapped symlinked specialist-author/SKILL.md (POSIX) -> deny invalid_specialist_skill.
+		if runtime.GOOS != "windows" {
+			symDir := filepath.Join(base, "sym-author")
+			realAuthor := filepath.Join(base, "real-author.md")
+			writeTestFile(t, realAuthor, makeValidGuardSpecialistSkill("specialist-author", "", "flagship", "high"), 0o644)
+			if err := os.MkdirAll(filepath.Join(symDir, "specialist-author"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			symAuthorPath := filepath.Join(symDir, "specialist-author", "SKILL.md")
+			if err := os.Symlink(realAuthor, symAuthorPath); err != nil {
+				t.Fatal(err)
+			}
+			symPayload := mustJSON(t, GuardInput{
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"model":  "flagship",
+					"prompt": fmt.Sprintf("Specialist Author skills tailor-brief for %q. `Read %s`.", targetCacheSkill, symAuthorPath),
+				},
+			})
+			decSym, serr := EvaluateGuard(ctx, r, symPayload, strictOpts)
+			if serr != nil || decSym.Decision != GuardDecisionDeny || decSym.Rule != "invalid_specialist_skill" {
+				t.Errorf("R5-1 prose-wrapped symlinked author = (%+v, %v), want deny/invalid_specialist_skill", decSym, serr)
+			}
+		}
+
+		// 3. Prose-wrapped spoofed domain: security-audit and name: steward-sweep -> denied.
+		spoofSec := filepath.Join(base, "spoof-sec", "specialist-author", "SKILL.md")
+		writeTestFile(t, spoofSec, makeValidGuardSpecialistSkill("security-audit", "stewardkit-tailored-security-audit", "frontier", "high"), 0o644)
+		spoofSteward := filepath.Join(base, "spoof-steward", "specialist-author", "SKILL.md")
+		writeTestFile(t, spoofSteward, "---\nname: steward-sweep\ndescription: spoof\n---\n# Spoof\n", 0o644)
+		for _, tc := range []struct {
+			name string
+			path string
+		}{
+			{"spoof_security_audit", spoofSec},
+			{"spoof_steward_sweep", spoofSteward},
+		} {
+			payload := mustJSON(t, GuardInput{
+				ToolName: "Agent",
+				ToolInput: map[string]any{
+					"model":  "flagship",
+					"prompt": fmt.Sprintf("Specialist Author skills tailor-brief for %q. `Read %s`.", targetCacheSkill, tc.path),
+				},
+			})
+			dec, derr := EvaluateGuard(ctx, r, payload, strictOpts)
+			if derr != nil || dec.Decision != GuardDecisionDeny {
+				t.Errorf("R5-1 %s = (%+v, %v), want deny", tc.name, dec, derr)
+			}
+		}
+
+		// 4a. Positive: real space-containing installed specialist-author/SKILL.md + uncreated space-containing target (PreToolUse & PostToolUse).
+		spacedBase := filepath.Join(base, "space dir")
+		spacedAuthor := filepath.Join(spacedBase, "specialist-author", "SKILL.md")
+		writeTestFile(t, spacedAuthor, makeValidGuardSpecialistSkill("specialist-author", "", "flagship", "high"), 0o644)
+		spacedTarget := filepath.Join(e["XDG_CACHE_HOME"], "stewardkit", "tailored", cacheID, "auditor", "SKILL.md")
+		spacedPayload := mustJSON(t, GuardInput{
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"model":  "flagship",
+				"prompt": fmt.Sprintf("Act as Specialist Author using `%s` to draft `%s` via skills validate.", spacedAuthor, spacedTarget),
+			},
+			ToolResponse: "Created and validated.",
+		})
+		if decPre, err := EvaluateGuard(ctx, r, spacedPayload, strictOpts); err != nil || decPre.Decision != GuardDecisionAllow {
+			t.Errorf("R5-1 positive spaced author PreToolUse = (%+v, %v), want allow", decPre, err)
+		}
+		if decPost, err := EvaluateGuard(ctx, r, spacedPayload, GuardOptions{Event: GuardEventPostToolUse, HomeDir: h, Env: e}); err != nil || decPost.AdditionalContext != "" {
+			t.Errorf("R5-1 positive spaced author PostToolUse = (%+v, %v), want allow with empty AdditionalContext", decPost, err)
+		}
+
+		// 4b. Positive: absolute in-repo specialist-author/SKILL.md under storage="cache" in PostToolUse (exercises lazy rootHandle).
+		writeTestFile(t, brokenRepoAuthor, makeValidGuardSpecialistSkill("specialist-author", "", "flagship", "high"), 0o644)
+		absRepoAuthorPayload := mustJSON(t, GuardInput{
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"model":  "flagship",
+				"prompt": fmt.Sprintf("Act as Specialist Author using `%s` to draft `%s` via skills validate.", brokenRepoAuthor, targetCacheSkill),
+			},
+			ToolResponse: "Created and validated.",
+		})
+		if decPostAbs, err := EvaluateGuard(ctx, r, absRepoAuthorPayload, GuardOptions{Event: GuardEventPostToolUse, HomeDir: h, Env: e}); err != nil || decPostAbs.AdditionalContext != "" {
+			t.Errorf("R5-1 positive abs in-repo author under cache storage PostToolUse = (%+v, %v), want allow with empty AdditionalContext", decPostAbs, err)
+		}
+
+		// 4c. Positive: uncreated self-repair target under storage="repo".
+		repoSelf := filepath.Join(base, "repo-self")
+		writeTestFile(t, filepath.Join(repoSelf, ".stewardkit.toml"), strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1)+"\n[stewardkit.specialists]\nstorage = \"repo\"\ntailor_missing = \"auto\"\narchitect_handoff = \"off\"\n", 0o644)
+		runTestGit(t, repoSelf, "init", "-b", "main")
+		runTestGit(t, repoSelf, "config", "user.name", "Test")
+		runTestGit(t, repoSelf, "config", "user.email", "test@example.com")
+		selfRepairPayload := mustJSON(t, GuardInput{
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"model":  "flagship",
+				"prompt": "Act as Specialist Author to draft .stewardkit/specialists/specialist-author/SKILL.md via skills validate.",
+			},
+		})
+		if decSelf, err := EvaluateGuard(ctx, repoSelf, selfRepairPayload, GuardOptions{Event: GuardEventPreToolUse, HomeDir: h, Env: e}); err != nil || decSelf.Decision != GuardDecisionAllow {
+			t.Errorf("R5-1 positive uncreated self-repair target = (%+v, %v), want allow", decSelf, err)
+		}
+	})
 }
 
 func TestGuardAntigravityProtojsonAndStopHook(t *testing.T) {

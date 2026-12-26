@@ -768,23 +768,23 @@ func loadUserConfigWithDiagnostics(opts ResolveOptions) (*UserConfig, []string, 
 	}
 
 	if _, err := fsutil.ResolvePathStrictCycles(resolvedFile); err != nil {
-		return nil, nil, wrapConfigError(err, "unable to resolve user config %s: %v", ucFile, err)
+		return nil, nil, wrapConfigError(err, "unable to resolve user config %s: %s", prescreens.RedactSecretsInText(ucFile), prescreens.RedactSecretsInText(err.Error()))
 	}
 	resolved, err := filepath.EvalSymlinks(resolvedFile)
 	if err != nil {
-		return nil, nil, wrapConfigError(err, "unable to resolve user config %s: %v", ucFile, err)
+		return nil, nil, wrapConfigError(err, "unable to resolve user config %s: %s", prescreens.RedactSecretsInText(ucFile), prescreens.RedactSecretsInText(err.Error()))
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
-		return nil, nil, wrapConfigError(err, "unable to resolve user config %s: %v", ucFile, err)
+		return nil, nil, wrapConfigError(err, "unable to resolve user config %s: %s", prescreens.RedactSecretsInText(ucFile), prescreens.RedactSecretsInText(err.Error()))
 	}
 	if !info.Mode().IsRegular() {
-		return nil, nil, newConfigError("user config path must be a regular file: %s", ucFile)
+		return nil, nil, newConfigError("user config path must be a regular file: %s", prescreens.RedactSecretsInText(ucFile))
 	}
 
 	rawText, err := fsutil.ReadRegularUTF8Bounded(resolved, MaxConfigBytes)
 	if err != nil {
-		return nil, nil, wrapConfigError(err, "unable to read %s: %v", ucFile, err)
+		return nil, nil, wrapConfigError(err, "unable to read %s: %s", prescreens.RedactSecretsInText(ucFile), prescreens.RedactSecretsInText(err.Error()))
 	}
 
 	uc, err := parseUserConfigTOML(rawText, ucFile)

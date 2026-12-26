@@ -1970,11 +1970,11 @@ func MatchSkillsFromDiff(
 	}
 	gitToplevel, err := fsutil.ResolvePathStrictCycles(toplevelStr)
 	if err != nil {
-		return nil, DiffSkillRouting{}, nil, wrapSkillsError(err, "unable to resolve git worktree for %s: %v", root, err)
+		return nil, DiffSkillRouting{}, nil, wrapSkillsError(err, "unable to resolve git worktree for %s: %s", prescreens.RedactSecretsInText(root), prescreens.RedactSecretsInText(err.Error()))
 	}
 	relSub, err := filepath.Rel(gitToplevel, root)
 	if err != nil || relSub == ".." || strings.HasPrefix(relSub, ".."+string(os.PathSeparator)) {
-		return nil, DiffSkillRouting{}, nil, newSkillsError("unable to resolve git worktree for %s", root)
+		return nil, DiffSkillRouting{}, nil, newSkillsError("unable to resolve git worktree for %s", prescreens.RedactSecretsInText(root))
 	}
 	repoSubpath := ""
 	if relSub != "." {
@@ -1988,7 +1988,7 @@ func MatchSkillsFromDiff(
 		effectiveBase = *opts.BaseRef
 	}
 	if err := gitutil.ValidateGitRef(effectiveBase); err != nil {
-		return nil, DiffSkillRouting{}, nil, wrapSkillsError(err, "invalid base ref %q: %v", prescreens.RedactSecretsInText(effectiveBase), err)
+		return nil, DiffSkillRouting{}, nil, wrapSkillsError(err, "invalid base ref %q: %s", prescreens.RedactSecretsInText(effectiveBase), prescreens.RedactSecretsInText(err.Error()))
 	}
 
 	headRes, err := gitutil.RunGit(ctx, gitToplevel, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
@@ -2295,7 +2295,7 @@ func CollectTailorChangedFiles(
 	}
 	if explicitBase {
 		if err := gitutil.ValidateGitRef(effectiveBase); err != nil {
-			return nil, wrapSkillsError(err, "invalid base ref %q: %v", prescreens.RedactSecretsInText(effectiveBase), err)
+			return nil, wrapSkillsError(err, "invalid base ref %q: %s", prescreens.RedactSecretsInText(effectiveBase), prescreens.RedactSecretsInText(err.Error()))
 		}
 	}
 
