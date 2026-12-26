@@ -1916,4 +1916,143 @@ func TestArchitectSpecRound2Regressions(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("I7F_4_non_bullet_col0_label_with_col0_bullets", func(t *testing.T) {
+		t.Parallel()
+		repoRoot, _, _ := makeSpecTestRepo(t)
+		cfg, err := config.DefaultConfigForProfile("strict")
+		if err != nil {
+			t.Fatalf("DefaultConfigForProfile: %v", err)
+		}
+		minTier, minEffort := skills.DomainMinFloor("architect")
+
+		// 1. Open Decisions / Unvetted Dependencies: col-0 non-bullet + col-0 bullets (-, *, +), with & without blank line.
+		for _, tc := range []struct {
+			name        string
+			hbExtra     string
+			wantOpen    bool
+			wantCheckin bool
+		}{
+			{
+				name:        "open_decisions_col0_dash_no_blank",
+				hbExtra:     "**Open Decisions / Unvetted Dependencies:**\n- Adopt unvetted dep X\n\n- Trailing unrelated bullet\n",
+				wantOpen:    true,
+				wantCheckin: true,
+			},
+			{
+				name:        "open_decisions_col0_star_with_blank",
+				hbExtra:     "**Open Decisions / Unvetted Dependencies:**\n\n* Confirm API retention policy\n",
+				wantOpen:    true,
+				wantCheckin: true,
+			},
+			{
+				name:        "open_decisions_col0_plus_with_leading_none",
+				hbExtra:     "**Open Decisions / Unvetted Dependencies:**\n\n+ None\n+ Adopt dep Y\n",
+				wantOpen:    true,
+				wantCheckin: true,
+			},
+			{
+				name:        "open_decisions_col0_blank_then_none",
+				hbExtra:     "**Open Decisions / Unvetted Dependencies:**\n\n- None\n",
+				wantOpen:    false,
+				wantCheckin: false,
+			},
+			{
+				name:        "open_decisions_blank_then_code_fence_stops",
+				hbExtra:     "**Open Decisions / Unvetted Dependencies:**\n\n```\n- Fake decision inside code fence\n```\n",
+				wantOpen:    false,
+				wantCheckin: false,
+			},
+			{
+				name:        "open_decisions_blank_then_non_bullet_paragraph_stops",
+				hbExtra:     "**Open Decisions / Unvetted Dependencies:**\n\n  Indented paragraph is not a bullet\n",
+				wantOpen:    false,
+				wantCheckin: false,
+			},
+			{
+				name:        "open_decisions_blank_then_subsequent_label_preserved",
+				hbExtra:     "**New packages / subsystems:**\n\n**Open Decisions / Unvetted Dependencies:**\n- Need owner sign-off\n",
+				wantOpen:    true,
+				wantCheckin: true,
+			},
+			{
+				name:        "bullet_label_sibling_isolation_preserved_T2_3",
+				hbExtra:     "  - Open Decisions / Unvetted Dependencies:\n  - Sibling unrelated item\n",
+				wantOpen:    false,
+				wantCheckin: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				md := "## Component & File Map\n- Edit `internal/mdutil/mdutil.go`\n- New packages / subsystems: None\n\n" +
+					"## Interface & Invariant Contracts\n- Stable.\n\n" +
+					"## Statechart & Failure Modes\n- Stateless — N/A.\n\n" +
+					"## Sibling-Sink Inventory\n- Single file.\n\n" +
+					"## Hard-Blocker & Trust-Boundary Check\n- All Hard Blockers pass.\n" +
+					tc.hbExtra + "\n" +
+					"## Work Slices & Test Matrix\n- Run `go test ./...`.\n"
+				res, verr := ValidateArchitectSpec(repoRoot, cfg, md, ValidateSpecOptions{ModelTier: minTier, Effort: minEffort})
+				if verr != nil || !res.OK {
+					t.Fatalf("ValidateArchitectSpec failed: res=%+v err=%v", res, verr)
+				}
+				if res.HasOpenDecisions != tc.wantOpen {
+					t.Errorf("HasOpenDecisions = %v, want %v (reasons=%v)", res.HasOpenDecisions, tc.wantOpen, res.OwnerCheckinReasons)
+				}
+				if res.OwnerCheckinRequired != tc.wantCheckin {
+					t.Errorf("OwnerCheckinRequired = %v, want %v (reasons=%v)", res.OwnerCheckinRequired, tc.wantCheckin, res.OwnerCheckinReasons)
+				}
+			})
+		}
+
+		// 2. New packages / subsystems: col-0 non-bullet label + col-0 bullet (without and with blank line) vs. - None.
+		for _, tc := range []struct {
+			name        string
+			compExtra   string
+			wantCheckin bool
+		}{
+			{
+				name:        "new_packages_col0_no_blank",
+				compExtra:   "**New packages / subsystems:**\n- `internal/newpkg`\n",
+				wantCheckin: true,
+			},
+			{
+				name:        "new_packages_col0_with_blank",
+				compExtra:   "**New packages / subsystems:**\n\n- `pkg/billing`\n",
+				wantCheckin: true,
+			},
+			{
+				name:        "new_packages_col0_with_blank_none",
+				compExtra:   "**New packages / subsystems:**\n\n- None\n",
+				wantCheckin: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				md := validArchitectSpecMarkdown("- Edit `internal/mdutil/mdutil.go`\n"+tc.compExtra, "")
+				res, verr := ValidateArchitectSpec(repoRoot, cfg, md, ValidateSpecOptions{ModelTier: minTier, Effort: minEffort})
+				if verr != nil || !res.OK {
+					t.Fatalf("ValidateArchitectSpec failed: res=%+v err=%v", res, verr)
+				}
+				if res.OwnerCheckinRequired != tc.wantCheckin {
+					t.Errorf("OwnerCheckinRequired = %v, want %v (reasons=%v)", res.OwnerCheckinRequired, tc.wantCheckin, res.OwnerCheckinReasons)
+				}
+			})
+		}
+
+		// 3. Linear O(N) stress near 64 KiB cap.
+		var sb strings.Builder
+		sb.WriteString("## Hard-Blocker & Trust-Boundary Check\n")
+		for range 500 {
+			sb.WriteString("**Open Decisions / Unvetted Dependencies:**\n\n")
+		}
+		sb.WriteString("- Final item\n")
+		start := time.Now()
+		got, found := extractLabeledSectionValue(sb.String(), "open decisions / unvetted dependencies")
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("extractLabeledSectionValue stress took %v (> 2s)", elapsed)
+		}
+		if !found || got != "Final item" {
+			t.Fatalf("stress extractLabeledSectionValue = (%q, %v), want (\"Final item\", true)", got, found)
+		}
+	})
 }

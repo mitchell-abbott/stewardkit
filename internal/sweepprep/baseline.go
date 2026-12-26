@@ -892,6 +892,7 @@ func runBaselineSimplifyPhase(
 	routingCache *skills.RoutingCache,
 	opts BaselineOptions,
 	isMultiChunk bool,
+	overallSecurityRequired bool,
 ) (baselineSimplifyResult, error) {
 	if !opts.Simplify {
 		return baselineSimplifyResult{}, nil
@@ -923,7 +924,11 @@ func runBaselineSimplifyPhase(
 			opts.Now,
 			routingCache,
 			filterHarnesses,
-			skills.CoordinatorEscalationSignals{IsBaseline: isMultiChunk},
+			skills.CoordinatorEscalationSignals{
+				IsBaseline:            isMultiChunk,
+				SecurityAuditRequired: overallSecurityRequired,
+				StrictProfile:         cfg.Profile == "strict",
+			},
 		)
 		if err != nil {
 			return baselineSimplifyResult{}, err
@@ -1037,7 +1042,11 @@ func PrepareBaselineSweep(ctx context.Context, repoRoot string, opts BaselineOpt
 		return nil, err
 	}
 
-	simp, err := runBaselineSimplifyPhase(root, cfg, caseInsensitive, validatedBaseRef, skillsHome, filterHarnesses, inventory, liveCtx, enriched.routingCache, opts, len(rawChunks) > 1)
+	simp, err := runBaselineSimplifyPhase(
+		root, cfg, caseInsensitive, validatedBaseRef, skillsHome, filterHarnesses,
+		inventory, liveCtx, enriched.routingCache, opts,
+		len(rawChunks) > 1, enriched.overallSecurityRequired,
+	)
 	if err != nil {
 		return nil, err
 	}

@@ -9448,6 +9448,112 @@ func TestPrepareBaselineSweepSingleVsMultiChunkEscalation(t *testing.T) {
 			t.Errorf("multi-chunk baseline Reason = %q, want mention of multi-chunk --baseline sweep", rec.Reason)
 		}
 	})
+
+	t.Run("I7F_1_strict_security_sensitive_baseline_simplify_escalation", func(t *testing.T) {
+		const secReason = "security-sensitive scope under strict profile or kept security findings"
+		const multiReason = "multi-chunk --baseline sweep"
+
+		setupBaselineRepo := func(t *testing.T, profile string, files map[string]string) (string, string, string) {
+			t.Helper()
+			home := t.TempDir()
+			repo := t.TempDir()
+			cacheDir := t.TempDir()
+			runGitTest(t, repo, "init", "-b", "main")
+			runGitTest(t, repo, "config", "user.email", "test@example.com")
+			runGitTest(t, repo, "config", "user.name", "Test User")
+			tomlBody := fmt.Sprintf("[stewardkit]\nschema_version = 1\nprofile = %q\norchestration_mode = \"auto\"\n\n[stewardkit.git]\ndefault_branch = \"main\"\n\n[stewardkit.bar]\nrequire_tests_doc_parity = false\n\n[stewardkit.hygiene]\nmin_free_disk_gb = 0.0\n", profile)
+			writeFile(t, filepath.Join(repo, ".stewardkit.toml"), tomlBody)
+			for rel, body := range files {
+				writeFile(t, filepath.Join(repo, rel), body)
+			}
+			runGitTest(t, repo, "add", "-A")
+			runGitTest(t, repo, "commit", "-m", "init")
+			return home, repo, cacheDir
+		}
+
+		// 1. Single-chunk strict security-sensitive --baseline --simplify escalates on security reason (NOT multi-chunk).
+		home, repo, cacheDir := setupBaselineRepo(t, "strict", map[string]string{
+			"auth.go": "package main\n\nfunc VerifyToken(tok string) bool { return tok != \"\" }\n",
+		})
+		repStrictSingle, err := PrepareBaselineSweep(ctx, repo, BaselineOptions{
+			HomeDir:          home,
+			CacheDirOverride: cacheDir,
+			SkipChecks:       true,
+			Simplify:         true,
+			DiskUsageFn:      ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareBaselineSweep(strict single simplify): %v", err)
+		}
+		if len(repStrictSingle.Chunks) != 1 {
+			t.Fatalf("strict single len(Chunks) = %d, want 1", len(repStrictSingle.Chunks))
+		}
+		if !repStrictSingle.SecurityAuditRequired {
+			t.Fatalf("expected SecurityAuditRequired = true for auth.go")
+		}
+		topRec := repStrictSingle.SpecialistRouting.CoordinatorRecommendation
+		chunkRec := repStrictSingle.Chunks[0].SpecialistRouting.CoordinatorRecommendation
+		if topRec == nil || chunkRec == nil {
+			t.Fatalf("expected non-nil top and chunk CoordinatorRecommendation")
+		}
+		if topRec.Phase != "escalated" || chunkRec.Phase != "escalated" {
+			t.Errorf("strict single phase mismatch: top=%q chunk=%q, want escalated", topRec.Phase, chunkRec.Phase)
+		}
+		if !strings.Contains(topRec.Reason, secReason) {
+			t.Errorf("strict single top Reason = %q, want %q", topRec.Reason, secReason)
+		}
+		if strings.Contains(topRec.Reason, multiReason) {
+			t.Errorf("strict single top Reason = %q, should not mention %q", topRec.Reason, multiReason)
+		}
+		if !strings.Contains(repStrictSingle.BundleMarkdown, secReason) {
+			t.Errorf("strict single BundleMarkdown missing %q", secReason)
+		}
+
+		// 2. Multi-chunk strict security-sensitive --baseline --simplify preserves BOTH security and multi-chunk reasons.
+		home2, repo2, cacheDir2 := setupBaselineRepo(t, "strict", map[string]string{
+			"pkg/auth/login.go":   "package auth\n\nfunc VerifyLogin(tok string) bool { return tok != \"\" }\n",
+			"pkg/plain/worker.go": "package plain\n\nfunc Work() int { return 1 }\n",
+		})
+		repStrictMulti, err := PrepareBaselineSweep(ctx, repo2, BaselineOptions{
+			HomeDir:          home2,
+			CacheDirOverride: cacheDir2,
+			SkipChecks:       true,
+			Simplify:         true,
+			DiskUsageFn:      ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareBaselineSweep(strict multi simplify): %v", err)
+		}
+		if len(repStrictMulti.Chunks) < 2 {
+			t.Fatalf("strict multi len(Chunks) = %d, want >= 2", len(repStrictMulti.Chunks))
+		}
+		multiRec := repStrictMulti.SpecialistRouting.CoordinatorRecommendation
+		if multiRec == nil || multiRec.Phase != "escalated" {
+			t.Fatalf("strict multi expected escalated CoordinatorRecommendation, got %+v", multiRec)
+		}
+		if !strings.Contains(multiRec.Reason, secReason) || !strings.Contains(multiRec.Reason, multiReason) {
+			t.Errorf("strict multi Reason = %q, want both %q and %q", multiRec.Reason, secReason, multiReason)
+		}
+
+		// 3. Single-chunk standard security-sensitive --baseline --simplify stays routine.
+		home3, repo3, cacheDir3 := setupBaselineRepo(t, "standard", map[string]string{
+			"auth.go": "package main\n\nfunc VerifyToken(tok string) bool { return tok != \"\" }\n",
+		})
+		repStdSingle, err := PrepareBaselineSweep(ctx, repo3, BaselineOptions{
+			HomeDir:          home3,
+			CacheDirOverride: cacheDir3,
+			SkipChecks:       true,
+			Simplify:         true,
+			DiskUsageFn:      ampleDisk,
+		})
+		if err != nil {
+			t.Fatalf("PrepareBaselineSweep(standard single simplify): %v", err)
+		}
+		stdRec := repStdSingle.SpecialistRouting.CoordinatorRecommendation
+		if stdRec == nil || stdRec.Phase != "routine" {
+			t.Errorf("standard single expected routine CoordinatorRecommendation, got %+v", stdRec)
+		}
+	})
 }
 
 func makeValidArchitectSpecMarkdown(extraBody string) string {

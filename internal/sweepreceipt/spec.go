@@ -1238,6 +1238,12 @@ func leadingIndentCols(line string) int {
 	return cols
 }
 
+func isListBullet(trimmed string) bool {
+	return len(trimmed) >= 2 &&
+		(trimmed[0] == '-' || trimmed[0] == '*' || trimmed[0] == '+') &&
+		(trimmed[1] == ' ' || trimmed[1] == '\t')
+}
+
 // extractLabeledSectionValue searches sectionBody (after stripping HTML
 // comments outside code via goldmark AST and skipping fenced/indented code
 // blocks via goldmark ParseGFM) for all lines matching labelLower followed by
@@ -1262,8 +1268,9 @@ func extractLabeledSectionValue(sectionBody, labelLower string) (string, bool) {
 			continue
 		}
 		// Strip leading Markdown list bullet (`- `, `* `, `+ `).
+		labelIsBullet := isListBullet(trimmed)
 		stripped := trimmed
-		if len(stripped) >= 2 && (stripped[0] == '-' || stripped[0] == '*' || stripped[0] == '+') && (stripped[1] == ' ' || stripped[1] == '\t') {
+		if labelIsBullet {
 			stripped = strings.TrimSpace(stripped[2:])
 		}
 		// Remove emphasis markers (`**`, `__`, `` ` ``) for label matching.
@@ -1287,24 +1294,42 @@ func extractLabeledSectionValue(sectionBody, labelLower string) (string, bool) {
 
 		val := rest
 		if val == "" {
-			// Collect strictly more-indented sub-bullets in O(N) by advancing i.
+			// Collect following list items in O(N) by advancing i.
+			// Bullet labels keep strict subIndent > labelIndent (preserving T2_3 sibling isolation);
+			// non-bullet labels also collect following bullets at subIndent >= labelIndent and tolerate
+			// leading blank lines before the first bullet.
 			labelIndent := leadingIndentCols(rawLine)
 			var allSub []string
 			var nonNoneSub []string
+			sawLeadingBlank := false
 			j := i + 1
 			for ; j < len(lines); j++ {
 				if j < len(codeMask) && codeMask[j] {
 					break
 				}
 				subLine := lines[j]
-				if strings.TrimSpace(subLine) == "" {
-					break
-				}
-				if leadingIndentCols(subLine) <= labelIndent {
-					break
-				}
 				subTrim := strings.TrimSpace(subLine)
-				if len(subTrim) >= 2 && (subTrim[0] == '-' || subTrim[0] == '*' || subTrim[0] == '+') && (subTrim[1] == ' ' || subTrim[1] == '\t') {
+				if subTrim == "" {
+					if !labelIsBullet && len(allSub) == 0 {
+						sawLeadingBlank = true
+						continue
+					}
+					break
+				}
+				subIndent := leadingIndentCols(subLine)
+				subIsBullet := isListBullet(subTrim)
+				if labelIsBullet {
+					if subIndent <= labelIndent {
+						break
+					}
+				} else if subIsBullet {
+					if subIndent < labelIndent {
+						break
+					}
+				} else if sawLeadingBlank || subIndent <= labelIndent {
+					break
+				}
+				if subIsBullet {
 					subTrim = strings.TrimSpace(subTrim[2:])
 				}
 				if subTrim != "" {

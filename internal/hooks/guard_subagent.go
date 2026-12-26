@@ -117,10 +117,12 @@ var (
 		".env", ".pem", ".key", ".conf", ".cfg", ".ini", ".lock",
 	}
 
-	subagentPromptKeys = []string{"prompt", "Prompt", "task", "Task", "message", "Message", "brief", "Brief"}
-	subagentTypeKeys   = []string{"subagent_type", "SubagentType", "type_name", "TypeName", "Role", "role", "name", "Name", "SubagentName", "subagent_name", "AgentName", "agent_name"}
-	subagentModelKeys  = []string{"model", "Model", "model_id", "modelId"}
-	swarmActionKeys    = []string{"action", "Action"}
+	subagentPromptKeys      = []string{"prompt", "Prompt", "task", "Task", "message", "Message", "brief", "Brief"}
+	subagentRuntimeTypeKeys = []string{"subagent_type", "SubagentType", "type_name", "TypeName", "SubagentName", "subagent_name"}
+	subagentLabelKeys       = []string{"Role", "role", "name", "Name", "AgentName", "agent_name"}
+	subagentTypeKeys        = []string{"subagent_type", "SubagentType", "type_name", "TypeName", "Role", "role", "name", "Name", "SubagentName", "subagent_name", "AgentName", "agent_name"}
+	subagentModelKeys       = []string{"model", "Model", "model_id", "modelId"}
+	swarmActionKeys         = []string{"action", "Action"}
 
 	stewardkitValueFlags = map[string]bool{
 		"-C":                               true,
@@ -1460,6 +1462,7 @@ type swarmWorkerSpec struct {
 	taskTexts      []string
 	models         []string
 	types          []string
+	runtimeTypes   []string
 }
 
 func extractNestedSwarmWorkers(toolInput map[string]any) (workers []swarmWorkerSpec, workerCapExceeded bool, promptCapExceeded bool, rawPromptBytes int) {
@@ -1517,6 +1520,7 @@ func extractNestedSwarmWorkers(toolInput map[string]any) (workers []swarmWorkerS
 			}
 			w.models = extractAllStringFields(m, subagentModelKeys)
 			w.types = extractAllStringFields(m, subagentTypeKeys)
+			w.runtimeTypes = extractAllStringFields(m, subagentRuntimeTypeKeys)
 			out = append(out, w)
 		}
 	}
@@ -4478,9 +4482,11 @@ func checkPreToolUseSubagentSpawn(
 			labeledPrompts []labeledPrompt
 			taskTexts      []string
 			types          []string
+			runtimeTypes   []string
 			models         []string
 		}
 		topTypes := extractAllStringFields(input.ToolInput, subagentTypeKeys)
+		topRuntimeTypes := extractAllStringFields(input.ToolInput, subagentRuntimeTypeKeys)
 		topModels := extractAllStringFields(input.ToolInput, subagentModelKeys)
 		var units []subagentEvalUnit
 		if len(workers) == 0 {
@@ -4489,6 +4495,7 @@ func checkPreToolUseSubagentSpawn(
 				labeledPrompts: labeledPrompts,
 				taskTexts:      taskTexts,
 				types:          topTypes,
+				runtimeTypes:   topRuntimeTypes,
 				models:         topModels,
 			}}
 		} else {
@@ -4498,6 +4505,7 @@ func checkPreToolUseSubagentSpawn(
 					labeledPrompts: labeledPrompts,
 					taskTexts:      taskTexts,
 					types:          topTypes,
+					runtimeTypes:   topRuntimeTypes,
 					models:         topModels,
 				})
 			}
@@ -4505,6 +4513,10 @@ func checkPreToolUseSubagentSpawn(
 				wTypes := w.types
 				if len(wTypes) == 0 {
 					wTypes = topTypes
+				}
+				wRuntimeTypes := w.runtimeTypes
+				if len(wRuntimeTypes) == 0 {
+					wRuntimeTypes = topRuntimeTypes
 				}
 				wModels := w.models
 				if len(wModels) == 0 {
@@ -4515,6 +4527,7 @@ func checkPreToolUseSubagentSpawn(
 					labeledPrompts: w.labeledPrompts,
 					taskTexts:      w.taskTexts,
 					types:          wTypes,
+					runtimeTypes:   wRuntimeTypes,
 					models:         wModels,
 				})
 			}
@@ -4633,7 +4646,7 @@ func checkPreToolUseSubagentSpawn(
 					} else {
 						appendAdvisory(floorAdvisory)
 					}
-					if isArchitectSpecCodingDomain(bound.boundDomain) {
+					if isArchitectSpecCodingDomain(bound.boundDomain) && !isReadOnlyRuntimeSubagentType(u.runtimeTypes) {
 						unitTexts := append(slices.Clone(u.prompts), u.taskTexts...)
 						maybeCheckArchitectSpec(architectSpecEvalCodingSpawn, unitTexts)
 					}
@@ -4697,7 +4710,7 @@ func checkPreToolUseSubagentSpawn(
 					} else {
 						appendAdvisory(floorAdvisory)
 					}
-					if mode, ok := classifyNonEnforcedSubagentArchitectSpecMode(bound.loadedDomains, u.types); ok {
+					if mode, ok := classifyNonEnforcedSubagentArchitectSpecMode(bound.loadedDomains, u.types, u.runtimeTypes); ok {
 						unitTexts := append(slices.Clone(u.prompts), u.taskTexts...)
 						maybeCheckArchitectSpec(mode, unitTexts)
 					}
@@ -5686,7 +5699,27 @@ const (
 	architectSpecEvalMessage
 )
 
-func classifyNonEnforcedSubagentArchitectSpecMode(loadedDomains, subagentTypes []string) (architectSpecEvalMode, bool) {
+func isReadOnlyRuntimeSubagentType(runtimeTypes []string) bool {
+	seen := false
+	for _, rt := range runtimeTypes {
+		norm := strings.ToLower(strings.TrimSpace(rt))
+		if norm == "" {
+			continue
+		}
+		seen = true
+		if norm != "research" && norm != "explore" {
+			return false
+		}
+	}
+	return seen
+}
+
+func classifyNonEnforcedSubagentArchitectSpecMode(
+	loadedDomains, subagentTypes, runtimeTypes []string,
+) (architectSpecEvalMode, bool) {
+	if isReadOnlyRuntimeSubagentType(runtimeTypes) {
+		return 0, false
+	}
 	if len(loadedDomains) >= 1 {
 		for _, dom := range loadedDomains {
 			if isArchitectSpecCodingDomain(dom) {
@@ -5695,18 +5728,30 @@ func classifyNonEnforcedSubagentArchitectSpecMode(loadedDomains, subagentTypes [
 		}
 		return 0, false
 	}
-	// Pass 1: fail-closed coding-first classification across subagentTypes.
+	// Pass 1: fail-closed coding-first classification across ALL subagentTypes (runtime + label).
 	for _, st := range subagentTypes {
 		if isArchitectSpecCodingDomain(st) {
 			return architectSpecEvalCodingSpawn, true
 		}
 	}
-	// Pass 2: skip known non-coding read-only/meta subagent types and non-coding canonical domains.
-	for _, st := range subagentTypes {
-		norm := strings.ToLower(strings.TrimSpace(st))
-		if norm == "explore" || norm == "plan" || norm == "research" || (skills.IsCanonicalDomain(norm) && !isArchitectSpecCodingDomain(norm)) {
-			return 0, false
+	// Pass 2: skip non-coding runtime types ONLY when runtimeTypes has >= 1 non-empty entry
+	// AND every non-empty entry is explore/plan/research or a non-coding canonical domain.
+	seenRuntime := false
+	allNonCodingRuntime := true
+	for _, rt := range runtimeTypes {
+		norm := strings.ToLower(strings.TrimSpace(rt))
+		if norm == "" {
+			continue
 		}
+		seenRuntime = true
+		if norm != "explore" && norm != "plan" && norm != "research" &&
+			!(skills.IsCanonicalDomain(norm) && !isArchitectSpecCodingDomain(norm)) {
+			allNonCodingRuntime = false
+			break
+		}
+	}
+	if seenRuntime && allNonCodingRuntime {
+		return 0, false
 	}
 	return architectSpecEvalGenericSpawn, true
 }

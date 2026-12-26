@@ -42,6 +42,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 | `D-5` | Dropped | — | Dropped | RM-1 — Dropped: Duplicate/subset of CR-6, consolidated into T-10 and T-11. (Dec 25, 2026, 1:16 AM CST) |
 | `R8-D1` | Dropped | — | Dropped | Candidate duplicate inline sanitizer consolidation — Dropped: Fails Rule-of-Three (<3 sites): only 2 inline sanitizers across distinct packages (internal/sweepprep vs internal/sweepreceipt). (Dec 25, 2026, 2:27 PM CST) |
 | `R8-3` | Dropped | — | Dropped | Out-of-bar constant-factor micro-optimization (~1-2us on empty paths, zero O(N^2)/I/O/unbounded allocation); avoids needless churn on guard_subagent.go (touched in R6 and R8). (Dec 25, 2026, 11:35 PM CST) |
+| `I7F-5` | Dropped | — | Dropped | Out-of-bar false positive: compact-reminder is an informational workflow reminder honoring explicit owner opt-in to architect_handoff in light profile (matching docs/configuration.md:1342 and docs/how-it-works.md:437 while stewardkit spec save and sweep-prep remain usable in light). (Dec 26, 2026, 12:11 AM CST) |
 
 ## Completed Branches
 

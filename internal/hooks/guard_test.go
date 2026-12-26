@@ -14655,4 +14655,280 @@ architect_handoff = "auto"
 			}
 		})
 	})
+
+	t.Run("I7F_2_RuntimeVsLabelSubagentTypeAndReadOnlyPreSpecExploration", func(t *testing.T) {
+		nowFn := func() time.Time { return time.Date(2026, 12, 26, 6, 12, 0, 0, time.UTC) }
+		setupRepo := func(t *testing.T, profile string) (string, string, map[string]string, GuardOptions) {
+			t.Helper()
+			tomlCfg := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "`+profile+`"`, 1) +
+				"\n[stewardkit.specialists]\narchitect_handoff = \"auto\"\n"
+			r, h, e := initTestGitRepo(t, tomlCfg)
+			writeTestFile(t, filepath.Join(r, ".stewardkit", "specialists", "backend", "SKILL.md"),
+				makeValidGuardSpecialistSkill("backend", "stewardkit-tailored-backend", "standard", "medium"), 0o644)
+			runTestGit(t, r, "checkout", "-b", "feat/i7f-2-runtime-type")
+			return r, h, e, GuardOptions{
+				Event:   GuardEventPreToolUse,
+				Format:  HookFormatClaude,
+				HomeDir: h,
+				Env:     e,
+				Now:     nowFn,
+			}
+		}
+		boundBackend := "Read .stewardkit/specialists/backend/SKILL.md and cite Loaded skill: stewardkit-tailored-backend (.stewardkit/specialists/backend/SKILL.md) [tailored]. "
+
+		t.Run("strict_enforced_readonly_runtime_and_label_spoof", func(t *testing.T) {
+			r, _, _, gOpts := setupRepo(t, "strict")
+			cases := []struct {
+				name      string
+				toolName  string
+				toolInput map[string]any
+				wantDec   string
+				wantRule  string
+			}{
+				{
+					name:     "runtime_research_bound_backend_allowed",
+					toolName: "invoke_subagent",
+					toolInput: map[string]any{
+						"TypeName": "research",
+						"model":    "standard",
+						"Prompt":   boundBackend + "Inspect internal/app/run.go and internal/app/util.go.",
+					},
+					wantDec: GuardDecisionAllow,
+				},
+				{
+					name:     "runtime_explore_bound_backend_allowed",
+					toolName: "Agent",
+					toolInput: map[string]any{
+						"subagent_type": "Explore",
+						"model":         "standard",
+						"prompt":        boundBackend + "Inspect internal/app/run.go and internal/app/util.go.",
+					},
+					wantDec: GuardDecisionAllow,
+				},
+				{
+					name:     "runtime_self_label_research_denied",
+					toolName: "invoke_subagent",
+					toolInput: map[string]any{
+						"TypeName": "self",
+						"Role":     "research",
+						"model":    "standard",
+						"Prompt":   boundBackend + "Update internal/app/run.go and internal/app/util.go.",
+					},
+					wantDec:  GuardDecisionDeny,
+					wantRule: "architect_spec_missing",
+				},
+				{
+					name:     "swarm_label_only_research_denied",
+					toolName: "swarm",
+					toolInput: map[string]any{
+						"action": "add",
+						"name":   "research",
+						"model":  "standard",
+						"brief":  boundBackend + "Update internal/app/run.go and internal/app/util.go.",
+					},
+					wantDec:  GuardDecisionDeny,
+					wantRule: "architect_spec_missing",
+				},
+				{
+					name:     "mixed_runtime_backend_and_research_denied",
+					toolName: "Agent",
+					toolInput: map[string]any{
+						"subagent_type": "backend",
+						"TypeName":      "research",
+						"model":         "standard",
+						"prompt":        boundBackend + "Update internal/app/run.go and internal/app/util.go.",
+					},
+					wantDec:  GuardDecisionDeny,
+					wantRule: "architect_spec_missing",
+				},
+				{
+					name:     "mixed_runtime_general_purpose_and_research_denied",
+					toolName: "Agent",
+					toolInput: map[string]any{
+						"subagent_type": "general-purpose",
+						"TypeName":      "research",
+						"model":         "standard",
+						"prompt":        boundBackend + "Update internal/app/run.go and internal/app/util.go.",
+					},
+					wantDec:  GuardDecisionDeny,
+					wantRule: "architect_spec_missing",
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					dec, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+						Cwd:       r,
+						ToolName:  tc.toolName,
+						ToolInput: tc.toolInput,
+					}), gOpts)
+					if err != nil {
+						t.Fatalf("EvaluateGuard: %v", err)
+					}
+					if dec.Decision != tc.wantDec {
+						t.Fatalf("decision = %q (rule=%q reason=%q), want %q", dec.Decision, dec.Rule, dec.Reason, tc.wantDec)
+					}
+					if tc.wantRule != "" && dec.Rule != tc.wantRule {
+						t.Fatalf("rule = %q, want %q", dec.Rule, tc.wantRule)
+					}
+				})
+			}
+		})
+
+		t.Run("standard_non_enforced_runtime_vs_label_and_workers", func(t *testing.T) {
+			r, _, _, gOpts := setupRepo(t, "standard")
+			cases := []struct {
+				name       string
+				toolName   string
+				toolInput  map[string]any
+				wantDec    string
+				wantRule   string
+				wantSilent bool
+			}{
+				{
+					name:     "explore_bound_backend_allowed",
+					toolName: "Agent",
+					toolInput: map[string]any{
+						"subagent_type": "Explore",
+						"prompt":        boundBackend + "Inspect internal/app/run.go and internal/app/util.go.",
+					},
+					wantDec: GuardDecisionAllow,
+				},
+				{
+					name:     "unbound_label_only_research_denied",
+					toolName: "Agent",
+					toolInput: map[string]any{
+						"name":   "research",
+						"prompt": "Update internal/app/run.go and internal/app/util.go.",
+					},
+					wantDec:  GuardDecisionDeny,
+					wantRule: "architect_spec_missing",
+				},
+				{
+					name:     "unbound_general_purpose_label_research_denied",
+					toolName: "Agent",
+					toolInput: map[string]any{
+						"subagent_type": "general-purpose",
+						"name":          "research",
+						"prompt":        "Update internal/app/run.go and internal/app/util.go.",
+					},
+					wantDec:  GuardDecisionDeny,
+					wantRule: "architect_spec_missing",
+				},
+				{
+					name:     "mixed_runtime_backend_and_research_denied",
+					toolName: "Agent",
+					toolInput: map[string]any{
+						"subagent_type": "backend",
+						"TypeName":      "research",
+						"prompt":        "Update internal/app/run.go and internal/app/util.go.",
+					},
+					wantDec:  GuardDecisionDeny,
+					wantRule: "architect_spec_missing",
+				},
+				{
+					name:     "mixed_runtime_general_purpose_and_research_denied",
+					toolName: "Agent",
+					toolInput: map[string]any{
+						"subagent_type": "general-purpose",
+						"TypeName":      "research",
+						"prompt":        "Update internal/app/run.go and internal/app/util.go.",
+					},
+					wantDec:  GuardDecisionDeny,
+					wantRule: "architect_spec_missing",
+				},
+				{
+					name:     "plan_bound_backend_denied",
+					toolName: "Agent",
+					toolInput: map[string]any{
+						"subagent_type": "Plan",
+						"prompt":        boundBackend + "Update internal/app/run.go and internal/app/util.go.",
+					},
+					wantDec:  GuardDecisionDeny,
+					wantRule: "architect_spec_missing",
+				},
+				{
+					name:     "plan_unbound_allowed",
+					toolName: "Agent",
+					toolInput: map[string]any{
+						"subagent_type": "Plan",
+						"prompt":        "Review internal/app/run.go and internal/app/util.go.",
+					},
+					wantDec:    GuardDecisionAllow,
+					wantSilent: true,
+				},
+				{
+					name:     "nested_workers_isolated_runtime_types",
+					toolName: "swarm",
+					toolInput: map[string]any{
+						"action": "add",
+						"workers": []any{
+							map[string]any{
+								"subagent_type": "Explore",
+								"prompt":        "Inspect internal/app/run.go and internal/app/util.go.",
+							},
+							map[string]any{
+								"name":   "research",
+								"prompt": "Update internal/app/run.go and internal/app/util.go.",
+							},
+						},
+					},
+					wantDec:  GuardDecisionDeny,
+					wantRule: "architect_spec_missing",
+				},
+				{
+					name:     "nested_workers_inherit_top_runtime_explore_allowed",
+					toolName: "swarm",
+					toolInput: map[string]any{
+						"action":        "add",
+						"subagent_type": "Explore",
+						"workers": []any{
+							map[string]any{
+								"name":   "worker-a",
+								"prompt": "Inspect internal/app/run.go and internal/app/util.go.",
+							},
+						},
+					},
+					wantDec:    GuardDecisionAllow,
+					wantSilent: true,
+				},
+				{
+					name:     "nested_workers_override_top_runtime_explore_denied",
+					toolName: "swarm",
+					toolInput: map[string]any{
+						"action":        "add",
+						"subagent_type": "Explore",
+						"workers": []any{
+							map[string]any{
+								"subagent_type": "general-purpose",
+								"prompt":        "Update internal/app/run.go and internal/app/util.go.",
+							},
+						},
+					},
+					wantDec:  GuardDecisionDeny,
+					wantRule: "architect_spec_missing",
+				},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					dec, err := EvaluateGuard(ctx, r, mustJSON(GuardInput{
+						Cwd:       r,
+						ToolName:  tc.toolName,
+						ToolInput: tc.toolInput,
+					}), gOpts)
+					if err != nil {
+						t.Fatalf("EvaluateGuard: %v", err)
+					}
+					if dec.Decision != tc.wantDec {
+						t.Fatalf("decision = %q (rule=%q reason=%q), want %q", dec.Decision, dec.Rule, dec.Reason, tc.wantDec)
+					}
+					if tc.wantRule != "" && dec.Rule != tc.wantRule {
+						t.Fatalf("rule = %q, want %q", dec.Rule, tc.wantRule)
+					}
+					if tc.wantSilent && dec.AdditionalContext != "" {
+						t.Fatalf("expected silent allow (empty AdditionalContext), got %q", dec.AdditionalContext)
+					}
+				})
+			}
+		})
+	})
 }
