@@ -195,6 +195,58 @@ func TestHooksGitInstallStatusRunAndUninstallCLI(t *testing.T) {
 		}
 	})
 
+	t.Run("InstallWithCustomBinPathJSONHumanAndValidation", func(t *testing.T) {
+		t.Parallel()
+		repo, home := initHooksCLIRepo(t, makeHooksProjectTOML("standard", "auto", "on-delivery"))
+
+		// 1. JSON install with --bin reports bin_path and writes guarded fallback shim.
+		code, out, errOut := runCLI(t, nil, "hooks", "install", repo, "--hooks", "pre-commit", "--bin", "./build/maldrek", "--home", home, "--json")
+		if code != 0 {
+			t.Fatalf("hooks install --bin --json failed (code=%d): out=%s err=%s", code, out, errOut)
+		}
+		var res hooks.HookInstallResult
+		if err := json.Unmarshal([]byte(out), &res); err != nil {
+			t.Fatalf("hooks install --bin invalid JSON: %v\n%s", err, out)
+		}
+		if !res.OK || res.BinPath != "./build/maldrek" {
+			t.Fatalf("unexpected --bin install result: %+v", res)
+		}
+		hookRaw, err := os.ReadFile(filepath.Join(res.HooksDir, "pre-commit"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(hookRaw), "if [ -x './build/maldrek' ]; then") {
+			t.Fatalf("hook script missing local --bin check:\n%s", string(hookRaw))
+		}
+
+		// 2. Human output includes INFO bin_path row.
+		code, humanOut, errOut := runCLI(t, nil, "hooks", "install", repo, "--hooks", "pre-commit", "--bin", "./build/maldrek", "--home", home)
+		if code != 0 {
+			t.Fatalf("hooks install --bin human failed (code=%d): out=%s err=%s", code, humanOut, errOut)
+		}
+		if !strings.Contains(humanOut, "bin_path") || !strings.Contains(humanOut, "./build/maldrek") {
+			t.Errorf("expected INFO bin_path row in human output:\n%s", humanOut)
+		}
+
+		// 3. Invalid --bin fails closed with exit 1 JSON error envelope.
+		code, badOut, _ := runCLI(t, nil, "hooks", "install", repo, "--hooks", "pre-commit", "--bin", "bad\nbin", "--home", home, "--json")
+		if code != 1 {
+			t.Fatalf("invalid --bin expected exit 1, got %d (out=%s)", code, badOut)
+		}
+		var errEnv map[string]any
+		if err := json.Unmarshal([]byte(badOut), &errEnv); err != nil {
+			t.Fatalf("invalid --bin error not JSON: %v\n%s", err, badOut)
+		}
+		if okVal, _ := errEnv["ok"].(bool); okVal {
+			t.Fatalf("expected ok=false in error envelope, got %+v", errEnv)
+		}
+
+		// 4. Guard value-flag registry includes --bin.
+		if !hooks.IsStewardkitValueFlag("--bin") {
+			t.Errorf("expected hooks.IsStewardkitValueFlag(\"--bin\") == true")
+		}
+	})
+
 	t.Run("RunPreCommitCommitMsgAndPrePushPolicies", func(t *testing.T) {
 		t.Parallel()
 		repo, home := initHooksCLIRepo(t, strings.Replace(makeHooksProjectTOML("strict", "subagents", "on-delivery"), `profile = "strict"`, "profile = \"strict\"\nrequire_specialist_skills = false", 1)+

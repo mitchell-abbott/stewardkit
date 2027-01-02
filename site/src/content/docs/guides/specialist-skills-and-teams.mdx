@@ -24,7 +24,7 @@ Whenever a task is delegated to a subagent, Maldrek resolves the best specialist
   <TabItem label="Cache Storage (default)">
     Best for solo work or keeping repos spotless. Tailored specialist skills live in Maldrek's external cache and leave `git status` untouched.
 
-    ```bash title="Inspect cached specialist skills or prune stale entries"
+    ```bash title="Inspect cached specialist skills"
     maldrek skills cache list
     ```
 
@@ -50,7 +50,7 @@ Whenever a task is delegated to a subagent, Maldrek resolves the best specialist
 
 ## Automated validation
 
-Every tailored specialist skill must pass `maldrek skills validate` before an agent can use it. It checks that the file follows the required structure, respects minimum model and effort floors, matches your project's real stack, stays aligned with your repo rules, and contains no unsafe instructions.
+Every tailored specialist skill must pass `maldrek skills validate` before an agent can use it. It checks that the file follows the required structure, respects minimum model and effort floors, matches your project's real stack, stays aligned with your repo rules, and contains no unsafe instructions. It also warns above `20,000` bytes and rejects skill bodies over `24,000` bytes (matching Antigravity's truncation limit) so every AI coding tool loads the full skill cleanly.
 
 ```bash title="Validate all cached specialist skills (default cache storage)"
 maldrek skills validate --all-cache

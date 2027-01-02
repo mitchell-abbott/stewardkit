@@ -6595,3 +6595,102 @@ func TestCheckBarResolveRepoRootAndRunCheckBarHonorInjectedEnv(t *testing.T) {
 		t.Fatal("expected RunFoldedBarGatesBatch to fail closed when explicit env omits HOME/USERPROFILE")
 	}
 }
+
+func TestRepoSpecialistsFreshTwoBandBodyCap(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	makeSpecDoc := func(t *testing.T, targetBodyBytes int, pkt *skills.RepoContextPacket) string {
+		t.Helper()
+		base := "---\n" +
+			"name: maldrek-tailored-backend\n" +
+			"description: \"Repo-tailored Backend Specialist for Go (strict profile)\"\n" +
+			"tailored: true\n" +
+			"domain: backend\n" +
+			"recommended_model_tier: standard\n" +
+			"recommended_effort: medium\n" +
+			"maldrek_version: \"" + pkt.Fingerprint.MaldrekVersion + "\"\n" +
+			"stack_manifest_hash: \"" + pkt.Fingerprint.StackManifestHash + "\"\n" +
+			"rules_hash: \"" + pkt.Fingerprint.RulesHash + "\"\n" +
+			"generated_at: \"2027-01-02T00:00:00Z\"\n" +
+			"---\n\n" +
+			"# Backend Specialist\n\n" +
+			"## Scope & Stack Context\n" +
+			"- Go module defined in go.mod using stdlib packages.\n" +
+			"- Strict profile project rules live in AGENTS.md.\n\n" +
+			"## Core Invariants & Architecture Rules\n" +
+			"- Validate inputs at boundaries and fail closed on invalid configuration.\n" +
+			"- Keep file operations contained and atomic across platforms.\n\n" +
+			"## Domain Failure Modes & Anti-Patterns\n" +
+			"- Avoid swallowing errors or returning partial state after failures.\n" +
+			"- Avoid nondeterministic map iteration when formatting output.\n\n" +
+			"## Security & Performance Pitfalls\n" +
+			"- Bound all reads and subprocess output buffers with explicit limits.\n" +
+			"- Redact secrets before emitting errors or diagnostic strings.\n\n" +
+			"## Testing & Verification Idioms\n" +
+			"- Write table-driven unit tests with race detection enabled.\n" +
+			"- Keep error paths and boundary conditions deterministically covered.\n\n" +
+			"## Workflow & Bar Guardrails\n" +
+			"- Never weaken safety guards or edit protected files without approval.\n" +
+			"- Enumerate sibling sinks across the touched package in every fix.\n"
+		cur := skills.SkillBodyByteLen(base)
+		delta := targetBodyBytes - cur
+		if delta <= 0 {
+			return base
+		}
+		return base + strings.Repeat("x", delta-1) + "\n"
+	}
+
+	cases := []struct {
+		name       string
+		bodyBytes  int
+		wantStatus string
+		wantSubstr string
+	}{
+		{name: "clean_20000", bodyBytes: 20_000, wantStatus: checks.StatusPass, wantSubstr: "valid and fresh"},
+		{name: "warn_20001", bodyBytes: 20_001, wantStatus: checks.StatusWarn, wantSubstr: "approaching 24000-byte skill body cap"},
+		{name: "fail_24001", bodyBytes: 24_001, wantStatus: checks.StatusFail, wantSubstr: "skill_body_too_large"},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo := t.TempDir()
+			initGitRepoTest(t, repo, "main")
+			tomlCfg := "[maldrek]\nschema_version = 1\nprofile = \"strict\"\n\n[maldrek.specialists]\nstorage = \"repo\"\nrepo_dir = \".maldrek/specialists\"\nttl_days = 30\n"
+			writeFileTest(t, repo, config.ConfigFilename, tomlCfg)
+			writeFileTest(t, repo, "go.mod", "module example.com/demo\n\ngo 1.26\n")
+			writeFileTest(t, repo, "AGENTS.md", "# Rules\nKeep clean.\n")
+			cfg, err := config.Load(ctx, repo, config.LoadOptions{HomeDir: t.TempDir(), Env: map[string]string{}})
+			if err != nil {
+				t.Fatalf("config.Load: %v", err)
+			}
+			pkt, err := skills.InspectRepoContext(ctx, repo, cfg, skills.TailorContextOptions{Env: map[string]string{}})
+			if err != nil {
+				t.Fatalf("InspectRepoContext: %v", err)
+			}
+			doc := makeSpecDoc(t, tc.bodyBytes, pkt)
+			if got := skills.SkillBodyByteLen(doc); got != tc.bodyBytes {
+				t.Fatalf("SkillBodyByteLen = %d, want %d", got, tc.bodyBytes)
+			}
+			writeFileTest(t, repo, ".maldrek/specialists/backend/SKILL.md", doc)
+			res, viols, err := checkRepoSpecialistsFresh(ctx, repo, cfg, nil, map[string]string{}, "linux")
+			if err != nil {
+				t.Fatalf("checkRepoSpecialistsFresh error: %v", err)
+			}
+			if res.Status != tc.wantStatus {
+				t.Fatalf("status = %s, want %s (detail=%q viols=%+v)", res.Status, tc.wantStatus, res.Detail, viols)
+			}
+			if !strings.Contains(res.Detail, tc.wantSubstr) {
+				t.Fatalf("detail = %q, want substring %q", res.Detail, tc.wantSubstr)
+			}
+			if tc.wantStatus == checks.StatusFail && len(viols) == 0 {
+				t.Fatalf("expected non-empty violations on fail")
+			}
+			if tc.wantStatus != checks.StatusFail && len(viols) != 0 {
+				t.Fatalf("expected zero violations on %s, got %+v", tc.wantStatus, viols)
+			}
+		})
+	}
+}

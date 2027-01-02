@@ -1864,3 +1864,30 @@ func MatchSkills(query string, inventory *SkillsInventory, limit int) ([]SkillMa
 	}
 	return matches, nil
 }
+
+// ExtractSkillMarkdownBody returns the trimmed Markdown body of a SKILL.md
+// document after stripping an optional UTF-8 BOM and its opening/closing YAML
+// frontmatter block (`---` ... `---`). Interior line endings are preserved
+// verbatim so CRLF files are measured conservatively without undercounting.
+// If no valid frontmatter block is present, returns the trimmed BOM-stripped content.
+func ExtractSkillMarkdownBody(content string) string {
+	cleaned := strings.TrimPrefix(content, "\ufeff")
+	openLine := scanRawLine(cleaned, 0)
+	if strings.TrimRight(openLine.text, " \t") == "---" && openLine.eol != "" {
+		pos := openLine.end
+		for pos < len(cleaned) {
+			ln := scanRawLine(cleaned, pos)
+			if strings.TrimRight(ln.text, " \t") == "---" {
+				return strings.TrimSpace(cleaned[ln.end:])
+			}
+			pos = ln.end
+		}
+	}
+	return strings.TrimSpace(cleaned)
+}
+
+// SkillBodyByteLen returns the exact UTF-8 byte length of ExtractSkillMarkdownBody(content).
+// Matches `agy plugin validate` byte-for-byte on LF files and is strictly conservative on CRLF.
+func SkillBodyByteLen(content string) int {
+	return len(ExtractSkillMarkdownBody(content))
+}

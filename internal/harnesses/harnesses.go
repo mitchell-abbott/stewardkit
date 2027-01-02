@@ -23,6 +23,15 @@ const (
 	// AntigravityMaxRuleBytes is Antigravity's maximum rule file size cap in bytes.
 	AntigravityMaxRuleBytes = 24_000
 
+	// AntigravitySkillBodyWarnBytes is the advisory warning threshold in bytes for
+	// SKILL.md Markdown bodies (excluding YAML frontmatter), giving 4,000 bytes of
+	// headroom before Antigravity's 24,000-byte truncation limit.
+	AntigravitySkillBodyWarnBytes = 20_000
+
+	// AntigravityMaxSkillBodyBytes is Antigravity's maximum SKILL.md Markdown body
+	// size cap in bytes (excluding YAML frontmatter), matching `agy plugin validate`.
+	AntigravityMaxSkillBodyBytes = 24_000
+
 	// AntigravityMaxSuggestedPrompts is the maximum suggested prompts allowed in Antigravity plugin.json.
 	AntigravityMaxSuggestedPrompts = 3
 

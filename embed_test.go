@@ -9,11 +9,13 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/mitchell-abbott/maldrek/v3"
 	"github.com/mitchell-abbott/maldrek/v3/internal/doctor"
 	"github.com/mitchell-abbott/maldrek/v3/internal/harnesses"
 	"github.com/mitchell-abbott/maldrek/v3/internal/installer"
+	"github.com/mitchell-abbott/maldrek/v3/internal/skills"
 )
 
 func TestKitAssetsEmbedded(t *testing.T) {
@@ -28,8 +30,13 @@ func TestKitAssetsEmbedded(t *testing.T) {
 		".claude-plugin/plugin.json",
 		".claude-plugin/marketplace.json",
 		"skills/maldrek-init/SKILL.md",
+		"skills/maldrek-init/references/flags-and-config-lifecycle.md",
 		"skills/maldrek-orchestrate/SKILL.md",
+		"skills/maldrek-orchestrate/references/hooks-and-guardrails.md",
+		"skills/maldrek-orchestrate/references/architect-handoff-and-presets.md",
 		"skills/maldrek-sweep/SKILL.md",
+		"skills/maldrek-sweep/references/cli-flags-and-state-machine.md",
+		"skills/maldrek-sweep/references/pre-release-and-audit-passes.md",
 		"skills/maldrek-intent-bar/SKILL.md",
 		"skills/maldrek-simplify/SKILL.md",
 		"skills/maldrek-audit/SKILL.md",
@@ -78,6 +85,8 @@ func TestBundledKitAssetsAndOdysseusContract(t *testing.T) {
 
 	tempKit := t.TempDir()
 	var embeddedSkills []string
+	var embeddedRefs []string
+	skillContents := make(map[string]string)
 	err := fs.WalkDir(maldrek.KitAssets, ".", func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -102,6 +111,16 @@ func TestBundledKitAssetsAndOdysseusContract(t *testing.T) {
 		parts := strings.Split(p, "/")
 		if len(parts) == 3 && parts[0] == "skills" && parts[2] == "SKILL.md" {
 			embeddedSkills = append(embeddedSkills, parts[1])
+			skillContents[parts[1]] = string(data)
+		}
+		if len(parts) == 4 && parts[0] == "skills" && parts[2] == "references" && strings.HasSuffix(parts[3], ".md") {
+			embeddedRefs = append(embeddedRefs, p)
+			if !utf8.Valid(data) {
+				t.Errorf("embedded reference %q is not valid UTF-8", p)
+			}
+			if len(strings.TrimSpace(string(data))) == 0 {
+				t.Errorf("embedded reference %q is empty", p)
+			}
 		}
 		return nil
 	})
@@ -114,8 +133,25 @@ func TestBundledKitAssetsAndOdysseusContract(t *testing.T) {
 		t.Fatalf("writing embed.go sentinel failed: %v", err)
 	}
 
-	if errs := doctor.ValidateKitManifests(tempKit); len(errs) != 0 {
-		t.Fatalf("ValidateKitManifests(extracted KitAssets) failed:\n- %s", strings.Join(errs, "\n- "))
+	if errs, warns := doctor.ValidateKitManifestsWithWarnings(tempKit); len(errs) != 0 || len(warns) != 0 {
+		t.Fatalf("ValidateKitManifestsWithWarnings(extracted KitAssets) failed:\nerrors:\n- %s\nwarnings:\n- %s", strings.Join(errs, "\n- "), strings.Join(warns, "\n- "))
+	}
+
+	// Assert every embedded SKILL.md body stays strictly <= AntigravitySkillBodyWarnBytes (20,000 B).
+	for sname, text := range skillContents {
+		bodyBytes := skills.SkillBodyByteLen(text)
+		if bodyBytes > harnesses.AntigravitySkillBodyWarnBytes {
+			t.Errorf("embedded skills/%s/SKILL.md body is %d bytes (exceeds %d-byte target warning threshold / %d-byte hard cap)", sname, bodyBytes, harnesses.AntigravitySkillBodyWarnBytes, harnesses.AntigravityMaxSkillBodyBytes)
+		}
+	}
+
+	// Assert every embedded skills/*/references/*.md is linked from its sibling SKILL.md.
+	for _, refPath := range embeddedRefs {
+		parts := strings.Split(refPath, "/")
+		sname, fname := parts[1], parts[3]
+		if !strings.Contains(skillContents[sname], "references/"+fname) {
+			t.Errorf("embedded reference %q is not linked as references/%s in skills/%s/SKILL.md", refPath, fname, sname)
+		}
 	}
 
 	// Assert 1:1 set parity between skills/*/SKILL.md in KitAssets and installer.ManagedSkillNames.

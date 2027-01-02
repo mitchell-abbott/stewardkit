@@ -368,12 +368,21 @@ var canonicalOdysseusHeadings = []string{
 // hooks.json (Antigravity root hooks manifest, when present or inside a source
 // checkout), hooks/hooks.json (when declared in .claude-plugin/plugin.json,
 // present in kitRoot, or inside a source checkout), rules/AGENTS.md (no YAML
-// frontmatter, <= 24,000 bytes), and every skills/<name>/SKILL.md inside
-// kitRoot (strict {name, description} frontmatter allowlist + 4 canonical
-// Odysseus H2 headings in exact order outside fenced code blocks), returning
-// all schema/read errors.
+// frontmatter, <= 24,000 bytes), and every skills/<name>/SKILL.md (and optional
+// references/*.md) inside kitRoot (strict {name, description} frontmatter
+// allowlist, 4 canonical Odysseus H2 headings in exact order outside fenced
+// code blocks, and <= 24,000-byte body cap), returning all schema/read errors.
 func ValidateKitManifests(kitRoot string) []string {
-	errs := []string{}
+	errs, _ := ValidateKitManifestsWithWarnings(kitRoot)
+	return errs
+}
+
+// ValidateKitManifestsWithWarnings runs ValidateKitManifests checks and also
+// returns non-blocking advisory warnings (such as skill_body_near_limit when a
+// bundled SKILL.md body exceeds AntigravitySkillBodyWarnBytes).
+func ValidateKitManifestsWithWarnings(kitRoot string) (errs []string, warns []string) {
+	errs = []string{}
+	warns = []string{}
 
 	pluginErrs, pluginVersion := validateAntigravityPluginManifest(kitRoot)
 	errs = append(errs, pluginErrs...)
@@ -409,9 +418,11 @@ func ValidateKitManifests(kitRoot string) []string {
 	}
 
 	errs = append(errs, validateBundledRulesFile(kitRoot)...)
-	errs = append(errs, validateBundledSkillsDir(kitRoot)...)
+	skillErrs, skillWarns := validateBundledSkillsDirDetailed(kitRoot)
+	errs = append(errs, skillErrs...)
+	warns = append(warns, skillWarns...)
 
-	return errs
+	return errs, warns
 }
 
 func loadJSONObjectManifest(path, label string) (map[string]any, string) {
@@ -887,21 +898,20 @@ func validateBundledRulesFile(kitRoot string) []string {
 	return errs
 }
 
-func validateBundledSkillFile(skillsDir, sname string) []string {
+func validateBundledSkillFileDetailed(skillsDir, sname string) (errs []string, warns []string) {
 	skillMD := filepath.Join(skillsDir, sname, "SKILL.md")
 	if !isRegularFileFollowingSymlinks(skillMD) {
-		return []string{fmt.Sprintf("skills/%s: missing SKILL.md", sname)}
+		return []string{fmt.Sprintf("skills/%s: missing SKILL.md", sname)}, nil
 	}
 	skillText, readErr := readRegularUTF8FollowingSymlinks(skillMD, maxManifestReadBytes)
 	if readErr != nil {
-		return []string{fmt.Sprintf("skills/%s/SKILL.md: unreadable or invalid UTF-8 (%v)", sname, readErr)}
+		return []string{fmt.Sprintf("skills/%s/SKILL.md: unreadable or invalid UTF-8 (%v)", sname, readErr)}, nil
 	}
 	fm := skills.ParseFrontmatter(skillText)
 	if fm == nil {
-		return []string{fmt.Sprintf("skills/%s/SKILL.md: missing or invalid YAML frontmatter", sname)}
+		return []string{fmt.Sprintf("skills/%s/SKILL.md: missing or invalid YAML frontmatter", sname)}, nil
 	}
 
-	var errs []string
 	var extraKeys []string
 	for k := range fm {
 		if k != "name" && k != "description" {
@@ -932,17 +942,82 @@ func validateBundledSkillFile(skillsDir, sname string) []string {
 		errs = append(errs, fmt.Sprintf("skills/%s/SKILL.md: missing non-empty description", sname))
 	}
 	errs = append(errs, validateOdysseusHeadings(sname, extractBundledSkillH2Headings(skillText))...)
-	return errs
+
+	bodyBytes := skills.SkillBodyByteLen(skillText)
+	if bodyBytes > harnesses.AntigravityMaxSkillBodyBytes {
+		errs = append(errs, fmt.Sprintf(
+			"skills/%s/SKILL.md: Markdown body is %s bytes (exceeds max skill body size of %s bytes)",
+			sname,
+			installer.FormatIntWithCommas(bodyBytes),
+			installer.FormatIntWithCommas(harnesses.AntigravityMaxSkillBodyBytes),
+		))
+	} else if bodyBytes > harnesses.AntigravitySkillBodyWarnBytes {
+		warns = append(warns, fmt.Sprintf(
+			"skills/%s/SKILL.md: Markdown body is %s bytes (exceeds %s-byte advisory threshold, approaching Antigravity's %s-byte truncation limit; tighten or split deep details into references/)",
+			sname,
+			installer.FormatIntWithCommas(bodyBytes),
+			installer.FormatIntWithCommas(harnesses.AntigravitySkillBodyWarnBytes),
+			installer.FormatIntWithCommas(harnesses.AntigravityMaxSkillBodyBytes),
+		))
+	}
+
+	refsDir := filepath.Join(skillsDir, sname, "references")
+	if rinfo, rerr := os.Lstat(refsDir); rerr == nil {
+		if fsutil.IsInfoSymlinkOrJunction(rinfo) || !rinfo.IsDir() {
+			errs = append(errs, fmt.Sprintf("skills/%s/references: must be a regular directory", sname))
+		} else if entries, derr := os.ReadDir(refsDir); derr != nil {
+			errs = append(errs, fmt.Sprintf("skills/%s/references: unreadable directory (%v)", sname, derr))
+		} else {
+			sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+			for _, ent := range entries {
+				ename := ent.Name()
+				if ename == ".DS_Store" {
+					continue
+				}
+				refRel := fmt.Sprintf("skills/%s/references/%s", sname, ename)
+				refPath := filepath.Join(refsDir, ename)
+				einfo, eerr := os.Lstat(refPath)
+				if eerr != nil {
+					errs = append(errs, fmt.Sprintf("%s: unable to inspect reference file (%v)", refRel, eerr))
+					continue
+				}
+				if fsutil.IsInfoSymlinkOrJunction(einfo) || !einfo.Mode().IsRegular() {
+					errs = append(errs, fmt.Sprintf("%s: must be a regular file (symlinks/subdirectories disallowed)", refRel))
+					continue
+				}
+				if !strings.HasSuffix(strings.ToLower(ename), ".md") {
+					errs = append(errs, fmt.Sprintf("%s: reference file must have .md extension", refRel))
+					continue
+				}
+				refText, rferr := fsutil.ReadRegularUTF8Bounded(refPath, maxManifestReadBytes)
+				if rferr != nil {
+					errs = append(errs, fmt.Sprintf("%s: unreadable or invalid UTF-8 (%v)", refRel, rferr))
+					continue
+				}
+				if strings.TrimSpace(refText) == "" {
+					errs = append(errs, fmt.Sprintf("%s: reference file must be non-empty", refRel))
+					continue
+				}
+				if !strings.Contains(skillText, "references/"+ename) {
+					errs = append(errs, fmt.Sprintf("%s: unlinked reference file (must be referenced as references/%s in SKILL.md)", refRel, ename))
+				}
+			}
+		}
+	} else if !errors.Is(rerr, os.ErrNotExist) {
+		errs = append(errs, fmt.Sprintf("skills/%s/references: unable to inspect (%v)", sname, rerr))
+	}
+
+	return errs, warns
 }
 
-func validateBundledSkillsDir(kitRoot string) []string {
+func validateBundledSkillsDirDetailed(kitRoot string) (errs []string, warns []string) {
 	skillsDir := filepath.Join(kitRoot, "skills")
 	if !isDirSafe(skillsDir) {
-		return []string{"missing skills/ directory"}
+		return []string{"missing skills/ directory"}, nil
 	}
 	entries, rerr := os.ReadDir(skillsDir)
 	if rerr != nil {
-		return []string{fmt.Sprintf("unreadable skills/ directory: %v", rerr)}
+		return []string{fmt.Sprintf("unreadable skills/ directory: %v", rerr)}, nil
 	}
 	var skillDirNames []string
 	for _, ent := range entries {
@@ -952,13 +1027,14 @@ func validateBundledSkillsDir(kitRoot string) []string {
 	}
 	sort.Strings(skillDirNames)
 	if len(skillDirNames) == 0 {
-		return []string{"skills/ contains no skill directories"}
+		return []string{"skills/ contains no skill directories"}, nil
 	}
-	var errs []string
 	for _, sname := range skillDirNames {
-		errs = append(errs, validateBundledSkillFile(skillsDir, sname)...)
+		sErrs, sWarns := validateBundledSkillFileDetailed(skillsDir, sname)
+		errs = append(errs, sErrs...)
+		warns = append(warns, sWarns...)
 	}
-	return errs
+	return errs, warns
 }
 
 func validateMarketplaceManifest(
@@ -1270,12 +1346,19 @@ func checkKitManifests(resolvedKit string) checks.CheckResult {
 			Detail: "kit root not found; pass --kit-root or install globally",
 		}
 	}
-	errs := ValidateKitManifests(resolvedKit)
+	errs, warns := ValidateKitManifestsWithWarnings(resolvedKit)
 	if len(errs) > 0 {
 		return checks.CheckResult{
 			Name:   "kit_manifests",
 			Status: checks.StatusFail,
 			Detail: strings.Join(errs, "; "),
+		}
+	}
+	if len(warns) > 0 {
+		return checks.CheckResult{
+			Name:   "kit_manifests",
+			Status: checks.StatusWarn,
+			Detail: strings.Join(warns, "; "),
 		}
 	}
 	skillCount := 0
@@ -1385,10 +1468,73 @@ func newKitContentDiffChecker(sourceKitRoot string) func(kitRelParts []string, i
 	}
 }
 
+func managedSkillRelFiles(sourceKitRoot string, managed []string) map[string][]string {
+	out := make(map[string][]string, len(managed))
+	for _, name := range managed {
+		rels := []string{"SKILL.md"}
+		if sourceKitRoot != "" {
+			refsDir := filepath.Join(sourceKitRoot, "skills", name, "references")
+			if entries, err := os.ReadDir(refsDir); err == nil {
+				for _, ent := range entries {
+					ename := ent.Name()
+					if ename == ".DS_Store" || ent.IsDir() {
+						continue
+					}
+					if isRegularFileFollowingSymlinks(filepath.Join(refsDir, ename)) {
+						rels = append(rels, "references/"+ename)
+					}
+				}
+			}
+		} else {
+			refsDir := path.Join("skills", name, "references")
+			if entries, err := maldrek.KitAssets.ReadDir(refsDir); err == nil {
+				for _, ent := range entries {
+					ename := ent.Name()
+					if ename == ".DS_Store" || ent.IsDir() {
+						continue
+					}
+					if info, serr := fs.Stat(maldrek.KitAssets, path.Join(refsDir, ename)); serr == nil && info.Mode().IsRegular() {
+						rels = append(rels, "references/"+ename)
+					}
+				}
+			}
+		}
+		sort.Strings(rels)
+		out[name] = rels
+	}
+	return out
+}
+
+func extraInstalledSkillRefFiles(skillDir string, expectedRels []string) []string {
+	refsDir := filepath.Join(skillDir, "references")
+	entries, err := os.ReadDir(refsDir)
+	if err != nil {
+		return nil
+	}
+	expected := make(map[string]bool, len(expectedRels))
+	for _, rel := range expectedRels {
+		expected[rel] = true
+	}
+	var extras []string
+	for _, ent := range entries {
+		ename := ent.Name()
+		if ename == ".DS_Store" {
+			continue
+		}
+		rel := "references/" + ename
+		if !expected[rel] {
+			extras = append(extras, rel)
+		}
+	}
+	sort.Strings(extras)
+	return extras
+}
+
 func inspectPluginGlobalInstall(
 	spec harnesses.Spec,
 	pluginPath string,
 	managed []string,
+	skillRelFiles map[string][]string,
 	fileDiffersFromKit func([]string, string) bool,
 	summary *globalInstallSummary,
 ) {
@@ -1426,8 +1572,19 @@ func inspectPluginGlobalInstall(
 		}
 	}
 	for _, name := range managed {
-		if fileDiffersFromKit([]string{"skills", name, "SKILL.md"}, filepath.Join(pluginPath, "skills", name, "SKILL.md")) {
-			stalePlugin = append(stalePlugin, "skills/"+name+"/SKILL.md")
+		skillDir := filepath.Join(pluginPath, "skills", name)
+		rels := skillRelFiles[name]
+		if len(rels) == 0 {
+			rels = []string{"SKILL.md"}
+		}
+		for _, relSub := range rels {
+			kitParts := append([]string{"skills", name}, strings.Split(relSub, "/")...)
+			if fileDiffersFromKit(kitParts, filepath.Join(skillDir, filepath.FromSlash(relSub))) {
+				stalePlugin = append(stalePlugin, "skills/"+name+"/"+relSub)
+			}
+		}
+		for _, extraRel := range extraInstalledSkillRefFiles(skillDir, rels) {
+			stalePlugin = append(stalePlugin, "skills/"+name+"/"+extraRel)
 		}
 	}
 	if len(stalePlugin) > 0 {
@@ -1440,6 +1597,7 @@ func inspectSkillsGlobalInstall(
 	spec harnesses.Spec,
 	paths harnesses.ResolvedPaths,
 	managed []string,
+	skillRelFiles map[string][]string,
 	fileDiffersFromKit func([]string, string) bool,
 	summary *globalInstallSummary,
 ) {
@@ -1489,8 +1647,19 @@ func inspectSkillsGlobalInstall(
 		staleSet := make(map[string]bool)
 		for _, croot := range completeRoots {
 			for _, name := range managed {
-				if fileDiffersFromKit([]string{"skills", name, "SKILL.md"}, filepath.Join(croot, name, "SKILL.md")) {
-					staleSet["skills/"+name+"/SKILL.md"] = true
+				skillDir := filepath.Join(croot, name)
+				rels := skillRelFiles[name]
+				if len(rels) == 0 {
+					rels = []string{"SKILL.md"}
+				}
+				for _, relSub := range rels {
+					kitParts := append([]string{"skills", name}, strings.Split(relSub, "/")...)
+					if fileDiffersFromKit(kitParts, filepath.Join(skillDir, filepath.FromSlash(relSub))) {
+						staleSet["skills/"+name+"/"+relSub] = true
+					}
+				}
+				for _, extraRel := range extraInstalledSkillRefFiles(skillDir, rels) {
+					staleSet["skills/"+name+"/"+extraRel] = true
 				}
 			}
 		}
@@ -1519,6 +1688,7 @@ func inspectSkillsGlobalInstall(
 func checkGlobalInstall(resolveOpts config.ResolveOptions, sourceKitRoot string) checks.CheckResult {
 	var summary globalInstallSummary
 	managed := sortedKeys(managedSkillNameSet(sourceKitRoot))
+	skillRelFiles := managedSkillRelFiles(sourceKitRoot, managed)
 	fileDiffersFromKit := newKitContentDiffChecker(sourceKitRoot)
 
 	for _, spec := range harnesses.AllSpecs() {
@@ -1528,9 +1698,9 @@ func checkGlobalInstall(resolveOpts config.ResolveOptions, sourceKitRoot string)
 		}
 		switch spec.GlobalKind {
 		case harnesses.GlobalKindPlugin:
-			inspectPluginGlobalInstall(spec, paths.GlobalDir, managed, fileDiffersFromKit, &summary)
+			inspectPluginGlobalInstall(spec, paths.GlobalDir, managed, skillRelFiles, fileDiffersFromKit, &summary)
 		case harnesses.GlobalKindSkills:
-			inspectSkillsGlobalInstall(spec, paths, managed, fileDiffersFromKit, &summary)
+			inspectSkillsGlobalInstall(spec, paths, managed, skillRelFiles, fileDiffersFromKit, &summary)
 		}
 	}
 
@@ -2247,6 +2417,7 @@ type tailoredStoreSummary struct {
 	staleDomains            []string
 	invalidDetails          []string
 	missingModelMetaDomains []string
+	nearLimitDomains        []string
 }
 
 func inspectTailoredStore(
@@ -2290,8 +2461,17 @@ func inspectTailoredStore(
 		if rec.Valid && (strings.TrimSpace(rec.Meta.RecommendedModelTier) == "" || strings.TrimSpace(rec.Meta.RecommendedEffort) == "") {
 			sum.missingModelMetaDomains = append(sum.missingModelMetaDomains, rec.Domain)
 		}
+		if rec.Valid {
+			for _, w := range rec.Warnings {
+				if w.Code == "skill_body_near_limit" {
+					sum.nearLimitDomains = append(sum.nearLimitDomains, rec.Domain)
+					break
+				}
+			}
+		}
 	}
 	sort.Strings(sum.missingModelMetaDomains)
+	sort.Strings(sum.nearLimitDomains)
 	for _, w := range warnings {
 		sum.invalid++
 		sum.invalidDetails = append(sum.invalidDetails, skills.SanitizeTerminalText(prescreens.SanitizeSubprocessErrorText(w)))
@@ -2479,11 +2659,17 @@ func checkSpecialists(
 	if len(repoSummary.missingModelMetaDomains) > 0 {
 		problems = append(problems, fmt.Sprintf("repo specialist(s) missing recommended_model_tier/recommended_effort (%s) — backfill via `maldrek skills sync-metadata`", strings.Join(repoSummary.missingModelMetaDomains, ", ")))
 	}
+	if len(repoSummary.nearLimitDomains) > 0 {
+		problems = append(problems, fmt.Sprintf("repo specialist(s) approaching %d-byte skill body cap (>%d B): %s (tighten wording losslessly and update generated_at)", harnesses.AntigravityMaxSkillBodyBytes, harnesses.AntigravitySkillBodyWarnBytes, strings.Join(repoSummary.nearLimitDomains, ", ")))
+	}
 	if cacheSummary.invalid > 0 {
 		problems = append(problems, fmt.Sprintf("invalid cached specialist(s): %s (run `maldrek skills cache clear`)", strings.Join(cacheSummary.invalidDetails, "; ")))
 	}
 	if cacheSummary.stale > 0 {
 		problems = append(problems, fmt.Sprintf("stale cached specialist(s): %s (auto-refreshes on next sweep or run `maldrek skills cache prune`)", strings.Join(cacheSummary.staleDomains, ", ")))
+	}
+	if len(cacheSummary.nearLimitDomains) > 0 {
+		problems = append(problems, fmt.Sprintf("cached specialist(s) approaching %d-byte skill body cap (>%d B): %s (tighten wording losslessly and update generated_at)", harnesses.AntigravityMaxSkillBodyBytes, harnesses.AntigravitySkillBodyWarnBytes, strings.Join(cacheSummary.nearLimitDomains, ", ")))
 	}
 	if len(agedInstalled) > 0 {
 		problems = append(problems, fmt.Sprintf("aged global specialist(s) (>%dd): %s", cfg.Specialists.InstalledStaleDays, strings.Join(agedInstalled, ", ")))

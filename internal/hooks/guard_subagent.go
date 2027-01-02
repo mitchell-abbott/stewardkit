@@ -19,11 +19,13 @@ import (
 	"github.com/mitchell-abbott/maldrek/v3/internal/config"
 	"github.com/mitchell-abbott/maldrek/v3/internal/fsutil"
 	"github.com/mitchell-abbott/maldrek/v3/internal/gitutil"
+	"github.com/mitchell-abbott/maldrek/v3/internal/harnesses"
 	"github.com/mitchell-abbott/maldrek/v3/internal/perfspecs"
 	"github.com/mitchell-abbott/maldrek/v3/internal/prescreens"
 	"github.com/mitchell-abbott/maldrek/v3/internal/skills"
 	"github.com/mitchell-abbott/maldrek/v3/internal/sweepreceipt"
 	"github.com/mitchell-abbott/maldrek/v3/internal/testparsers"
+	"github.com/mitchell-abbott/maldrek/v3/internal/version"
 )
 
 const (
@@ -368,11 +370,20 @@ type boundSkillMeta struct {
 	unsafeReason       string
 }
 
-var legacyGateDDowngradableCodes = map[string]bool{
-	"missing_hard_blocker":        true,
-	"adversarial_mission_framing": true,
-	"vendor_model_name":           true,
-}
+var (
+	legacyBodySizeThreshold = version.SemVer{Major: 3, Minor: 1, Patch: 0}
+
+	legacyPreV3DowngradableCodes = map[string]bool{
+		"missing_hard_blocker":        true,
+		"adversarial_mission_framing": true,
+		"vendor_model_name":           true,
+		"skill_body_too_large":        true,
+	}
+
+	legacyPreV3_1DowngradableCodes = map[string]bool{
+		"skill_body_too_large": true,
+	}
+)
 
 func isSemverMajorBelow(raw string, maxMajor int) bool {
 	s := strings.TrimSpace(raw)
@@ -406,6 +417,24 @@ func isLegacyPreV3RepoSpecialist(repoRel string, isRepoSpec bool, fm map[string]
 		return false
 	}
 	return strings.TrimSpace(fm["stewardkit_version"]) != "" || isSemverMajorBelow(fm["maldrek_version"], 3)
+}
+
+func isLegacyPreV3_1RepoSpecialist(repoRel string, isRepoSpec bool, fm map[string]string) bool {
+	if repoRel == "" {
+		return false
+	}
+	isLegacyPath := strings.HasPrefix(strings.ToLower(repoRel), ".stewardkit/specialists/")
+	if !isRepoSpec && !isLegacyPath {
+		return false
+	}
+	if isLegacyPreV3RepoSpecialist(repoRel, isRepoSpec, fm) {
+		return true
+	}
+	if fm == nil {
+		return false
+	}
+	sv, ok := version.ParseSemVer(fm["maldrek_version"])
+	return ok && version.CompareSemVer(sv, legacyBodySizeThreshold) < 0
 }
 
 func allSkillErrorsInSet(errs []skills.ValidationIssue, allowed map[string]bool) bool {
@@ -603,10 +632,18 @@ func resolveSkillMetaFromData(
 				detail = "failed Gate A-E validation"
 			}
 			if valRes != nil && isLegacyPreV3RepoSpecialist(repoRel, isRepoSpec, fm) &&
-				allSkillErrorsInSet(valRes.Errors, legacyGateDDowngradableCodes) {
+				allSkillErrorsInSet(valRes.Errors, legacyPreV3DowngradableCodes) {
 				meta.legacyGateDWarning = fmt.Sprintf(
 					"Legacy pre-v3 repo specialist %q has Gate D body drift (%s). Allowed during migration; update its Markdown body + generated_at via specialist-author and run 'maldrek skills sync-metadata'.",
 					safePath,
+					detail,
+				)
+			} else if valRes != nil && isLegacyPreV3_1RepoSpecialist(repoRel, isRepoSpec, fm) &&
+				allSkillErrorsInSet(valRes.Errors, legacyPreV3_1DowngradableCodes) {
+				meta.legacyGateDWarning = fmt.Sprintf(
+					"Legacy pre-v3.1.0 repo specialist %q exceeds the %d-byte skill body cap (%s). Allowed during migration; tighten its Markdown body losslessly + update generated_at via specialist-author and run 'maldrek skills sync-metadata'.",
+					safePath,
+					harnesses.AntigravityMaxSkillBodyBytes,
 					detail,
 				)
 			} else {

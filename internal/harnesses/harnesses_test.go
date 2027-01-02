@@ -84,6 +84,12 @@ func TestCanonicalSpecsMatchConfigValidHarnessesAndMetadata(t *testing.T) {
 	if harnesses.AntigravityMaxRuleBytes != 24_000 {
 		t.Errorf("AntigravityMaxRuleBytes = %d, want 24000", harnesses.AntigravityMaxRuleBytes)
 	}
+	if harnesses.AntigravitySkillBodyWarnBytes != 20_000 {
+		t.Errorf("AntigravitySkillBodyWarnBytes = %d, want 20000", harnesses.AntigravitySkillBodyWarnBytes)
+	}
+	if harnesses.AntigravityMaxSkillBodyBytes != 24_000 {
+		t.Errorf("AntigravityMaxSkillBodyBytes = %d, want 24000", harnesses.AntigravityMaxSkillBodyBytes)
+	}
 	if harnesses.AntigravityMaxSuggestedPrompts != 3 {
 		t.Errorf("AntigravityMaxSuggestedPrompts = %d, want 3", harnesses.AntigravityMaxSuggestedPrompts)
 	}

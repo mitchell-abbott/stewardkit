@@ -166,8 +166,9 @@ func lstatNoSymlink(rootHandle *os.Root, rel string) (os.FileInfo, error) {
 	return info, nil
 }
 
-// listMaldrekSkillDocs enumerates `skills/maldrek-*/SKILL.md` strictly inside
-// rootHandle without using filepath.Walk/WalkDir or following symlinks/junctions.
+// listMaldrekSkillDocs enumerates `skills/maldrek-*/SKILL.md` and regular
+// `skills/maldrek-*/references/*.md` strictly inside rootHandle without using
+// filepath.Walk/WalkDir or following symlinks/junctions.
 func listMaldrekSkillDocs(rootHandle *os.Root) ([]string, error) {
 	linfo, err := lstatNoSymlink(rootHandle, "skills")
 	if err != nil {
@@ -203,6 +204,42 @@ func listMaldrekSkillDocs(rootHandle *os.Root) ([]string, error) {
 			continue
 		}
 		paths = append(paths, subRel+"/SKILL.md")
+
+		refsRel := subRel + "/references"
+		refsInfo, refsErr := lstatNoSymlink(rootHandle, refsRel)
+		if refsErr != nil {
+			if errors.Is(refsErr, os.ErrNotExist) {
+				continue
+			}
+			return nil, refsErr
+		}
+		if !refsInfo.IsDir() {
+			continue
+		}
+		refsDir, openErr := rootHandle.Open(refsRel)
+		if openErr != nil {
+			return nil, openErr
+		}
+		refEntries, readErr := refsDir.ReadDir(-1)
+		_ = refsDir.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		for _, rent := range refEntries {
+			rname := rent.Name()
+			if rname == ".DS_Store" || !strings.HasSuffix(strings.ToLower(rname), ".md") {
+				continue
+			}
+			refRel := refsRel + "/" + rname
+			refInfo, rstatErr := lstatNoSymlink(rootHandle, refRel)
+			if rstatErr != nil {
+				return nil, rstatErr
+			}
+			if !refInfo.Mode().IsRegular() {
+				continue
+			}
+			paths = append(paths, refRel)
+		}
 	}
 	sort.Strings(paths)
 	return paths, nil

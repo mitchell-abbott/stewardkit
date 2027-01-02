@@ -171,11 +171,14 @@ func redactAnyValue(v any) any {
 	}
 }
 
+const maxHookBinPathBytes = 4096
+
 // GitHookOptions configures InstallGitHooks, UninstallGitHooks, StatusGitHooks, and RunGitHook.
 type GitHookOptions struct {
 	Hooks    []string          `json:"hooks,omitempty"`
 	Force    bool              `json:"force,omitempty"`
 	BaseRef  string            `json:"base_ref,omitempty"`
+	BinPath  string            `json:"bin_path,omitempty"`
 	HomeDir  string            `json:"home_dir,omitempty"`
 	Config   *config.Config    `json:"-"`
 	Env      map[string]string `json:"-"`
@@ -192,6 +195,7 @@ func (o *GitHookOptions) RedactedCopy() GitHookOptions {
 		Hooks:    prescreens.RedactStringSlice(o.Hooks),
 		Force:    o.Force,
 		BaseRef:  prescreens.RedactSecretsInText(o.BaseRef),
+		BinPath:  prescreens.RedactSecretsInText(o.BinPath),
 		HomeDir:  prescreens.RedactSecretsInText(o.HomeDir),
 		Config:   o.Config,
 		Env:      o.Env,
@@ -210,6 +214,7 @@ type HookInstallResult struct {
 	OK          bool     `json:"ok"`
 	Mode        string   `json:"mode"`
 	HooksDir    string   `json:"hooks_dir"`
+	BinPath     string   `json:"bin_path,omitempty"`
 	Installed   []string `json:"installed"`
 	Skipped     []string `json:"skipped"`
 	Uninstalled []string `json:"uninstalled"`
@@ -231,6 +236,7 @@ func (r *HookInstallResult) RedactedCopy() HookInstallResult {
 		OK:          r.OK,
 		Mode:        prescreens.RedactSecretsInText(r.Mode),
 		HooksDir:    prescreens.RedactSecretsInText(r.HooksDir),
+		BinPath:     prescreens.RedactSecretsInText(r.BinPath),
 		Installed:   prescreens.RedactStringSlice(r.Installed),
 		Skipped:     prescreens.RedactStringSlice(r.Skipped),
 		Uninstalled: prescreens.RedactStringSlice(r.Uninstalled),

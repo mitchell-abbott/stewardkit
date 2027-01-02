@@ -1087,3 +1087,59 @@ func TestCheckDocsParity_NoInternalLeaks(t *testing.T) {
 		})
 	}
 }
+
+func TestLegacyPythonDriftScansSkillReferences(t *testing.T) {
+	t.Parallel()
+
+	t.Run("catches_legacy_drift_in_reference_md", func(t *testing.T) {
+		t.Parallel()
+		files := buildSyntheticRepoFiles(t)
+		files["skills/maldrek-init/references/details.md"] = "# Details\nRun `pip install maldrek` to install.\n"
+		dir := materializeSyntheticRepo(t, t.TempDir(), files)
+
+		report, err := CheckDocsParity(dir)
+		if err != nil {
+			t.Fatalf("CheckDocsParity error: %v", err)
+		}
+		chk := findCheck(t, report, checkNoLegacyPythonDrift)
+		if chk.OK || len(chk.Violations) == 0 {
+			t.Fatalf("expected %s violation for legacy drift in references/details.md, got %+v", checkNoLegacyPythonDrift, chk)
+		}
+		found := false
+		for _, v := range chk.Violations {
+			if v.File == "skills/maldrek-init/references/details.md" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("expected violation on skills/maldrek-init/references/details.md, got %+v", chk.Violations)
+		}
+	})
+
+	t.Run("rejects_symlink_in_references_dir", func(t *testing.T) {
+		t.Parallel()
+		dir := materializeSyntheticRepo(t, t.TempDir(), buildSyntheticRepoFiles(t))
+		refsDir := filepath.Join(dir, "skills", "maldrek-init", "references")
+		if err := os.MkdirAll(refsDir, 0o755); err != nil {
+			t.Fatalf("mkdir references: %v", err)
+		}
+		outside := filepath.Join(t.TempDir(), "outside.md")
+		if err := os.WriteFile(outside, []byte("# Outside\n"), 0o644); err != nil {
+			t.Fatalf("write outside: %v", err)
+		}
+		if err := os.Symlink(outside, filepath.Join(refsDir, "linked.md")); err != nil {
+			t.Skipf("symlinks unavailable in test environment: %v", err)
+		}
+
+		rootHandle, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatalf("os.OpenRoot: %v", err)
+		}
+		defer rootHandle.Close()
+
+		if _, err := listMaldrekSkillDocs(rootHandle); !errors.Is(err, fsutil.ErrSymlinkOrJunction) {
+			t.Fatalf("listMaldrekSkillDocs() error = %v, want ErrSymlinkOrJunction", err)
+		}
+	})
+}

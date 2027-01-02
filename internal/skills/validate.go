@@ -19,6 +19,7 @@ import (
 
 	"github.com/mitchell-abbott/maldrek/v3/internal/config"
 	"github.com/mitchell-abbott/maldrek/v3/internal/fsutil"
+	"github.com/mitchell-abbott/maldrek/v3/internal/harnesses"
 	"github.com/mitchell-abbott/maldrek/v3/internal/markers"
 	"github.com/mitchell-abbott/maldrek/v3/internal/prescreens"
 )
@@ -836,6 +837,29 @@ func ValidateTailoredSkillContent(
 				"tailored skill body is too thin (%d non-whitespace chars; require >= %d)",
 				parsedBody.totalBodyRunes,
 				minTailoredBodyRunes,
+			),
+		)
+	}
+	bodyBytes := SkillBodyByteLen(content)
+	if bodyBytes > harnesses.AntigravityMaxSkillBodyBytes {
+		addErr(
+			"skill_body_too_large",
+			"",
+			fmt.Sprintf(
+				"tailored skill Markdown body is %d bytes (exceeds maximum of %d bytes); tighten wording losslessly and update generated_at",
+				bodyBytes,
+				harnesses.AntigravityMaxSkillBodyBytes,
+			),
+		)
+	} else if bodyBytes > harnesses.AntigravitySkillBodyWarnBytes {
+		addWarn(
+			"skill_body_near_limit",
+			"",
+			fmt.Sprintf(
+				"tailored skill Markdown body is %d bytes (exceeds %d-byte advisory threshold, approaching Antigravity's %d-byte truncation limit); tighten wording losslessly and update generated_at",
+				bodyBytes,
+				harnesses.AntigravitySkillBodyWarnBytes,
+				harnesses.AntigravityMaxSkillBodyBytes,
 			),
 		)
 	}

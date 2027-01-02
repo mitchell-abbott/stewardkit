@@ -302,6 +302,81 @@ func TestUniversalHarnessParityContract(t *testing.T) {
 				if _, statErr := os.Stat(mutatePath); !os.IsNotExist(statErr) {
 					t.Errorf("uninstall(%q) left managed file %s behind (err=%v)", spec.ID, mutatePath, statErr)
 				}
+
+				// Verify references/*.md copy, doctor drift detection, and clean uninstall via synthetic KitRoot.
+				synthKit := t.TempDir()
+				writeSynth := func(rel, data string) {
+					t.Helper()
+					full := filepath.Join(synthKit, filepath.FromSlash(rel))
+					if mkErr := os.MkdirAll(filepath.Dir(full), 0o755); mkErr != nil {
+						t.Fatalf("mkdir %s: %v", full, mkErr)
+					}
+					if wrErr := os.WriteFile(full, []byte(data), 0o644); wrErr != nil {
+						t.Fatalf("write %s: %v", full, wrErr)
+					}
+				}
+				writeSynth("plugin.json", `{"name":"maldrek","description":"Test kit"}`)
+				writeSynth(".claude-plugin/plugin.json", `{"name":"maldrek","skills":"./skills"}`)
+				writeSynth("rules/AGENTS.md", "# Rules\n")
+				for _, sname := range installer.ManagedSkillNames {
+					writeSynth("skills/"+sname+"/SKILL.md", "---\nname: "+sname+"\ndescription: Test skill\n---\n\n## When to use\nA.\n\n## Procedure\nB.\n\n## Pitfalls\nC.\n\n## Verification\nD.\n")
+				}
+				const refRelSub = "skills/maldrek-init/references/contract.md"
+				writeSynth(refRelSub, "# Contract\nCanonical.\n")
+
+				refHome := t.TempDir()
+				if _, rErr := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+					KitRoot:   synthKit,
+					HomeDir:   refHome,
+					Harnesses: []string{spec.ID},
+					Mode:      "copy",
+					Env:       env,
+					Platform:  runtime.GOOS,
+				}); rErr != nil {
+					t.Fatalf("InstallGlobal synthetic refs(%q): %v", spec.ID, rErr)
+				}
+				refPaths, rErr := harnesses.ResolveSpecPaths(spec, config.ResolveOptions{HomeDir: refHome, Platform: runtime.GOOS, Env: env})
+				if rErr != nil {
+					t.Fatalf("ResolveSpecPaths synthetic(%q): %v", spec.ID, rErr)
+				}
+				installedRef := filepath.Join(refPaths.GlobalDir, "maldrek-init", "references", "contract.md")
+				if spec.GlobalKind == harnesses.GlobalKindPlugin {
+					installedRef = filepath.Join(refPaths.GlobalDir, "skills", "maldrek-init", "references", "contract.md")
+				}
+				refBytes, readErr := os.ReadFile(installedRef)
+				if readErr != nil || string(refBytes) != "# Contract\nCanonical.\n" {
+					t.Fatalf("synthetic ref mismatch for %q (%s): bytes=%q err=%v", spec.ID, installedRef, refBytes, readErr)
+				}
+				if wErr := os.WriteFile(installedRef, []byte("# Contract\nMutated.\n"), 0o644); wErr != nil {
+					t.Fatalf("mutate synthetic ref for %q: %v", spec.ID, wErr)
+				}
+				refStaleRep, dErr := doctor.RunDoctor(ctx, repo, doctor.DoctorOptions{
+					KitRoot:                 synthKit,
+					HomeDir:                 refHome,
+					AllowMissingSpecialists: true,
+					Env:                     env,
+					Platform:                runtime.GOOS,
+				})
+				if dErr != nil {
+					t.Fatalf("RunDoctor synthetic refs(%q): %v", spec.ID, dErr)
+				}
+				refStaleCheck, ok := findGlobalInstallCheck(refStaleRep)
+				if !ok || refStaleCheck.Status != checks.StatusWarn || !strings.Contains(refStaleCheck.Detail, "references/contract.md") {
+					t.Errorf("synthetic ref drift for %q = %+v, want WARN mentioning references/contract.md", spec.ID, refStaleCheck)
+				}
+				if _, uErr := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+					KitRoot:   synthKit,
+					HomeDir:   refHome,
+					Harnesses: []string{spec.ID},
+					Uninstall: true,
+					Env:       env,
+					Platform:  runtime.GOOS,
+				}); uErr != nil {
+					t.Fatalf("uninstall synthetic refs(%q): %v", spec.ID, uErr)
+				}
+				if _, statErr := os.Stat(installedRef); !os.IsNotExist(statErr) {
+					t.Errorf("uninstall synthetic refs(%q) left %s behind (err=%v)", spec.ID, installedRef, statErr)
+				}
 			})
 		}
 	})

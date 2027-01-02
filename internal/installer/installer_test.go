@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	maldrek "github.com/mitchell-abbott/maldrek/v3"
 	"github.com/mitchell-abbott/maldrek/v3/internal/checks"
 	"github.com/mitchell-abbott/maldrek/v3/internal/config"
 	"github.com/mitchell-abbott/maldrek/v3/internal/harnesses"
@@ -1910,4 +1911,241 @@ func TestInstallerCanonicalRulesAndFindKitRootHonorInjectedEnv(t *testing.T) {
 	}); missingErr == nil || missing != "" {
 		t.Fatalf("FindKitRoot with lookupEnv omitting HOME = (%q, %v), want (\"\", error)", missing, missingErr)
 	}
+}
+
+func TestInstallGlobalHandlesSkillReferencesSubtree(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	for _, mode := range []string{"copy", "symlink"} {
+		mode := mode
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			tmp := t.TempDir()
+			kit := makeFakeKit(t, tmp)
+			refFile := filepath.Join(kit, "skills", "maldrek-init", "references", "lifecycle.md")
+			if err := os.MkdirAll(filepath.Dir(refFile), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			refContent := []byte("# Lifecycle\nReference details.\n")
+			if err := os.WriteFile(refFile, refContent, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			home := filepath.Join(tmp, "home")
+			env := map[string]string{"HOME": home, "USERPROFILE": home}
+			actions, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+				KitRoot:   kit,
+				HomeDir:   home,
+				Harnesses: []string{"antigravity", "claude"},
+				Mode:      mode,
+				Env:       env,
+				Platform:  runtime.GOOS,
+			})
+			if err != nil {
+				if mode == "symlink" && runtime.GOOS == "windows" {
+					t.Skipf("symlinks unavailable on Windows: %v", err)
+				}
+				t.Fatalf("InstallGlobal(%s): %v", mode, err)
+			}
+			if len(actions) == 0 {
+				t.Fatalf("InstallGlobal(%s) returned 0 actions", mode)
+			}
+
+			agRef := filepath.Join(home, ".gemini", "config", "plugins", "maldrek", "skills", "maldrek-init", "references", "lifecycle.md")
+			claudeRef := filepath.Join(home, ".claude", "skills", "maldrek-init", "references", "lifecycle.md")
+			for _, p := range []string{agRef, claudeRef} {
+				got, rerr := os.ReadFile(p)
+				if rerr != nil {
+					t.Fatalf("expected installed ref %s: %v", p, rerr)
+				}
+				if string(got) != string(refContent) {
+					t.Fatalf("installed ref %s = %q, want %q", p, got, refContent)
+				}
+			}
+
+			// Re-running InstallGlobal in copy mode is idempotent, and mutating a ref triggers update.
+			if mode == "copy" {
+				again, aerr := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+					KitRoot:   kit,
+					HomeDir:   home,
+					Harnesses: []string{"antigravity", "claude"},
+					Mode:      "copy",
+					Env:       env,
+					Platform:  runtime.GOOS,
+				})
+				if aerr != nil {
+					t.Fatalf("idempotent InstallGlobal(copy): %v", aerr)
+				}
+				for _, act := range again {
+					if act.Action != "unchanged" {
+						t.Errorf("expected unchanged on idempotent re-run, got %+v", act)
+					}
+				}
+
+				// Mutate installed references/lifecycle.md and verify re-install updates and restores bytes.
+				if err := os.WriteFile(agRef, []byte("# Lifecycle\nDrifted.\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				repaired, rerr := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+					KitRoot:   kit,
+					HomeDir:   home,
+					Harnesses: []string{"antigravity", "claude"},
+					Mode:      "copy",
+					Env:       env,
+					Platform:  runtime.GOOS,
+				})
+				if rerr != nil {
+					t.Fatalf("repair InstallGlobal(copy): %v", rerr)
+				}
+				sawAGUpdate := false
+				for _, act := range repaired {
+					if act.Harness == "antigravity" && act.Action == "copy" {
+						sawAGUpdate = true
+					}
+				}
+				if !sawAGUpdate {
+					t.Errorf("expected antigravity Action == copy (refresh) after ref drift, got %+v", repaired)
+				}
+				got, readErr := os.ReadFile(agRef)
+				if readErr != nil || string(got) != string(refContent) {
+					t.Fatalf("repaired ref %s = (%q, %v), want %q", agRef, got, readErr, refContent)
+				}
+			}
+
+			// Uninstall removes the skill directory including references/.
+			if _, uerr := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+				KitRoot:   kit,
+				HomeDir:   home,
+				Harnesses: []string{"antigravity", "claude"},
+				Uninstall: true,
+				Env:       env,
+				Platform:  runtime.GOOS,
+			}); uerr != nil {
+				t.Fatalf("InstallGlobal uninstall(%s): %v", mode, uerr)
+			}
+			for _, p := range []string{agRef, claudeRef} {
+				if _, serr := os.Stat(p); !os.IsNotExist(serr) {
+					t.Errorf("uninstall(%s) left %s behind (err=%v)", mode, p, serr)
+				}
+			}
+		})
+	}
+
+	t.Run("embedded_kit_copy_drift_and_uninstall", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		env := map[string]string{"HOME": home, "USERPROFILE": home}
+		refs := []string{
+			"skills/maldrek-init/references/flags-and-config-lifecycle.md",
+			"skills/maldrek-sweep/references/cli-flags-and-state-machine.md",
+		}
+		wantBytes := make(map[string][]byte, len(refs))
+		for _, r := range refs {
+			data, err := maldrek.KitAssets.ReadFile(r)
+			if err != nil {
+				t.Fatalf("ReadFile(%q): %v", r, err)
+			}
+			wantBytes[r] = data
+		}
+
+		if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+			KitRoot:   "",
+			HomeDir:   home,
+			Harnesses: []string{"antigravity", "claude"},
+			Mode:      "copy",
+			Env:       env,
+			Platform:  runtime.GOOS,
+		}); err != nil {
+			t.Fatalf("InstallGlobal(embedded): %v", err)
+		}
+
+		installedPath := func(harness, rel string) string {
+			if harness == "antigravity" {
+				return filepath.Join(home, ".gemini", "config", "plugins", "maldrek", filepath.FromSlash(rel))
+			}
+			return filepath.Join(home, ".claude", filepath.FromSlash(rel))
+		}
+		for _, r := range refs {
+			for _, h := range []string{"antigravity", "claude"} {
+				p := installedPath(h, r)
+				got, err := os.ReadFile(p)
+				if err != nil {
+					t.Fatalf("missing embedded ref %s: %v", p, err)
+				}
+				if string(got) != string(wantBytes[r]) {
+					t.Fatalf("embedded ref %s mismatch", p)
+				}
+			}
+		}
+
+		// Idempotent re-run reports unchanged.
+		again, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+			KitRoot:   "",
+			HomeDir:   home,
+			Harnesses: []string{"antigravity", "claude"},
+			Mode:      "copy",
+			Env:       env,
+			Platform:  runtime.GOOS,
+		})
+		if err != nil {
+			t.Fatalf("idempotent InstallGlobal(embedded): %v", err)
+		}
+		for _, act := range again {
+			if act.Action != "unchanged" {
+				t.Errorf("expected unchanged on embedded re-run, got %+v", act)
+			}
+		}
+
+		// Mutating one embedded reference triggers update and restores canonical bytes.
+		mutRel := refs[0]
+		mutPath := installedPath("claude", mutRel)
+		if err := os.WriteFile(mutPath, []byte("# Drifted\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		repaired, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+			KitRoot:   "",
+			HomeDir:   home,
+			Harnesses: []string{"antigravity", "claude"},
+			Mode:      "copy",
+			Env:       env,
+			Platform:  runtime.GOOS,
+		})
+		if err != nil {
+			t.Fatalf("repair InstallGlobal(embedded): %v", err)
+		}
+		sawClaudeUpdate := false
+		for _, act := range repaired {
+			if act.Harness == "claude" && strings.HasSuffix(act.Target, "maldrek-init") && act.Action == "copy" {
+				sawClaudeUpdate = true
+			}
+		}
+		if !sawClaudeUpdate {
+			t.Errorf("expected claude maldrek-init Action == copy (refresh) after embedded ref drift, got %+v", repaired)
+		}
+		got, err := os.ReadFile(mutPath)
+		if err != nil || string(got) != string(wantBytes[mutRel]) {
+			t.Fatalf("repaired embedded ref %s mismatch (err=%v)", mutPath, err)
+		}
+
+		// Uninstall removes all installed embedded references cleanly.
+		if _, err := installer.InstallGlobal(ctx, installer.InstallGlobalOptions{
+			KitRoot:   "",
+			HomeDir:   home,
+			Harnesses: []string{"antigravity", "claude"},
+			Uninstall: true,
+			Env:       env,
+			Platform:  runtime.GOOS,
+		}); err != nil {
+			t.Fatalf("uninstall InstallGlobal(embedded): %v", err)
+		}
+		for _, r := range refs {
+			for _, h := range []string{"antigravity", "claude"} {
+				p := installedPath(h, r)
+				if _, serr := os.Stat(p); !os.IsNotExist(serr) {
+					t.Errorf("embedded uninstall left %s behind (err=%v)", p, serr)
+				}
+			}
+		}
+	})
 }

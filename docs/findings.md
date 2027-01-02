@@ -6,7 +6,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Status | Next Gate |
 | --- | --- | --- | --- |
-| `fix/parallel-test-global-races` | — | Completed (Jan 1, 2027, 11:19 PM CST) | Round 1 frozen 3-pass sweep (code-review, refactoring, triage) cleared with 0 kept findings; serialized TestInspectLegacyCIWorkflowAndPinResolution (version.Version) and TestSyncRepoSpecialistsMetadata (syncWriteFileAtomicInRoot) and registered both in allowedSerialTests. |
+| `feat/skill-body-size-cap` | Jan 2, 2027, 12:49 AM CST | Completed (Jan 2, 2027, 1:44 AM CST) | Round 2 frozen 8-pass sweep clean (0 kept findings; 0/0/0/0 security, performance, and blind docs-clarity) on feat/skill-body-size-cap: enforced two-band skill body-size cap (20,000 B warn / 24,000 B fail), progressive-disclosure references/ support and drift checks across all 17 harnesses, lossless tightening of bundled skills and repo specialists under 19,500 B body, and full test/docs parity. |
 
 ## Active Branch Steps & Kept Findings
 
@@ -86,6 +86,7 @@ Tracks active branch progress, review rounds, kept findings, and follow-ups for 
 
 | Branch | Started (CT) | Merged (CT) | Merge Commit | Summary |
 | --- | --- | --- | --- | --- |
+| `feat/skill-body-size-cap` | Jan 2, 2027, 12:49 AM CST | Jan 2, 2027, 1:44 AM CST | — | Round 2 frozen 8-pass sweep clean (0 kept findings; 0/0/0/0 security, performance, and blind docs-clarity) on feat/skill-body-size-cap: enforced two-band skill body-size cap (20,000 B warn / 24,000 B fail), progressive-disclosure references/ support and drift checks across all 17 harnesses, lossless tightening of bundled skills and repo specialists under 19,500 B body, and full test/docs parity. |
 | `fix/parallel-test-global-races` | — | Jan 1, 2027, 11:19 PM CST | — | Round 1 frozen 3-pass sweep (code-review, refactoring, triage) cleared with 0 kept findings; serialized TestInspectLegacyCIWorkflowAndPinResolution (version.Version) and TestSyncRepoSpecialistsMetadata (syncWriteFileAtomicInRoot) and registered both in allowedSerialTests. |
 | `perf/windows-ci-parallelism-and-sharding` | Jan 1, 2027, 8:57 PM CST | Jan 1, 2027, 10:40 PM CST | — | Round 4 frozen 7-pass sweep clean (0 kept findings, 0/0/0/0 security & performance tallies) on perf/windows-ci-parallelism-and-sharding; ready for squash PR to release/next. |
 | `feat/structural-stack-manifest-hash` | — | Jan 1, 2027, 8:00 PM CST | — | Round 1 frozen 7-pass sweep clean (0 kept findings, 0/0/0/0 security/docs-clarity) on canonical structural stack_manifest_hash. |

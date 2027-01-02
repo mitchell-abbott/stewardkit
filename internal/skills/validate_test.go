@@ -1649,11 +1649,30 @@ func TestValidateRound2SecurityAndRegressionFixes(t *testing.T) {
 		start := time.Now()
 		res, err := ValidateTailoredSkillContent(context.Background(), "SKILL.md", bigDoc, ValidateTailoredOptions{Domain: "backend"})
 		elapsed := time.Since(start)
-		if err != nil || !res.OK {
-			t.Fatalf("expected large benign skill to pass, err=%v ok=%v errors=%+v", err, res.OK, res.Errors)
+		if err != nil {
+			t.Fatalf("unexpected error on 50 KiB stress doc: %v", err)
+		}
+		if res.OK || len(res.Errors) != 1 || res.Errors[0].Code != "skill_body_too_large" {
+			t.Fatalf("expected sole error skill_body_too_large on 50 KiB doc, got ok=%v errors=%+v", res.OK, res.Errors)
 		}
 		if budget := testutil.LinearBudget(5 * time.Second); elapsed > budget {
 			t.Errorf("ValidateTailoredSkillContent stress took %v (> %v, non-linear regression)", elapsed, budget)
+		}
+
+		// Clean-pass ~19,000 B subcheck.
+		cleanPad := strings.Repeat("- Keep Go handlers deterministic and bounded.\n", 360)
+		cleanDoc := baseBackend + "\n" + cleanPad
+		cleanRes, err := ValidateTailoredSkillContent(context.Background(), "SKILL.md", cleanDoc, ValidateTailoredOptions{Domain: "backend"})
+		if err != nil || !cleanRes.OK || len(cleanRes.Warnings) != 0 {
+			t.Fatalf("expected ~19 KB clean doc to pass with 0 warnings, bodyBytes=%d err=%v ok=%v warns=%+v errs=%+v", SkillBodyByteLen(cleanDoc), err, cleanRes.OK, cleanRes.Warnings, cleanRes.Errors)
+		}
+
+		// Warn-pass 20,001..24,000 B subcheck.
+		warnPad := strings.Repeat("- Keep Go handlers deterministic and bounded.\n", 440)
+		warnDoc := baseBackend + "\n" + warnPad
+		warnRes, err := ValidateTailoredSkillContent(context.Background(), "SKILL.md", warnDoc, ValidateTailoredOptions{Domain: "backend"})
+		if err != nil || !warnRes.OK || len(warnRes.Warnings) != 1 || warnRes.Warnings[0].Code != "skill_body_near_limit" {
+			t.Fatalf("expected 20-24 KB doc to warn with skill_body_near_limit and OK=true, bodyBytes=%d err=%v ok=%v warns=%+v errs=%+v", SkillBodyByteLen(warnDoc), err, warnRes.OK, warnRes.Warnings, warnRes.Errors)
 		}
 	})
 }
@@ -3036,5 +3055,159 @@ func TestNormalizeAntiPoisonTextZeroAllocFastPath(t *testing.T) {
 		if got := normalizeAntiPoisonText(tc.in); got != tc.want {
 			t.Errorf("normalizeAntiPoisonText(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestSkillBodyByteLenAndTwoBandCap(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ExtractSkillMarkdownBodyAndByteLen", func(t *testing.T) {
+		t.Parallel()
+		lf := "---\nname: demo\ndescription: A valid demo skill description\n---\n\nhello\nworld\n"
+		if got := ExtractSkillMarkdownBody(lf); got != "hello\nworld" {
+			t.Fatalf("LF body = %q, want %q", got, "hello\nworld")
+		}
+		if got := SkillBodyByteLen(lf); got != len("hello\nworld") {
+			t.Fatalf("LF len = %d, want %d", got, len("hello\nworld"))
+		}
+
+		// UTF-8 BOM stripped before frontmatter detection.
+		bom := "\ufeff" + lf
+		if got := SkillBodyByteLen(bom); got != len("hello\nworld") {
+			t.Fatalf("BOM len = %d, want %d", got, len("hello\nworld"))
+		}
+
+		// Interior CRLF preserved conservatively so Windows never undercounts.
+		crlf := "---\r\nname: demo\r\ndescription: A valid demo skill description\r\n---\r\n\r\nhello\r\nworld\r\n"
+		if got := ExtractSkillMarkdownBody(crlf); got != "hello\r\nworld" {
+			t.Fatalf("CRLF body = %q, want %q", got, "hello\r\nworld")
+		}
+		if got := SkillBodyByteLen(crlf); got != len("hello\r\nworld") {
+			t.Fatalf("CRLF len = %d, want %d", got, len("hello\r\nworld"))
+		}
+
+		// Missing frontmatter falls back to trimmed content.
+		noFM := "\ufeff  # Heading\nbody line  \n"
+		if got := ExtractSkillMarkdownBody(noFM); got != "# Heading\nbody line" {
+			t.Fatalf("no-FM body = %q, want %q", got, "# Heading\nbody line")
+		}
+	})
+
+	t.Run("ExactTwoBandBoundaries", func(t *testing.T) {
+		t.Parallel()
+		base := makeRichDomainSkill("backend", "1.2.1", "none", "none", "2026-07-01T12:00:00Z")
+		makeSized := func(targetBytes int) string {
+			t.Helper()
+			cur := SkillBodyByteLen(base)
+			if targetBytes < cur {
+				t.Fatalf("target %d < base body len %d", targetBytes, cur)
+			}
+			delta := targetBytes - cur
+			if delta == 0 {
+				return base
+			}
+			return strings.TrimRight(base, "\n") + "\n" + strings.Repeat("a", delta-1) + "\n"
+		}
+
+		cases := []struct {
+			name     string
+			bytes    int
+			wantOK   bool
+			wantErr  string
+			wantWarn string
+		}{
+			{name: "20000_clean", bytes: 20_000, wantOK: true},
+			{name: "20001_warn", bytes: 20_001, wantOK: true, wantWarn: "skill_body_near_limit"},
+			{name: "24000_warn", bytes: 24_000, wantOK: true, wantWarn: "skill_body_near_limit"},
+			{name: "24001_fail", bytes: 24_001, wantOK: false, wantErr: "skill_body_too_large"},
+		}
+		for _, tc := range cases {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				doc := makeSized(tc.bytes)
+				if got := SkillBodyByteLen(doc); got != tc.bytes {
+					t.Fatalf("SkillBodyByteLen = %d, want %d", got, tc.bytes)
+				}
+				res, err := ValidateTailoredSkillContent(context.Background(), "SKILL.md", doc, ValidateTailoredOptions{Domain: "backend"})
+				if err != nil {
+					t.Fatalf("ValidateTailoredSkillContent error: %v", err)
+				}
+				if res.OK != tc.wantOK {
+					t.Fatalf("OK = %v, want %v (errs=%+v warns=%+v)", res.OK, tc.wantOK, res.Errors, res.Warnings)
+				}
+				if tc.wantErr == "" && len(res.Errors) != 0 {
+					t.Fatalf("unexpected errors: %+v", res.Errors)
+				}
+				if tc.wantErr != "" {
+					if len(res.Errors) != 1 || res.Errors[0].Code != tc.wantErr {
+						t.Fatalf("errors = %+v, want sole %s", res.Errors, tc.wantErr)
+					}
+				}
+				if tc.wantWarn == "" && len(res.Warnings) != 0 {
+					t.Fatalf("unexpected warnings: %+v", res.Warnings)
+				}
+				if tc.wantWarn != "" {
+					if len(res.Warnings) != 1 || res.Warnings[0].Code != tc.wantWarn {
+						t.Fatalf("warnings = %+v, want sole %s", res.Warnings, tc.wantWarn)
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestRenderTailorBriefTwoBandAndModeAgnosticGuidance(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		mode    string
+		storage TailoredStorageKind
+	}{
+		{name: "global_cache", mode: "global", storage: TailoredStorageCache},
+		{name: "project_repo", mode: "project", storage: TailoredStorageRepo},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pkt := &RepoContextPacket{
+				RepoCacheID: "demo-1234567890ab",
+				Languages:   []string{"Go"},
+				Policy: RepoPolicyCues{
+					Mode:    tc.mode,
+					Profile: "strict",
+				},
+				Fingerprint: TailorFingerprint{
+					MaldrekVersion:    "3.1.0",
+					StackManifestHash: "none",
+					RulesHash:         "none",
+				},
+			}
+			brief, err := RenderTailorBrief(TailorBriefOptions{
+				Domain:  "backend",
+				Context: pkt,
+				Storage: tc.storage,
+				Now:     func() time.Time { return time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC) },
+			})
+			if err != nil {
+				t.Fatalf("RenderTailorBrief error: %v", err)
+			}
+			for _, needle := range []string{
+				"Body Size Cap & Anti-Duplication",
+				"24000",
+				"20000",
+				"skill_body_near_limit",
+				"skill_body_too_large",
+				"only when present",
+				"maldrek <cmd> --help",
+			} {
+				if !strings.Contains(brief, needle) {
+					t.Errorf("brief missing %q", needle)
+				}
+			}
+			if tc.storage == TailoredStorageCache && strings.Contains(brief, "AGENTS.md") {
+				t.Errorf("global cache brief must not assume AGENTS.md exists")
+			}
+		})
 	}
 }

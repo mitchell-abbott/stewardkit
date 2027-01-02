@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/mitchell-abbott/maldrek/v3/internal/config"
+	"github.com/mitchell-abbott/maldrek/v3/internal/harnesses"
 	"github.com/mitchell-abbott/maldrek/v3/internal/perfspecs"
 	"github.com/mitchell-abbott/maldrek/v3/internal/prescreens"
 )
@@ -1081,6 +1082,12 @@ func RenderTailorBrief(opts TailorBriefOptions) (string, error) {
 	fmt.Fprintf(&b, "## %d. Authoring Quality, Stack-Grounding & Hard-Ban Requirements\n\n", sec)
 	b.WriteString("- **Anti-Stub Mandate**: Every one of the six required sections must contain concrete, actionable, repo-grounded engineering guidance. Never emit placeholder text, TODOs, empty bullets, or generic one-line summaries.\n")
 	b.WriteString("- **Terse-Dense Craft Mandate**: Write terse, high-density imperative rules with exact file paths, symbols, and commands — zero filler intros, hedging, or generic prose — while still meeting Gate C minimum depth (`>= 2` non-empty content lines and `>= 80` non-whitespace characters per required section, `>= 800` total non-whitespace body characters).\n")
+	fmt.Fprintf(&b, "- **Body Size Cap & Anti-Duplication (Hard Limit)**: Keep the Markdown body (excluding YAML frontmatter) strictly `<= %d` bytes and target `<= %d` bytes (`> %d` bytes emits advisory Gate C warning `skill_body_near_limit`; `> %d` bytes fails closed with `skill_body_too_large` so Antigravity and all harnesses load 100%% of the skill without truncation). Focus on domain-specific stack patterns, invariants, failure modes, pitfalls, and testing idioms; keep `(Hard Blocker)` summaries to one concise line per heading when present; and avoid pasting full CLI flag dumps or repeating repo-wide rules verbatim (reference existing repo rule/architecture docs only when present, or `maldrek <cmd> --help`).\n",
+		harnesses.AntigravityMaxSkillBodyBytes,
+		harnesses.AntigravitySkillBodyWarnBytes,
+		harnesses.AntigravitySkillBodyWarnBytes,
+		harnesses.AntigravityMaxSkillBodyBytes,
+	)
 	fmt.Fprintf(&b, "- **Model/Effort Tier Contract**: Always emit canonical lowercase `recommended_model_tier` (`lightweight`|`standard`|`flagship`|`frontier`) and `recommended_effort` (`low`|`medium`|`high`|`xhigh`) in YAML frontmatter at or above this domain's minimum floor (`%s` / `%s`). Never embed concrete vendor model names inside `SKILL.md`.\n", bp.MinModelTier, bp.MinEffort)
 	b.WriteString("- **Stack-Grounding Mandate**: Anchor invariants, idioms, failure modes, and verification commands directly to this repository's detected languages, runtimes, manifests, dependencies, and configured test command.\n")
 	b.WriteString("- **Secret & Hygiene Mandate**: Never embed credentials, tokens, private keys, or machine-local secret paths in the tailored skill.\n")

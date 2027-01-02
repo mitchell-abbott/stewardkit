@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -115,8 +116,54 @@ func resolveTargetHooks(requested []string) ([]string, error) {
 	return out, nil
 }
 
+func normalizeAndValidateHookBinPath(raw, platform string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if len(trimmed) > maxHookBinPathBytes {
+		return "", newHooksError("invalid --bin path: exceeds %d bytes", maxHookBinPathBytes)
+	}
+	for _, b := range []byte(trimmed) {
+		if b == 0 || b == '\r' || b == '\n' || b < 0x20 || b == 0x7f {
+			return "", newHooksError(
+				"invalid --bin path %q: control characters and newlines are not permitted",
+				prescreens.RedactSecretsInText(trimmed),
+			)
+		}
+	}
+	p := strings.ToLower(strings.TrimSpace(platform))
+	if p == "" {
+		p = runtime.GOOS
+	}
+	if p == "windows" || p == "win32" {
+		trimmed = strings.ReplaceAll(trimmed, "\\", "/")
+	}
+	return trimmed, nil
+}
+
+func escapePOSIXSingleQuoted(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 func renderManagedHookScript(hookName string) string {
-	return fmt.Sprintf("#!/bin/sh\n%s v1 (%s)\nexec maldrek hooks run %s -- \"$@\"\n", ManagedHookMarker, hookName, hookName)
+	return renderManagedHookScriptWithBin(hookName, "")
+}
+
+func renderManagedHookScriptWithBin(hookName, binPath string) string {
+	if binPath == "" {
+		return fmt.Sprintf("#!/bin/sh\n%s v1 (%s)\nexec maldrek hooks run %s -- \"$@\"\n", ManagedHookMarker, hookName, hookName)
+	}
+	escaped := escapePOSIXSingleQuoted(binPath)
+	return fmt.Sprintf(
+		"#!/bin/sh\n%s v1 (%s)\nif [ -x %s ]; then\n  exec %s hooks run %s -- \"$@\"\nfi\nexec maldrek hooks run %s -- \"$@\"\n",
+		ManagedHookMarker,
+		hookName,
+		escaped,
+		escaped,
+		hookName,
+		hookName,
+	)
 }
 
 func resolveGitHooksDir(ctx context.Context, repoRoot string, env map[string]string, platform string) (gitToplevel, hooksDir string, err error) {
@@ -233,6 +280,11 @@ func InstallGitHooks(ctx context.Context, repoRoot string, opts GitHookOptions) 
 		return nil, err
 	}
 
+	binPath, err := normalizeAndValidateHookBinPath(opts.BinPath, opts.Platform)
+	if err != nil {
+		return nil, err
+	}
+
 	_, hooksDir, err := resolveGitHooksDir(ctx, repoRoot, opts.Env, opts.Platform)
 	if err != nil {
 		return nil, err
@@ -264,7 +316,7 @@ func InstallGitHooks(ctx context.Context, repoRoot string, opts GitHookOptions) 
 
 	installed := make([]string, 0, len(targets))
 	for _, hookName := range targets {
-		script := renderManagedHookScript(hookName)
+		script := renderManagedHookScriptWithBin(hookName, binPath)
 		fullPath := filepath.Join(hooksDir, hookName)
 		if werr := fsutil.WriteFileAtomic(fullPath, []byte(script), 0o755); werr != nil {
 			return nil, wrapHooksError(
@@ -281,6 +333,7 @@ func InstallGitHooks(ctx context.Context, repoRoot string, opts GitHookOptions) 
 		OK:          true,
 		Mode:        cfg.Mode,
 		HooksDir:    hooksDir,
+		BinPath:     binPath,
 		Installed:   installed,
 		Skipped:     []string{},
 		Uninstalled: []string{},

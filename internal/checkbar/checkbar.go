@@ -42,6 +42,7 @@ import (
 	"github.com/mitchell-abbott/maldrek/v3/internal/findings"
 	"github.com/mitchell-abbott/maldrek/v3/internal/fsutil"
 	"github.com/mitchell-abbott/maldrek/v3/internal/gitutil"
+	"github.com/mitchell-abbott/maldrek/v3/internal/harnesses"
 	"github.com/mitchell-abbott/maldrek/v3/internal/prescreens"
 	"github.com/mitchell-abbott/maldrek/v3/internal/skills"
 	"github.com/mitchell-abbott/maldrek/v3/internal/sweepreceipt"
@@ -2033,7 +2034,7 @@ func statIntentTarget(root, relPath string) intentTargetKind {
 	return intentTargetMissing
 }
 
-func formatRepoSpecialistsFreshResult(violations []RepoSpecialistFreshnessViolation, checkedCount int) checks.CheckResult {
+func formatRepoSpecialistsFreshResult(violations []RepoSpecialistFreshnessViolation, nearLimitWarns []string, checkedCount int) checks.CheckResult {
 	if len(violations) > 0 {
 		first := violations[0]
 		detail := prescreens.RedactSecretsInText(fmt.Sprintf(
@@ -2043,6 +2044,21 @@ func formatRepoSpecialistsFreshResult(violations []RepoSpecialistFreshnessViolat
 		return checks.CheckResult{
 			Name:   "repo_specialists_fresh",
 			Status: checks.StatusFail,
+			Detail: detail,
+		}
+	}
+	if len(nearLimitWarns) > 0 {
+		detail := prescreens.RedactSecretsInText(fmt.Sprintf(
+			"%d repo specialist(s) valid and fresh; %d approaching %d-byte skill body cap (>%d B): %s (tighten wording losslessly and update generated_at)",
+			checkedCount,
+			len(nearLimitWarns),
+			harnesses.AntigravityMaxSkillBodyBytes,
+			harnesses.AntigravitySkillBodyWarnBytes,
+			strings.Join(nearLimitWarns, ", "),
+		))
+		return checks.CheckResult{
+			Name:   "repo_specialists_fresh",
+			Status: checks.StatusWarn,
 			Detail: detail,
 		}
 	}
@@ -2225,9 +2241,9 @@ func validateRepoSpecialistEntry(
 	entry os.DirEntry,
 	cfg *config.Config,
 	pkt *skills.RepoContextPacket,
-) (bool, *RepoSpecialistFreshnessViolation, error) {
+) (bool, *RepoSpecialistFreshnessViolation, string, error) {
 	if err := ctx.Err(); err != nil {
-		return false, nil, err
+		return false, nil, "", err
 	}
 	name := entry.Name()
 	entryRel := repoDir + "/" + name
@@ -2235,7 +2251,7 @@ func validateRepoSpecialistEntry(
 
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, 0) {
 		v := invalidRepoSpecialistViolation(safeEntryRel, "", "invalid specialist directory entry name")
-		return false, &v, nil
+		return false, &v, "", nil
 	}
 
 	entryPath := filepath.Join(dirPath, name)
@@ -2246,15 +2262,15 @@ func validateRepoSpecialistEntry(
 			"",
 			fmt.Sprintf("unable to inspect specialist entry: %s", prescreens.RedactSecretsInText(entLerr.Error())),
 		)
-		return false, &v, nil
+		return false, &v, "", nil
 	}
 	if fsutil.IsInfoSymlinkOrJunction(entLinfo) {
 		v := invalidRepoSpecialistViolation(safeEntryRel, "", "specialist entry is a symlink or junction (refused for containment safety)")
-		return false, &v, nil
+		return false, &v, "", nil
 	}
 	if !entLinfo.IsDir() {
 		v := invalidRepoSpecialistViolation(safeEntryRel, "", "unexpected non-directory entry inside specialists.repo_dir")
-		return false, &v, nil
+		return false, &v, "", nil
 	}
 
 	slug, slugErr := skills.ValidateDomainSlug(name)
@@ -2264,7 +2280,7 @@ func validateRepoSpecialistEntry(
 			reason = fmt.Sprintf("invalid specialist domain slug: %s", prescreens.RedactSecretsInText(slugErr.Error()))
 		}
 		v := invalidRepoSpecialistViolation(safeEntryRel, "", reason)
-		return false, &v, nil
+		return false, &v, "", nil
 	}
 
 	safeDomain := prescreens.RedactSecretsInText(slug)
@@ -2274,7 +2290,7 @@ func validateRepoSpecialistEntry(
 
 	content, readViol := readVerifiedSpecialistSkill(skillPath, skillRel, safeSkillRel, safeDomain)
 	if readViol != nil {
-		return false, readViol, nil
+		return false, readViol, "", nil
 	}
 
 	valRes, valErr := skills.ValidateTailoredSkillContent(ctx, skillRel, content, skills.ValidateTailoredOptions{
@@ -2284,14 +2300,24 @@ func validateRepoSpecialistEntry(
 	})
 	if valErr != nil {
 		if ctx.Err() != nil {
-			return false, nil, ctx.Err()
+			return false, nil, "", ctx.Err()
 		}
 		v := invalidRepoSpecialistViolation(safeSkillRel, safeDomain, prescreens.RedactSecretsInText(valErr.Error()))
-		return false, &v, nil
+		return false, &v, "", nil
+	}
+
+	nearLimitWarn := ""
+	if valRes != nil && valRes.OK {
+		for _, w := range valRes.Warnings {
+			if w.Code == "skill_body_near_limit" {
+				nearLimitWarn = safeSkillRel
+				break
+			}
+		}
 	}
 
 	valid, valViol := evaluateTailoredValidationOutcome(valRes, safeSkillRel, safeDomain)
-	return valid, valViol, nil
+	return valid, valViol, nearLimitWarn, nil
 }
 
 func checkRepoSpecialistsFresh(
@@ -2328,7 +2354,7 @@ func checkRepoSpecialistsFresh(
 		return *dirSkipRes, []RepoSpecialistFreshnessViolation{}, nil
 	}
 	if len(cfgViols) > 0 {
-		return formatRepoSpecialistsFreshResult(cfgViols, 0), cfgViols, nil
+		return formatRepoSpecialistsFreshResult(cfgViols, nil, 0), cfgViols, nil
 	}
 
 	dirPath := filepath.Join(root, filepath.FromSlash(repoDir))
@@ -2351,15 +2377,15 @@ func checkRepoSpecialistsFresh(
 				}, []RepoSpecialistFreshnessViolation{}, nil
 			}
 			v := invalidRepoSpecialistViolation(prescreens.RedactSecretsInText(curRel), "", fmt.Sprintf("unable to open specialists.repo_dir: %s", prescreens.RedactSecretsInText(statErr.Error())))
-			return formatRepoSpecialistsFreshResult([]RepoSpecialistFreshnessViolation{v}, 0), []RepoSpecialistFreshnessViolation{v}, nil
+			return formatRepoSpecialistsFreshResult([]RepoSpecialistFreshnessViolation{v}, nil, 0), []RepoSpecialistFreshnessViolation{v}, nil
 		}
 		if fsutil.IsInfoSymlinkOrJunction(info) {
 			v := invalidRepoSpecialistViolation(prescreens.RedactSecretsInText(curRel), "", "specialists.repo_dir path is a symlink or junction (refused for containment safety)")
-			return formatRepoSpecialistsFreshResult([]RepoSpecialistFreshnessViolation{v}, 0), []RepoSpecialistFreshnessViolation{v}, nil
+			return formatRepoSpecialistsFreshResult([]RepoSpecialistFreshnessViolation{v}, nil, 0), []RepoSpecialistFreshnessViolation{v}, nil
 		}
 		if !info.IsDir() {
 			v := invalidRepoSpecialistViolation(prescreens.RedactSecretsInText(curRel), "", "specialists.repo_dir path is not a directory")
-			return formatRepoSpecialistsFreshResult([]RepoSpecialistFreshnessViolation{v}, 0), []RepoSpecialistFreshnessViolation{v}, nil
+			return formatRepoSpecialistsFreshResult([]RepoSpecialistFreshnessViolation{v}, nil, 0), []RepoSpecialistFreshnessViolation{v}, nil
 		}
 	}
 
@@ -2367,7 +2393,7 @@ func checkRepoSpecialistsFresh(
 	entries, readViol := readRepoSpecialistDirEntries(dirPath, safeRepoDir)
 	if readViol != nil {
 		viols := []RepoSpecialistFreshnessViolation{*readViol}
-		return formatRepoSpecialistsFreshResult(viols, 0), viols, nil
+		return formatRepoSpecialistsFreshResult(viols, nil, 0), viols, nil
 	}
 	if len(entries) == 0 {
 		return checks.CheckResult{
@@ -2396,21 +2422,25 @@ func checkRepoSpecialistsFresh(
 	}
 
 	violations := make([]RepoSpecialistFreshnessViolation, 0)
+	var nearLimitWarns []string
 	checkedCount := 0
 	for _, entry := range entries {
-		valid, viol, entryErr := validateRepoSpecialistEntry(ctx, dirPath, repoDir, entry, cfg, pkt)
+		valid, viol, nearWarn, entryErr := validateRepoSpecialistEntry(ctx, dirPath, repoDir, entry, cfg, pkt)
 		if entryErr != nil {
 			return checks.CheckResult{}, nil, entryErr
 		}
 		if valid {
 			checkedCount++
 		}
+		if nearWarn != "" {
+			nearLimitWarns = append(nearLimitWarns, nearWarn)
+		}
 		if viol != nil {
 			violations = append(violations, *viol)
 		}
 	}
 
-	return formatRepoSpecialistsFreshResult(violations, checkedCount), violations, nil
+	return formatRepoSpecialistsFreshResult(violations, nearLimitWarns, checkedCount), violations, nil
 }
 
 func sameRelPath(a, b string, caseInsensitive bool) bool {

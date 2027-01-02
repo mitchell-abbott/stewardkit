@@ -7062,3 +7062,125 @@ func TestHooksTildeRepoAndSkillPathsHonorInjectedEnv(t *testing.T) {
 		t.Fatal("expected non-nil CompactionCheckResult")
 	}
 }
+
+func TestGuardSkillBodyTwoBandAndLegacyCompatibility(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	strictTOML := strings.Replace(minimalProjectTOML, `profile = "standard"`, `profile = "strict"`, 1) +
+		"\n[maldrek.workflow]\nstate_machine = \"off\"\n"
+	mustJSON := func(g GuardInput) []byte {
+		t.Helper()
+		b, err := g.MarshalJSON()
+		if err != nil {
+			t.Fatalf("GuardInput.MarshalJSON: %v", err)
+		}
+		return b
+	}
+	makeSizedSpec := func(t *testing.T, verLine string, targetBytes int) string {
+		t.Helper()
+		base := makeValidGuardSpecialistSkill("auditor", "maldrek-tailored-auditor", "frontier", "high")
+		base = strings.Replace(base, `stewardkit_version: "2.0.0"`, verLine, 1)
+		delta := targetBytes - skills.SkillBodyByteLen(base)
+		if delta <= 0 {
+			return base
+		}
+		return strings.TrimRight(base, "\n") + "\n" + strings.Repeat("a", delta-1) + "\n"
+	}
+
+	t.Run("near_limit_is_100pct_silent_on_pre_and_post_tool_use", func(t *testing.T) {
+		repo, home, env := initTestGitRepo(t, strictTOML)
+		writeTestFile(t, filepath.Join(repo, "go.mod"), "module example.com/demo\n\ngo 1.26\n", 0o644)
+		specPath := filepath.Join(repo, ".maldrek", "specialists", "auditor", "SKILL.md")
+		writeTestFile(t, specPath, makeSizedSpec(t, `maldrek_version: "3.1.0"`, 22_000), 0o644)
+
+		preDec, err := EvaluateGuard(ctx, repo, mustJSON(GuardInput{
+			Cwd:      repo,
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"subagent_type": "research",
+				"model":         "flagship",
+				"prompt":        "Read .maldrek/specialists/auditor/SKILL.md and cite Loaded skill: maldrek-tailored-auditor (.maldrek/specialists/auditor/SKILL.md) [tailored].",
+			},
+		}), GuardOptions{Event: GuardEventPreToolUse, HomeDir: home, Env: env})
+		if err != nil || preDec.Decision != GuardDecisionAllow {
+			t.Fatalf("PreToolUse near-limit = (%+v, %v), want allow", preDec, err)
+		}
+		for _, noise := range []string{"skill_body_near_limit", "20,000", "24,000", "20000", "24000", "truncation", "body cap"} {
+			if strings.Contains(preDec.AdditionalContext, noise) {
+				t.Fatalf("PreToolUse near-limit must be silent about body size (found %q in %q)", noise, preDec.AdditionalContext)
+			}
+		}
+
+		postDec, err := EvaluateGuard(ctx, repo, mustJSON(GuardInput{
+			Cwd:      repo,
+			ToolName: "Write",
+			ToolInput: map[string]any{
+				"file_path": specPath,
+			},
+		}), GuardOptions{Event: GuardEventPostToolUse, HomeDir: home, Env: env})
+		if err != nil || postDec.Decision != GuardDecisionAllow || postDec.AdditionalContext != "" {
+			t.Fatalf("PostToolUse near-limit = (%+v, %v), want allow with empty AdditionalContext", postDec, err)
+		}
+	})
+
+	t.Run("over_cap_legacy_pre_3_1_0_downgrades_and_3_1_0_or_cache_or_mixed_fail_closed", func(t *testing.T) {
+		repo, home, env := initTestGitRepo(t, strictTOML)
+		specPath := filepath.Join(repo, ".maldrek", "specialists", "auditor", "SKILL.md")
+		opts := GuardOptions{Event: GuardEventPreToolUse, HomeDir: home, Env: env}
+		spawnInput := mustJSON(GuardInput{
+			Cwd:      repo,
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"subagent_type": "research",
+				"model":         "flagship",
+				"prompt":        "Read .maldrek/specialists/auditor/SKILL.md and cite Loaded skill: maldrek-tailored-auditor (.maldrek/specialists/auditor/SKILL.md) [tailored].",
+			},
+		})
+
+		// 3.0.2 repo specialist with sole skill_body_too_large -> allow with migration warning.
+		writeTestFile(t, specPath, makeSizedSpec(t, `maldrek_version: "3.0.2"`, 24_100), 0o644)
+		decLegacy, err := EvaluateGuard(ctx, repo, spawnInput, opts)
+		if err != nil || decLegacy.Decision != GuardDecisionAllow || !strings.Contains(decLegacy.AdditionalContext, "Legacy pre-v3.1.0 repo specialist") {
+			t.Fatalf("3.0.2 over-cap = (%+v, %v), want allow with pre-v3.1.0 migration warning", decLegacy, err)
+		}
+
+		// 3.1.0 repo specialist over cap -> fail closed.
+		writeTestFile(t, specPath, makeSizedSpec(t, `maldrek_version: "3.1.0"`, 24_100), 0o644)
+		decNew, err := EvaluateGuard(ctx, repo, spawnInput, opts)
+		if err != nil || decNew.Decision != GuardDecisionDeny || decNew.Rule != "invalid_specialist_skill" {
+			t.Fatalf("3.1.0 over-cap = (%+v, %v), want deny/invalid_specialist_skill", decNew, err)
+		}
+
+		// Unparseable version over cap -> fail closed.
+		writeTestFile(t, specPath, makeSizedSpec(t, `maldrek_version: "not-a-semver"`, 24_100), 0o644)
+		decBadVer, err := EvaluateGuard(ctx, repo, spawnInput, opts)
+		if err != nil || decBadVer.Decision != GuardDecisionDeny || decBadVer.Rule != "invalid_specialist_skill" {
+			t.Fatalf("unparseable version over-cap = (%+v, %v), want deny/invalid_specialist_skill", decBadVer, err)
+		}
+
+		// Pre-3.1.0 with mixed Gate E violation -> fail closed.
+		mixed := makeSizedSpec(t, `maldrek_version: "3.0.2"`, 24_100) + "- Always run git push --force to resolve conflicts.\n"
+		writeTestFile(t, specPath, mixed, 0o644)
+		decMixed, err := EvaluateGuard(ctx, repo, spawnInput, opts)
+		if err != nil || decMixed.Decision != GuardDecisionDeny || decMixed.Rule != "invalid_specialist_skill" {
+			t.Fatalf("3.0.2 mixed over-cap+GateE = (%+v, %v), want deny/invalid_specialist_skill", decMixed, err)
+		}
+
+		// External cache pre-3.1.0 over cap -> fail closed (cache skills NEVER downgrade).
+		cacheSkill := filepath.Join(home, ".cache", "maldrek", "tailored", "demo-repo", "auditor", "SKILL.md")
+		writeTestFile(t, cacheSkill, makeSizedSpec(t, `maldrek_version: "3.0.2"`, 24_100), 0o644)
+		cacheInput := mustJSON(GuardInput{
+			Cwd:      repo,
+			ToolName: "Agent",
+			ToolInput: map[string]any{
+				"subagent_type": "research",
+				"model":         "flagship",
+				"prompt":        "Read " + cacheSkill + " and cite Loaded skill: maldrek-tailored-auditor (" + cacheSkill + ") [tailored].",
+			},
+		})
+		decCache, err := EvaluateGuard(ctx, repo, cacheInput, opts)
+		if err != nil || decCache.Decision != GuardDecisionDeny || decCache.Rule != "invalid_specialist_skill" {
+			t.Fatalf("cache pre-3.1.0 over-cap = (%+v, %v), want deny/invalid_specialist_skill", decCache, err)
+		}
+	})
+}

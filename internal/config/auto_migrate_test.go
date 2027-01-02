@@ -446,13 +446,39 @@ func TestMigrateUserConfigOnUpgradeAndAutoMigratePersonalConfigs(t *testing.T) {
 		t.Errorf("AutoMigratePersonalConfigs must never touch .maldrek.toml, got:\n%s", string(gotShared))
 	}
 
-	// User config migrated and has #:schema.
+	// User config migrated (retired keys stripped, #:schema added) without backfilling newer schema keys.
 	gotUser, err := os.ReadFile(ucPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(string(gotUser), "#:schema "+config.SchemaURLUser+"\n") || strings.Contains(string(gotUser), "allow_overnight_loops") {
-		t.Errorf("user config not migrated properly:\n%s", string(gotUser))
+	gotUserStr := string(gotUser)
+	if !strings.HasPrefix(gotUserStr, "#:schema "+config.SchemaURLUser+"\n") {
+		t.Errorf("user config missing #:schema header:\n%s", gotUserStr)
+	}
+	for _, retired := range []string{"allow_overnight_loops", "schema_version", "recommended_specialist_catalog"} {
+		if strings.Contains(gotUserStr, retired) {
+			t.Errorf("user config still contains retired key %q:\n%s", retired, gotUserStr)
+		}
+	}
+	for _, newer := range []string{"docs_clarity_audit_paths", "auto_clean_on_delivery", "update_check"} {
+		if strings.Contains(gotUserStr, newer) {
+			t.Errorf("silent AutoMigratePersonalConfigs must not backfill newer schema key %q:\n%s", newer, gotUserStr)
+		}
+	}
+
+	// Explicit MigrateUserConfigOnUpgrade DOES backfill missing newer schema keys cleanly.
+	upRes, err := config.MigrateUserConfigOnUpgrade(rOpts, false)
+	if err != nil || upRes.Action != "updated" {
+		t.Fatalf("MigrateUserConfigOnUpgrade expected updated, got res=%+v err=%v", upRes, err)
+	}
+	gotUpUser, err := os.ReadFile(ucPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, expectedKey := range []string{"docs_clarity_audit_paths", "auto_clean_on_delivery", "update_check"} {
+		if !strings.Contains(string(gotUpUser), expectedKey) {
+			t.Errorf("MigrateUserConfigOnUpgrade did not backfill expected key %q:\n%s", expectedKey, string(gotUpUser))
+		}
 	}
 
 	// Local config migrated and has #:schema.

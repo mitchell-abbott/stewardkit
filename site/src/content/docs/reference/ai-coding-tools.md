@@ -9,7 +9,7 @@ Maldrek's CLI and config refer to each AI coding tool as a **harness**. Run `mal
 - **Native hooks** — Lifecycle hook files Maldrek can install automatically so your rules run before edits, commands, or pushes.
 - **Startup context** — Session-start hooks that automatically load active branch reminders when a new chat begins.
 - **Compaction recovery** — How Maldrek preserves your branch goal and task summary when a long chat gets shortened (see [Hooks & Session Recovery](../../guides/hooks-and-session-recovery/)):
-  - *Auto-saves before chat compacts* — Saves and re-injects your task summary automatically before the chat compacts.
+  - *Auto-saves before chat compacts* — Captures your task summary right before chat history is shortened and includes it in the compacted context so your branch progress carries over.
   - *Auto-recovers before next tool call* — Checks before tool calls whether compaction happened and restores your saved summary.
   - *Saves delegated subagent tasks only* — Keeps delegated subagent tasks saved outside your repo across compaction.
   - *Re-reads state via rule file only* — Relies on standing instructions in your repo rule file to re-read saved state.
@@ -56,7 +56,7 @@ These tools still get full rule sync, skill discovery, native Git hooks (`maldre
 
 - **XDG / AppData**: `opencode`, `goose`, `devin`, and `amp` honor `$XDG_CONFIG_HOME` on macOS/Linux and `%APPDATA%` on Windows (falling back to `~/.config/<id>`).
 - **`HERMES_HOME`**: `hermes` honors `$HERMES_HOME` when absolute (falling back to `~/.hermes`).
-- **Rule-file cap**: Antigravity enforces a per-file rule limit (`24,000` bytes). Managed rule blocks stay compact and reference `.maldrek.toml` generically instead of baking concrete values.
+- **Rule & skill size caps**: Antigravity limits both rule files and skill bodies to `24,000` bytes. Managed rule blocks stay compact and reference `.maldrek.toml` generically instead of baking concrete values, and Maldrek warns above `20,000` bytes and blocks above `24,000` bytes so skills load without silent truncation.
 
 ## Companion Tools (`t3code` & `Odysseus`)
 

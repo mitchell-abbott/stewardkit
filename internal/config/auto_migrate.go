@@ -1155,8 +1155,10 @@ func writeJSONSentinel(path string, v any) {
 // AutoMigratePersonalConfigs performs best-effort, silent, fingerprint-gated
 // migration of ~/.config/maldrek/config.toml and (when RepoRoot is set and
 // .maldrek.local.toml exists) the repo's gitignored .maldrek.local.toml.
-// Never touches git-tracked .maldrek.toml, never prints to stdout/stderr, and
-// safely no-ops on missing files, symlinks, parse errors, or read-only filesystems.
+// Silent startup migration strips retired keys and ensures #:schema only
+// (never backfilling new/unreleased schema keys). Never touches git-tracked
+// .maldrek.toml, never prints to stdout/stderr, and safely no-ops on missing
+// files, symlinks, parse errors, or read-only filesystems.
 func AutoMigratePersonalConfigs(opts AutoMigrateOptions) {
 	autoMigrateUserConfig(opts.ResolveOptions)
 	if strings.TrimSpace(opts.RepoRoot) != "" {
@@ -1188,7 +1190,7 @@ func autoMigrateUserConfig(opts ResolveOptions) {
 	if err != nil {
 		return
 	}
-	res, err := BackfillUserConfigTOML(raw, ucFile)
+	res, err := MigrateUserConfigTOML(raw, ucFile)
 	if err != nil {
 		return
 	}

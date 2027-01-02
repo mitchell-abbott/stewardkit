@@ -329,7 +329,7 @@ maldrek hooks allow-once --repo . --action protected-file --reason "Approved int
 | Subcommand | What it does | Key flags |
 | --- | --- | --- |
 | `maldrek hooks allow-once [repo]` | Grants a temporary exception for a blocked hook guardrail. | `--reason` (required); `--action` (see list above), `--ttl` (default `10m`, max `60m`) |
-| `maldrek hooks install [repo]` | Installs Maldrek-managed `pre-commit`, `pre-push`, and `commit-msg` Git hooks. | `--hooks`, `--force` |
+| `maldrek hooks install [repo]` | Installs Maldrek-managed `pre-commit`, `pre-push`, and `commit-msg` Git hooks. | `--hooks`, `--force`, `--bin <path>` (optional local binary path; falls back to `maldrek` on `PATH` when absent) |
 | `maldrek hooks uninstall [repo]` | Removes Maldrek-managed Git hooks from the repo. | `--hooks` |
 | `maldrek hooks status [repo]` | Shows which Maldrek Git hooks are installed. | `--repo`, `--json` |
 | `maldrek hooks harness list` | Lists supported AI tools and their native hook support. | `--json` |

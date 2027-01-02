@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -239,6 +240,182 @@ func TestGitHooksInstallStatusAndUninstall(t *testing.T) {
 		stExcl, err := StatusGitHooks(ctx, repo, exclOpts)
 		if err != nil || !stExcl.OK || stExcl.Mode != config.ModeExcluded || len(stExcl.Entries) != 0 {
 			t.Fatalf("StatusGitHooks ModeExcluded = (%+v, %v), want clean excluded", stExcl, err)
+		}
+	})
+
+	t.Run("CustomBinPathQuotingValidationAndFallback", func(t *testing.T) {
+		t.Parallel()
+		repo, home, env := initTestGitRepo(t, minimalProjectTOML)
+
+		// 1. Relative ./build/maldrek installs cleanly, reports installed status, and uninstalls cleanly.
+		inst, err := InstallGitHooks(ctx, repo, GitHookOptions{
+			HomeDir: home,
+			Env:     env,
+			Hooks:   []string{"pre-commit"},
+			BinPath: "./build/maldrek",
+		})
+		if err != nil {
+			t.Fatalf("InstallGitHooks(--bin ./build/maldrek): %v", err)
+		}
+		if inst.BinPath != "./build/maldrek" {
+			t.Fatalf("inst.BinPath = %q, want ./build/maldrek", inst.BinPath)
+		}
+		hookPath := filepath.Join(inst.HooksDir, "pre-commit")
+		scriptBytes, err := os.ReadFile(hookPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		script := string(scriptBytes)
+		for _, want := range []string{
+			"if [ -x './build/maldrek' ]; then",
+			"exec './build/maldrek' hooks run pre-commit -- \"$@\"",
+			"exec maldrek hooks run pre-commit -- \"$@\"",
+		} {
+			if !strings.Contains(script, want) {
+				t.Errorf("hook script missing %q:\n%s", want, script)
+			}
+		}
+		st, err := StatusGitHooks(ctx, repo, GitHookOptions{HomeDir: home, Env: env, Hooks: []string{"pre-commit"}})
+		if err != nil || !st.OK || len(st.Entries) != 1 || st.Entries[0].Status != HookStatusInstalled {
+			t.Fatalf("StatusGitHooks after --bin install = (%+v, %v), want installed", st, err)
+		}
+		if _, err := UninstallGitHooks(ctx, repo, GitHookOptions{HomeDir: home, Env: env, Hooks: []string{"pre-commit"}}); err != nil {
+			t.Fatalf("UninstallGitHooks: %v", err)
+		}
+		if _, err := os.Stat(hookPath); !os.IsNotExist(err) {
+			t.Fatalf("expected hook file %s removed on uninstall (err=%v)", hookPath, err)
+		}
+
+		// 2. Spaces and single quotes are safely POSIX single-quoted.
+		tricky := "./dir with spaces/bob's-maldrek"
+		instTricky, err := InstallGitHooks(ctx, repo, GitHookOptions{
+			HomeDir: home,
+			Env:     env,
+			Hooks:   []string{"pre-commit"},
+			BinPath: tricky,
+		})
+		if err != nil {
+			t.Fatalf("InstallGitHooks(tricky): %v", err)
+		}
+		trickyScript, err := os.ReadFile(filepath.Join(instTricky.HooksDir, "pre-commit"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantEscaped := `'./dir with spaces/bob'\''s-maldrek'`
+		if !strings.Contains(string(trickyScript), "if [ -x "+wantEscaped+" ]; then") {
+			t.Fatalf("expected POSIX-escaped path %s in:\n%s", wantEscaped, string(trickyScript))
+		}
+
+		// 3. Windows backslash normalization when Platform == "windows".
+		instWin, err := InstallGitHooks(ctx, repo, GitHookOptions{
+			HomeDir:  home,
+			Env:      env,
+			Platform: "windows",
+			Hooks:    []string{"pre-commit"},
+			BinPath:  `.\build\maldrek.exe`,
+		})
+		if err != nil {
+			t.Fatalf("InstallGitHooks(windows): %v", err)
+		}
+		if instWin.BinPath != "./build/maldrek.exe" {
+			t.Fatalf("windows normalized BinPath = %q, want ./build/maldrek.exe", instWin.BinPath)
+		}
+
+		// 4. Whitespace-only --bin emits byte-for-byte default shim with empty BinPath.
+		instSpaces, err := InstallGitHooks(ctx, repo, GitHookOptions{
+			HomeDir: home,
+			Env:     env,
+			Hooks:   []string{"pre-commit"},
+			BinPath: "   \t  ",
+		})
+		if err != nil {
+			t.Fatalf("InstallGitHooks(whitespace-only): %v", err)
+		}
+		if instSpaces.BinPath != "" {
+			t.Fatalf("whitespace-only BinPath = %q, want empty", instSpaces.BinPath)
+		}
+		wsScript, err := os.ReadFile(filepath.Join(instSpaces.HooksDir, "pre-commit"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(wsScript) != renderManagedHookScript("pre-commit") {
+			t.Fatalf("whitespace-only shim = %q, want default %q", string(wsScript), renderManagedHookScript("pre-commit"))
+		}
+
+		// 5. Invalid --bin values fail closed without touching hooks on disk.
+		badRepo, badHome, badEnv := initTestGitRepo(t, minimalProjectTOML)
+		for _, tc := range []struct {
+			name string
+			bin  string
+		}{
+			{name: "nul", bin: "a\x00b"},
+			{name: "cr", bin: "a\rb"},
+			{name: "lf", bin: "a\nb"},
+			{name: "ctrl", bin: "a\x1fb"},
+			{name: "del", bin: "a\x7fb"},
+			{name: "too_long", bin: strings.Repeat("a", maxHookBinPathBytes+1)},
+		} {
+			if _, err := InstallGitHooks(ctx, badRepo, GitHookOptions{
+				HomeDir: badHome,
+				Env:     badEnv,
+				Hooks:   []string{"pre-commit"},
+				BinPath: tc.bin,
+			}); err == nil {
+				t.Errorf("expected invalid --bin (%s) to fail closed", tc.name)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(badRepo, ".git", "hooks", "pre-commit")); !os.IsNotExist(err) {
+			t.Errorf("invalid --bin must not write hook file (err=%v)", err)
+		}
+
+		// 6. Live POSIX sh execution proves local executable runs when present and falls back to PATH otherwise.
+		if runtime.GOOS != "windows" {
+			execRepo, execHome, execEnv := initTestGitRepo(t, minimalProjectTOML)
+			localDir := filepath.Join(execRepo, "dir with spaces")
+			if err := os.MkdirAll(localDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			localBin := filepath.Join(localDir, "bob's-maldrek")
+			if err := os.WriteFile(localBin, []byte("#!/bin/sh\nprintf 'local:%s\\n' \"$*\"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			fakePathDir := t.TempDir()
+			pathBin := filepath.Join(fakePathDir, "maldrek")
+			if err := os.WriteFile(pathBin, []byte("#!/bin/sh\nprintf 'path:%s\\n' \"$*\"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			execInst, err := InstallGitHooks(ctx, execRepo, GitHookOptions{
+				HomeDir: execHome,
+				Env:     execEnv,
+				Hooks:   []string{"pre-commit"},
+				BinPath: "./dir with spaces/bob's-maldrek",
+			})
+			if err != nil {
+				t.Fatalf("InstallGitHooks(live sh): %v", err)
+			}
+			shHook := filepath.Join(execInst.HooksDir, "pre-commit")
+			runSh := func() string {
+				t.Helper()
+				cmd := exec.Command("sh", shHook, "arg1")
+				cmd.Dir = execRepo
+				cmd.Env = []string{"PATH=" + fakePathDir + ":/usr/bin:/bin"}
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("sh hook failed: %v\n%s", err, string(out))
+				}
+				return strings.TrimSpace(string(out))
+			}
+
+			if got := runSh(); got != "local:hooks run pre-commit -- arg1" {
+				t.Fatalf("live hook with local bin = %q, want local invocation", got)
+			}
+			if err := os.Remove(localBin); err != nil {
+				t.Fatal(err)
+			}
+			if got := runSh(); got != "path:hooks run pre-commit -- arg1" {
+				t.Fatalf("live hook fallback without local bin = %q, want PATH invocation", got)
+			}
 		}
 	})
 }

@@ -54,6 +54,7 @@ func (a *App) newHooksInstallCommand() *cobra.Command {
 		repoFlag  string
 		hooksFlag []string
 		forceFlag bool
+		binFlag   string
 		common    homeJSONFlags
 	)
 
@@ -70,6 +71,7 @@ func (a *App) newHooksInstallCommand() *cobra.Command {
 			res, err := hooks.InstallGitHooks(cmd.Context(), repo, hooks.GitHookOptions{
 				Hooks:   flattenCSV(hooksFlag),
 				Force:   forceFlag,
+				BinPath: binFlag,
 				HomeDir: homeDir,
 				Env:     a.envMap(),
 			})
@@ -87,6 +89,9 @@ func (a *App) newHooksInstallCommand() *cobra.Command {
 				[3]string{"PASS", "hooks_install", fmt.Sprintf("installed: %s", formatHookStringList(redacted.Installed))},
 				[3]string{"INFO", "hooks_dir", sanitizeTerminalPath(redacted.HooksDir)},
 			)
+			if redacted.BinPath != "" {
+				rows = append(rows, [3]string{"INFO", "bin_path", sanitizeTerminalPath(redacted.BinPath)})
+			}
 			if len(redacted.Skipped) > 0 {
 				rows = append(rows, [3]string{"INFO", "skipped", formatHookStringList(redacted.Skipped)})
 			}
@@ -101,6 +106,7 @@ func (a *App) newHooksInstallCommand() *cobra.Command {
 	cmd.Flags().StringVar(&repoFlag, "repo", ".", "Target repository directory (default: .).")
 	cmd.Flags().StringArrayVar(&hooksFlag, "hooks", nil, "Comma-separated or repeated subset of Git hooks to install (pre-commit, pre-push, commit-msg).")
 	cmd.Flags().BoolVar(&forceFlag, "force", false, "Overwrite existing custom non-Maldrek Git hooks.")
+	cmd.Flags().StringVar(&binFlag, "bin", "", "Optional local Maldrek binary path for Git hook shims (falls back to maldrek on PATH when absent).")
 	common.bind(cmd.Flags(), "Output hooks install results as JSON.")
 	return cmd
 }

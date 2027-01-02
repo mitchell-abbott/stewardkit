@@ -165,6 +165,7 @@ var (
 		"--bar":                       true,
 		"--base":                      true,
 		"--base-branch":               true,
+		"--bin":                       true,
 		"--branch":                    true,
 		"--branch-status":             true,
 		"--cache-dir":                 true,
