@@ -36,6 +36,11 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Set up Node 26
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+
       - name: Verify go.mod / go.sum integrity
         run: go mod verify
 
@@ -95,13 +100,16 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: go run ./tools/check-docs-parity --json
 
-      - name: Check install.sh shell syntax
+      - name: Check shell and Python helper scripts
         if: matrix.os == 'ubuntu-latest'
         shell: bash
         run: |
           set -euo pipefail
           sh -n install.sh
           shellcheck install.sh
+          bash -n scripts/harness-tier2-smoke.sh
+          shellcheck scripts/harness-tier2-smoke.sh
+          PYTHONPYCACHEPREFIX="${RUNNER_TEMP}/pycache" python3 -m py_compile scripts/ollama-gemini-bridge.py
 
       - name: Lint GitHub Actions workflows (actionlint)
         if: matrix.os == 'ubuntu-latest'
@@ -115,6 +123,8 @@ jobs:
       - name: Run Go unit tests (Linux with -race)
         if: runner.os == 'Linux'
         shell: bash
+        env:
+          MALDREK_CI_REQUIRE_TS_SMOKE: "1"
         run: |
           set -euo pipefail
           log="${RUNNER_TEMP}/go-test.log"
@@ -151,6 +161,7 @@ jobs:
         shell: bash
         env:
           CGO_ENABLED: "0"
+          MALDREK_CI_REQUIRE_TS_SMOKE: "1"
         run: |
           set -euo pipefail
           log="${RUNNER_TEMP}/go-test.log"
@@ -208,6 +219,7 @@ jobs:
           "$BIN" sync --check --json
           "$BIN" doctor --allow-missing-specialists --json
           "$BIN" skills validate --all-repo --json
+          MALDREK_TEST_SMOKE_BIN="$BIN" MALDREK_CI_REQUIRE_TS_SMOKE="1" go test -count=1 -run '^TestMultiHarnessTier1Smoke$' ./internal/cli
 
           CHECK_BAR_ARGS=()
           if [ "$EVENT_NAME" = "pull_request" ]; then
@@ -481,6 +493,25 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & $bin skills validate --all-repo --json
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $hlRaw = (& $bin hooks harness list --json | Out-String)
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $hl = $hlRaw | ConvertFrom-Json
+            if (-not $hl.ok -or $hl.total -ne 17 -or $hl.supported_count -ne 15 -or $hl.not_applicable_count -ne 2) {
+              Write-Error "Unexpected hooks harness list --json output: $hlRaw"
+              exit 1
+            }
+
+            '{"tool_name":"Bash","tool_input":{"command":"git status"}}' | & $bin hooks guard --event PreToolUse --format claude | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "Expected hooks guard allow exit 0, got $LASTEXITCODE"
+              exit 1
+            }
+            '{"tool_name":"Bash","tool_input":{"command":"git push --force origin feat"}}' | & $bin hooks guard --event PreToolUse --format claude | Out-Null
+            if ($LASTEXITCODE -ne 2) {
+              Write-Error "Expected hooks guard deny exit 2, got $LASTEXITCODE"
+              exit 1
+            }
 
             $checkBarArgs = @()
             if ($env:EVENT_NAME -eq "pull_request") {

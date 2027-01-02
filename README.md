@@ -77,7 +77,8 @@ maldrek doctor
 
 Drop any of these straight into your AI coding agent. For full-repo audits and detailed `v2` → `v3` upgrade steps, see the [AI Prompts guide](https://maldrek.dev/getting-started/ai-prompts/).
 
-### Global Machine Setup
+<details>
+<summary><strong>Global Machine Setup</strong> — install the <code>maldrek</code> CLI, connect your AI tools, and verify with <code>maldrek doctor</code></summary>
 
 Installs the `maldrek` binary, connects your installed AI coding tools, and verifies everything with `maldrek doctor`.
 
@@ -91,7 +92,10 @@ Install `maldrek` (https://github.com/mitchell-abbott/maldrek) globally on this 
 5. Run `maldrek doctor` and summarize detected AI coding tools and health status.
 ```
 
-### Onboard a Repository
+</details>
+
+<details>
+<summary><strong>Onboard a Repository</strong> — inspect your repo, write <code>.maldrek.toml</code> and starter docs, and verify setup</summary>
 
 Inspects your repo, asks which profile and doc layout you want, writes `.maldrek.toml` and starter docs, and runs health checks.
 
@@ -105,7 +109,10 @@ Onboard this repository onto `maldrek` using the `maldrek-init` skill (on a feat
 5. Verify with `maldrek config`, `maldrek sync --check`, and `maldrek doctor`, then ask if I want an optional Full-Repo Audit on a separate branch.
 ```
 
-### Upgrade Maldrek
+</details>
+
+<details>
+<summary><strong>Upgrade Maldrek</strong> — update the CLI, refresh global assets, and sync an existing repo safely on a feature branch</summary>
 
 Updates your binary, refreshes global skills and hooks, and safely syncs an existing repo on a feature branch.
 
@@ -118,6 +125,8 @@ Upgrade my `maldrek` (or legacy `stewardkit`) installation and sync this reposit
 4. Review any flagged legacy doc/nit/rule references substantively—do not blindly find-and-replace historical notes.
 5. Verify `maldrek sync --check`, `maldrek doctor`, and `maldrek check-bar`, then run `maldrek-sweep` before opening a PR or merging.
 ```
+
+</details>
 
 ## Workflow at a Glance
 
