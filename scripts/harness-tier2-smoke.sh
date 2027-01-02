@@ -167,6 +167,8 @@ PY
   RESULT_WRITTEN=1
 }
 
+# Invoked indirectly via trap cleanup EXIT.
+# shellcheck disable=SC2329
 cleanup() {
   if [ "$RESULT_WRITTEN" -eq 0 ] && [ -n "$RESULT_JSON" ]; then
     OVERALL_STATUS="fail"
