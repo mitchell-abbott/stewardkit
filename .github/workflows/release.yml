@@ -22,6 +22,11 @@ on:
         required: false
         type: boolean
         default: false
+      skip_harness_smoke:
+        description: "Skip pre-release multi-harness Tier 2 smoke gate (verified vendor outage escape hatch)"
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ inputs.dry_run && format('release-dry-run-{0}', github.run_id) || 'release-next-mutation' }}
@@ -515,9 +520,21 @@ jobs:
             cat "${RUNNER_TEMP}/release-notes.md"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  harness-smoke:
+    needs: [validate-dispatch]
+    if: ${{ !inputs.skip_harness_smoke }}
+    uses: ./.github/workflows/harness-smoke.yml
+    with:
+      ref: ${{ github.sha }}
+      strict_llm_smoke: true
+
   commit-bump:
-    needs: [prepare-and-build]
-    if: ${{ !inputs.dry_run }}
+    needs: [prepare-and-build, harness-smoke]
+    if: >-
+      !cancelled() &&
+      !inputs.dry_run &&
+      needs.prepare-and-build.result == 'success' &&
+      (inputs.skip_harness_smoke || needs.harness-smoke.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release

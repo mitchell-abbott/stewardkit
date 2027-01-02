@@ -299,8 +299,12 @@ func TestTSHookPluginsToolAllowlistParityAndBoundedPayloads(t *testing.T) {
 	}
 
 	// Optional runtime verification when Node natively supports TypeScript execution.
+	requireTSSmoke := runtime.GOOS != "windows" && os.Getenv("MALDREK_CI_REQUIRE_TS_SMOKE") == "1"
 	nodeBin, lookErr := exec.LookPath("node")
 	if lookErr != nil {
+		if requireTSSmoke {
+			t.Fatalf("MALDREK_CI_REQUIRE_TS_SMOKE=1 but node is not installed: %v", lookErr)
+		}
 		t.Skip("node not installed; skipping TS runtime smoke test")
 	}
 	probeDir := t.TempDir()
@@ -363,6 +367,9 @@ await oc["tool.execute.before"]({ tool: "bash", callID: "7", sessionID: "s" }, {
 	out, runErr := cmd.CombinedOutput()
 	if runErr != nil {
 		if strings.Contains(string(out), "ERR_UNKNOWN_FILE_EXTENSION") || strings.Contains(string(out), "ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING") {
+			if requireTSSmoke {
+				t.Fatalf("MALDREK_CI_REQUIRE_TS_SMOKE=1 but node %s does not support native TS execution: %s", nodeBin, string(out))
+			}
 			t.Skipf("node %s does not support native TS execution: %s", nodeBin, string(out))
 		}
 		t.Fatalf("node TS driver failed: %v\noutput: %s", runErr, string(out))

@@ -1,0 +1,379 @@
+name: Multi-Harness Tier 2 Smoke
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref or SHA to test"
+        required: false
+        type: string
+        default: ""
+      harnesses:
+        description: "all or a single harness ID"
+        required: false
+        type: string
+        default: "all"
+      local_model:
+        description: "Ollama model tag for Phase 2B live local-LLM smoke tests"
+        required: false
+        type: string
+        default: "hf.co/unsloth/gemma-4-E2B-it-GGUF:Q4_K_M"
+      run_llm_smoke:
+        description: "Run Phase 2B live local-LLM flows on localhost-capable harnesses"
+        required: false
+        type: boolean
+        default: true
+      strict_llm_smoke:
+        description: "Fail the workflow if any confirmed Phase 2B local-LLM cell fails"
+        required: false
+        type: boolean
+        default: true
+      strict_diagnostic_only:
+        description: "Fail the workflow if any diagnostic-only Phase 2A cell fails"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    - cron: '17 5 * * 0'
+  workflow_dispatch:
+    inputs:
+      harness:
+        description: "Target harness (or all)"
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - antigravity
+          - claude
+          - codex
+          - copilot
+          - junie
+          - opencode
+          - pi
+          - qwen
+          - deepseek
+          - goose
+          - hermes
+          - cursor
+          - devin
+          - cline
+          - amp
+          - kiro
+          - factory
+      local_model:
+        description: "Ollama model tag for Phase 2B live local-LLM smoke tests"
+        required: false
+        type: string
+        default: "hf.co/unsloth/gemma-4-E2B-it-GGUF:Q4_K_M"
+      run_llm_smoke:
+        description: "Run Phase 2B live local-LLM flows on localhost-capable harnesses"
+        required: false
+        type: boolean
+        default: true
+      strict_llm_smoke:
+        description: "Fail the workflow if any confirmed Phase 2B local-LLM cell fails"
+        required: false
+        type: boolean
+        default: true
+      strict_diagnostic_only:
+        description: "Fail the workflow if any diagnostic-only Phase 2A cell fails"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-maldrek:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      selected_harness: ${{ steps.resolve.outputs.selected_harness }}
+      run_llm_smoke: ${{ steps.resolve.outputs.run_llm_smoke }}
+      needs_ollama_cache: ${{ steps.resolve.outputs.needs_ollama_cache }}
+      local_model: ${{ steps.resolve.outputs.local_model }}
+      strict_llm_smoke: ${{ steps.resolve.outputs.strict_llm_smoke }}
+      strict_diagnostic_only: ${{ steps.resolve.outputs.strict_diagnostic_only }}
+      matrix_json: ${{ steps.resolve.outputs.matrix_json }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Resolve matrix and options
+        id: resolve
+        shell: bash
+        env:
+          INPUT_HARNESSES: ${{ inputs.harnesses || inputs.harness || 'all' }}
+          INPUT_LOCAL_MODEL: ${{ inputs.local_model || 'hf.co/unsloth/gemma-4-E2B-it-GGUF:Q4_K_M' }}
+          INPUT_RUN_LLM: ${{ inputs.run_llm_smoke }}
+          INPUT_STRICT_LLM: ${{ inputs.strict_llm_smoke }}
+          INPUT_STRICT_DIAG: ${{ inputs.strict_diagnostic_only }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          SELECTED="${INPUT_HARNESSES:-all}"
+          RUN_LLM="${INPUT_RUN_LLM:-true}"
+          STRICT_LLM="${INPUT_STRICT_LLM:-true}"
+          STRICT_DIAG="${INPUT_STRICT_DIAG:-false}"
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            SELECTED="all"
+            RUN_LLM="true"
+            STRICT_LLM="true"
+            STRICT_DIAG="false"
+          fi
+
+          MATRIX_JSON="$(python3 - "$SELECTED" <<'PY'
+          import json, sys
+
+          selected = sys.argv[1].strip()
+          all_entries = [
+              {"harness": "antigravity", "validation_tier": "contract",   "llm_mode": "confirmed"},
+              {"harness": "claude",      "validation_tier": "contract",   "llm_mode": "confirmed"},
+              {"harness": "codex",       "validation_tier": "diagnostic", "llm_mode": "confirmed"},
+              {"harness": "copilot",     "validation_tier": "contract",   "llm_mode": "confirmed"},
+              {"harness": "junie",       "validation_tier": "diagnostic", "llm_mode": "provisional"},
+              {"harness": "opencode",    "validation_tier": "diagnostic", "llm_mode": "confirmed"},
+              {"harness": "pi",          "validation_tier": "diagnostic", "llm_mode": "confirmed"},
+              {"harness": "qwen",        "validation_tier": "contract",   "llm_mode": "confirmed"},
+              {"harness": "deepseek",    "validation_tier": "contract",   "llm_mode": "confirmed"},
+              {"harness": "goose",       "validation_tier": "contract",   "llm_mode": "confirmed"},
+              {"harness": "hermes",      "validation_tier": "contract",   "llm_mode": "confirmed"},
+              {"harness": "cursor",      "validation_tier": "diagnostic", "llm_mode": "cloud-locked"},
+              {"harness": "devin",       "validation_tier": "diagnostic", "llm_mode": "cloud-locked"},
+              {"harness": "cline",       "validation_tier": "diagnostic", "llm_mode": "confirmed"},
+              {"harness": "amp",         "validation_tier": "contract",   "llm_mode": "cloud-locked"},
+              {"harness": "kiro",        "validation_tier": "diagnostic", "llm_mode": "cloud-locked"},
+              {"harness": "factory",     "validation_tier": "contract",   "llm_mode": "provisional"},
+          ]
+          if selected == "all" or selected == "":
+              chosen = all_entries
+          else:
+              chosen = [e for e in all_entries if e["harness"] == selected]
+          if not chosen:
+              sys.stderr.write(f"Unknown harness selection: {selected}\n")
+              sys.exit(2)
+          print(json.dumps(chosen))
+          PY
+          )"
+
+          NEEDS_CACHE="false"
+          if [ "$RUN_LLM" = "true" ]; then
+            if printf '%s' "$MATRIX_JSON" | jq -e 'any(.[]; .llm_mode != "cloud-locked")' >/dev/null; then
+              NEEDS_CACHE="true"
+            fi
+          fi
+
+          {
+            echo "selected_harness=${SELECTED}"
+            echo "run_llm_smoke=${RUN_LLM}"
+            echo "needs_ollama_cache=${NEEDS_CACHE}"
+            echo "local_model=${INPUT_LOCAL_MODEL}"
+            echo "strict_llm_smoke=${STRICT_LLM}"
+            echo "strict_diagnostic_only=${STRICT_DIAG}"
+            echo "matrix_json=${MATRIX_JSON}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build static linux/amd64 maldrek binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/maldrek-bin"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "${RUNNER_TEMP}/maldrek-bin/maldrek" ./cmd/maldrek
+          chmod 0755 "${RUNNER_TEMP}/maldrek-bin/maldrek"
+
+      - name: Upload maldrek binary artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: maldrek-linux-amd64
+          path: ${{ runner.temp }}/maldrek-bin/maldrek
+          if-no-files-found: error
+
+  warm-ollama-cache:
+    needs: [build-maldrek]
+    if: ${{ needs.build-maldrek.outputs.needs_ollama_cache == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      cache_key: ${{ steps.model_key.outputs.cache_key }}
+    steps:
+      - name: Compute Ollama cache key
+        id: model_key
+        shell: bash
+        env:
+          LOCAL_MODEL: ${{ needs.build-maldrek.outputs.local_model }}
+        run: |
+          set -euo pipefail
+          MODEL_SLUG="$(printf '%s' "$LOCAL_MODEL" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+//; s/-+$//' | cut -c1-48)"
+          MODEL_HASH="$(printf '%s' "$LOCAL_MODEL" | sha256sum | cut -c1-8)"
+          CACHE_KEY="ollama-model-${RUNNER_OS}-${RUNNER_ARCH}-${MODEL_SLUG}-${MODEL_HASH}"
+          echo "cache_key=${CACHE_KEY}" >> "$GITHUB_OUTPUT"
+          echo "Computed Ollama cache key: ${CACHE_KEY}"
+
+      - name: Cache Ollama model store (single-writer)
+        id: ollama_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ollama-models
+          key: ${{ steps.model_key.outputs.cache_key }}
+
+      - name: Warm Ollama model on cache miss
+        if: ${{ steps.ollama_cache.outputs.cache-hit != 'true' }}
+        shell: bash
+        env:
+          LOCAL_MODEL: ${{ needs.build-maldrek.outputs.local_model }}
+        run: |
+          set -euo pipefail
+          MODELS_DIR="${RUNNER_TEMP}/ollama-models"
+          mkdir -p "$MODELS_DIR"
+          curl -fsSL https://ollama.com/install.sh | sh
+          OLLAMA_HOST=127.0.0.1:11434 OLLAMA_MODELS="$MODELS_DIR" ollama serve >"${RUNNER_TEMP}/ollama-warm.log" 2>&1 &
+          OLLAMA_PID=$!
+          trap 'kill "$OLLAMA_PID" >/dev/null 2>&1 || true; wait "$OLLAMA_PID" >/dev/null 2>&1 || true' EXIT
+          for _i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          OLLAMA_HOST=127.0.0.1:11434 OLLAMA_MODELS="$MODELS_DIR" ollama pull "$LOCAL_MODEL"
+
+  smoke-matrix:
+    needs: [build-maldrek, warm-ollama-cache]
+    if: >-
+      !cancelled() &&
+      needs.build-maldrek.result == 'success' &&
+      (needs.warm-ollama-cache.result == 'success' || needs.warm-ollama-cache.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.build-maldrek.outputs.matrix_json) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - name: Set up Node 26
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+
+      - name: Download maldrek binary artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: maldrek-linux-amd64
+          path: ${{ runner.temp }}/maldrek-bin
+
+      - name: Restore Ollama model cache (read-only)
+        if: ${{ needs.build-maldrek.outputs.run_llm_smoke == 'true' && matrix.llm_mode != 'cloud-locked' }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ollama-models
+          key: ${{ needs.warm-ollama-cache.outputs.cache_key }}
+          fail-on-cache-miss: false
+
+      - name: Run Tier 2 smoke test for harness
+        shell: bash
+        env:
+          HARNESS: ${{ matrix.harness }}
+          VALIDATION_TIER: ${{ matrix.validation_tier }}
+          LLM_MODE: ${{ matrix.llm_mode }}
+          LOCAL_MODEL: ${{ needs.build-maldrek.outputs.local_model }}
+          RUN_LLM_SMOKE: ${{ needs.build-maldrek.outputs.run_llm_smoke }}
+          STRICT_LLM_SMOKE: ${{ needs.build-maldrek.outputs.strict_llm_smoke }}
+          STRICT_DIAGNOSTIC: ${{ needs.build-maldrek.outputs.strict_diagnostic_only }}
+        run: |
+          set -euo pipefail
+          chmod 0755 "${RUNNER_TEMP}/maldrek-bin/maldrek"
+          mkdir -p "${RUNNER_TEMP}/tier2-results"
+          bash scripts/harness-tier2-smoke.sh \
+            --harness "$HARNESS" \
+            --maldrek-bin "${RUNNER_TEMP}/maldrek-bin/maldrek" \
+            --repo-root "$PWD" \
+            --result-json "${RUNNER_TEMP}/tier2-results/${HARNESS}.json" \
+            --validation-tier "$VALIDATION_TIER" \
+            --llm-mode "$LLM_MODE" \
+            --local-model "$LOCAL_MODEL" \
+            --run-llm-smoke "$RUN_LLM_SMOKE" \
+            --strict-llm-smoke "$STRICT_LLM_SMOKE" \
+            --strict-diagnostic "$STRICT_DIAGNOSTIC" \
+            --ollama-models-dir "${RUNNER_TEMP}/ollama-models"
+
+      - name: Upload Tier 2 result artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tier2-result-${{ matrix.harness }}
+          path: ${{ runner.temp }}/tier2-results/${{ matrix.harness }}.json
+          if-no-files-found: warn
+
+  summary:
+    needs: [smoke-matrix]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Download all Tier 2 result artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tier2-result-*
+          path: ${{ runner.temp }}/all-tier2-results
+          merge-multiple: true
+
+      - name: Render 17-harness summary table
+        shell: bash
+        env:
+          MATRIX_RESULT: ${{ needs.smoke-matrix.result }}
+        run: |
+          set -euo pipefail
+          python3 - "${RUNNER_TEMP}/all-tier2-results" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import glob, json, os, sys
+
+          res_dir, summary_path = sys.argv[1], sys.argv[2]
+          rows = {}
+          for path in sorted(glob.glob(os.path.join(res_dir, "*.json"))):
+              with open(path, "r", encoding="utf-8") as fh:
+                  item = json.load(fh)
+              rows[item["harness"]] = item
+
+          order = [
+              "antigravity", "claude", "codex", "copilot", "junie", "opencode",
+              "pi", "qwen", "deepseek", "goose", "hermes", "cursor", "devin",
+              "cline", "amp", "kiro", "factory",
+          ]
+          lines = [
+              "## Multi-Harness Tier 2 Smoke Summary",
+              "",
+              "| Harness | Phase 2A | Phase 2B | Overall |",
+              "| --- | --- | --- | --- |",
+          ]
+          for h in order:
+              r = rows.get(h)
+              if not r:
+                  lines.append(f"| `{h}` | missing | missing | not run |")
+                  continue
+              lines.append(
+                  f"| `{h}` | {r.get('phase2a_status', '-')} | {r.get('phase2b_status', '-')} | {r.get('overall_status', '-')} |"
+              )
+          lines.append("")
+          with open(summary_path, "a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines))
+          PY
+          if [ "$MATRIX_RESULT" != "success" ]; then
+            echo "::error::smoke-matrix result: ${MATRIX_RESULT}"
+            exit 1
+          fi

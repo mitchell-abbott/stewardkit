@@ -127,6 +127,10 @@ Every Go unit, integration, and contract test in `maldrek` paired with the appli
 
 - `TestUniversalHarnessParityContract`: Verifies universal canonical harness-registry parity across all harness-aware subsystems, hook capabilities, repository rule candidates, docs parity, and bans on unlinked ad-hoc harness lists or duplicated switches.
 
+### internal/cli/harness_smoke_test.go
+
+- `TestMultiHarnessTier1Smoke`: Exercises end-to-end global and repository installation, sync checks, doctor health, lifecycle hook install/check/tamper/repair, wire-format guard allow/deny/compaction round-trips, live TypeScript plugin execution, and live POSIX Cline hook script execution across all canonical harnesses (confirming malformed guard JSON exits non-zero as non-deny without `cancel:true`).
+
 ### internal/cli/hooks_cli_test.go
 
 - `TestHooksGitInstallStatusRunAndUninstallCLI`: Verifies `maldrek hooks` Git-hook CLI workflows end-to-end across JSON and human output, covering initial missing status, subset installation, `--bin` local binary override installation with `INFO bin_path` output and validation errors, custom-hook no-clobber and `--force` overwrite, selective uninstall preserving custom hooks, `pre-commit` blocked-glob enforcement, `commit-msg` machine-path blocking, `pre-push` sweep-receipt enforcement under `on-delivery` versus `every-commit`, and Excluded Mode no-op versus fail-closed behavior.
@@ -674,7 +678,7 @@ Every Go unit, integration, and contract test in `maldrek` paired with the appli
 ### internal/hooks/harness_plugins_test.go
 
 - `TestTSHookPluginsLifecycleAndGuards`: Verifies installation, dry-run, idempotency, sentinel-guarded updates, drift detection and sync refresh, unmanaged-file refusal, custom settings paths, symlink rejection, subagent spawn hook probing, user-level XDG routing, windsurf alias resolution, and retired-harness fail-closed errors for the zero-dependency TypeScript hook plugin adapters (OpenCode, Pi, Amp) and Devin Desktop.
-- `TestTSHookPluginsToolAllowlistParityAndBoundedPayloads`: Verifies generated TypeScript hook plugin tool allowlists match live guard maps verbatim, Pi omits unused post-tool helpers, serialization guards fail open on circular or oversized payloads, and non-subagent post-tool payloads omit raw tool responses.
+- `TestTSHookPluginsToolAllowlistParityAndBoundedPayloads`: Verifies generated TypeScript hook plugin tool allowlists match live guard maps verbatim, Pi omits unused post-tool helpers, serialization guards fail open on circular or oversized payloads, non-subagent post-tool payloads omit raw tool responses, and Unix CI enforces fail-closed TypeScript execution when `MALDREK_CI_REQUIRE_TS_SMOKE=1` is set.
 
 ### internal/hooks/hooks_test.go
 
