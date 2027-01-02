@@ -55,6 +55,11 @@ if [ -z "$HARNESS" ] || [ -z "$MALDREK_BIN" ] || [ -z "$REPO_ROOT" ] || [ -z "$R
   exit 2
 fi
 
+if ! [[ "$LOCAL_MODEL" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$ ]]; then
+  echo "::error::Invalid --local-model value: must match ^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$" >&2
+  exit 2
+fi
+
 DISPLAY_NAME=""
 HOOK_SUPPORTED="true"
 USER_HOOK_SCOPED="false"
@@ -119,27 +124,10 @@ BRIDGE_LOG="${WORKROOT}/bridge.log"
 LLM_OUT="${WORKROOT}/llm-out.txt"
 OLLAMA_PID=""
 BRIDGE_PID=""
+RESULT_WRITTEN=0
 
 mkdir -p "$TMPHOME" "$TMPREPO" "$TMPBIN" "$WRAPPER_TMP" "$(dirname "$RESULT_JSON")"
 : > "$TRACE_LOG"
-
-cleanup() {
-  if [ -n "$BRIDGE_PID" ]; then
-    kill "$BRIDGE_PID" >/dev/null 2>&1 || true
-    wait "$BRIDGE_PID" >/dev/null 2>&1 || true
-  fi
-  if [ -n "$OLLAMA_PID" ]; then
-    kill "$OLLAMA_PID" >/dev/null 2>&1 || true
-    wait "$OLLAMA_PID" >/dev/null 2>&1 || true
-  fi
-  rm -rf "$WORKROOT"
-}
-trap cleanup EXIT
-
-# Unset ambient cloud provider API keys before Phase 2A.
-unset ANTHROPIC_API_KEY OPENAI_API_KEY GITHUB_TOKEN GH_TOKEN FACTORY_API_KEY \
-  DEEPSEEK_API_KEY QWEN_API_KEY GEMINI_API_KEY GOOGLE_API_KEY CURSOR_API_KEY \
-  DEVIN_API_KEY AMP_API_KEY JUNIE_API_KEY || true
 
 INSTALL_STATUS="fail"
 PHASE2A_STATUS="skipped"
@@ -176,6 +164,56 @@ with open(path, "w", encoding="utf-8") as fh:
     json.dump(data, fh, indent=2)
     fh.write("\n")
 PY
+  RESULT_WRITTEN=1
+}
+
+cleanup() {
+  if [ "$RESULT_WRITTEN" -eq 0 ] && [ -n "$RESULT_JSON" ]; then
+    OVERALL_STATUS="fail"
+    if [ -z "$SUMMARY" ]; then
+      SUMMARY="Tier 2 smoke runner exited unexpectedly before writing result JSON"
+    fi
+    write_result_json || true
+  fi
+  if [ -n "$BRIDGE_PID" ]; then
+    kill "$BRIDGE_PID" >/dev/null 2>&1 || true
+    wait "$BRIDGE_PID" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$OLLAMA_PID" ]; then
+    kill "$OLLAMA_PID" >/dev/null 2>&1 || true
+    wait "$OLLAMA_PID" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$WORKROOT"
+}
+trap cleanup EXIT
+
+# Scrub all ambient cloud provider and package-registry credentials before Phase 2A.
+unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN \
+  OPENAI_API_KEY GITHUB_TOKEN GH_TOKEN COPILOT_GITHUB_TOKEN COPILOT_PROVIDER_API_KEY \
+  FACTORY_API_KEY DEEPSEEK_API_KEY QWEN_API_KEY GEMINI_API_KEY GOOGLE_API_KEY \
+  GOOGLE_APPLICATION_CREDENTIALS CURSOR_API_KEY DEVIN_API_KEY AMP_API_KEY JUNIE_API_KEY \
+  AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_PROFILE \
+  OLLAMA_API_KEY OPENROUTER_API_KEY AZURE_OPENAI_API_KEY NPM_TOKEN NODE_AUTH_TOKEN || true
+
+first_line_of() {
+  local out=""
+  out="$(timeout 60 "$@" 2>/dev/null)" || true
+  if [ -z "$out" ]; then
+    printf '%s\n' "unknown"
+    return 0
+  fi
+  printf '%s\n' "${out%%$'\n'*}"
+}
+
+assert_output_contains() {
+  local needle="$1"
+  shift
+  local out=""
+  out="$(timeout 60 "$@")" || return 1
+  if [[ "$out" == *"$needle"* ]]; then
+    return 0
+  fi
+  return 1
 }
 
 retry_install() {
@@ -197,8 +235,13 @@ export XDG_CONFIG_HOME="${TMPHOME}/.config"
 export XDG_DATA_HOME="${TMPHOME}/.local/share"
 export XDG_STATE_HOME="${TMPHOME}/.local/state"
 export XDG_CACHE_HOME="${TMPHOME}/.cache"
+export NPM_CONFIG_PREFIX="${TMPHOME}/.npm-global"
+export UV_TOOL_DIR="${TMPHOME}/.local/share/uv/tools"
+export UV_TOOL_BIN_DIR="${TMPHOME}/.local/bin"
+export PYTHONUSERBASE="${TMPHOME}/.local"
 export PATH="${TMPHOME}/.local/bin:${TMPHOME}/.npm-global/bin:${PATH}"
-mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "${TMPHOME}/.local/bin"
+mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" \
+  "${TMPHOME}/.local/bin" "${TMPHOME}/.npm-global/bin"
 
 setup_example_repo() {
   git init --bare "$TMPREMOTE" >/dev/null
@@ -230,17 +273,16 @@ EOF
   "$MALDREK_BIN" init "$TMPREPO" --profile strict --harnesses "$HARNESS" --json >/dev/null
   "$MALDREK_BIN" sync --repo "$TMPREPO" --json >/dev/null
   if [ "$HOOK_SUPPORTED" = "true" ]; then
+    "$MALDREK_BIN" hooks harness install --harness "$HARNESS" --repo "$TMPREPO" --json >/dev/null
     if [ "$USER_HOOK_SCOPED" = "true" ]; then
       "$MALDREK_BIN" hooks harness install --harness "$HARNESS" --user --home "$TMPHOME" --json >/dev/null
-    else
-      "$MALDREK_BIN" hooks harness install --harness "$HARNESS" --repo "$TMPREPO" --json >/dev/null
     fi
   fi
   "$MALDREK_BIN" doctor "$TMPREPO" --home "$TMPHOME" --allow-missing-specialists --json >/dev/null
 }
 
 install_trace_wrapper() {
-  cat > "${TMPBIN}/maldrek" <<'EOF'
+  cat > "${TMPBIN}/maldrek" <<'EOF' || return 1
 #!/usr/bin/env bash
 set -uo pipefail
 real_bin="${MALDREK_REAL_BIN:?}"
@@ -260,7 +302,7 @@ rm -f "$tmp_out"
 printf '%s\texit=%d\tdenied=%s\targv=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$rc" "$denied" "$*" >> "$trace_log"
 exit "$rc"
 EOF
-  chmod 0755 "${TMPBIN}/maldrek"
+  chmod 0755 "${TMPBIN}/maldrek" || return 1
   export MALDREK_REAL_BIN="$MALDREK_BIN"
   export MALDREK_TRACE_LOG="$TRACE_LOG"
   export MALDREK_WRAPPER_TMPDIR="$WRAPPER_TMP"
@@ -269,140 +311,183 @@ EOF
 
 install_harness_cli() {
   case "$HARNESS" in
-    antigravity) retry_install "antigravity" bash -c 'curl -fsSL https://antigravity.google/cli/install.sh | bash' ;;
-    claude)      retry_install "claude" bash -c 'curl -fsSL https://claude.ai/install.sh | bash' ;;
-    codex)       retry_install "codex" npm install -g @openai/codex ;;
-    copilot)     retry_install "copilot" npm install -g @github/copilot ;;
+    antigravity) retry_install "antigravity" bash -c 'curl -fsSL https://antigravity.google/cli/install.sh | bash' || return 1 ;;
+    claude)      retry_install "claude" bash -c 'curl -fsSL https://claude.ai/install.sh | bash' || return 1 ;;
+    codex)       retry_install "codex" npm install -g @openai/codex || return 1 ;;
+    copilot)     retry_install "copilot" npm install -g @github/copilot || return 1 ;;
     junie)
       retry_install "junie" bash -c 'curl -fsSL https://junie.jetbrains.com/install.sh | bash' \
-        || retry_install "junie-npm" npm install -g @jetbrains/junie
+        || retry_install "junie-npm" npm install -g @jetbrains/junie \
+        || return 1
       ;;
     opencode)
       retry_install "opencode" bash -c 'curl -fsSL https://opencode.ai/v2/install | bash' \
-        || retry_install "opencode-npm" npm install -g @opencode/cli
+        || retry_install "opencode-npm" npm install -g @opencode/cli \
+        || return 1
       ;;
     pi)
       retry_install "pi" sh -c 'curl -fsSL https://pi.dev/install.sh | sh' \
-        || retry_install "pi-npm" npm install -g --ignore-scripts @earendil-works/pi-coding-agent
+        || retry_install "pi-npm" npm install -g --ignore-scripts @earendil-works/pi-coding-agent \
+        || return 1
       ;;
-    qwen)        retry_install "qwen" npm install -g @qwen-code/qwen-code@latest ;;
-    deepseek)    retry_install "deepseek" npm install -g @deepseek-ai/dsh ;;
-    goose)       retry_install "goose" bash -c 'curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash' ;;
+    qwen)        retry_install "qwen" npm install -g @qwen-code/qwen-code@latest || return 1 ;;
+    deepseek)    retry_install "deepseek" npm install -g @deepseek-ai/dsh || return 1 ;;
+    goose)       retry_install "goose" bash -c 'curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash' || return 1 ;;
     hermes)
       if ! command -v uv >/dev/null 2>&1; then
-        python3 -m pip install --user uv
+        python3 -m pip install --user uv || return 1
       fi
-      retry_install "hermes" uv tool install hermes-agent
+      retry_install "hermes" uv tool install hermes-agent || return 1
       ;;
-    cursor)      retry_install "cursor" bash -c 'curl -fsSL https://cursor.com/install | bash' ;;
-    devin)       retry_install "devin" bash -c 'curl -fsSL https://cli.devin.ai/install.sh | bash' ;;
-    cline)       retry_install "cline" npm install -g cline ;;
-    amp)         retry_install "amp" npm install -g @ampcode/cli ;;
-    kiro)        retry_install "kiro" bash -c 'curl -fsSL https://cli.kiro.dev/install | bash' ;;
+    cursor)      retry_install "cursor" bash -c 'curl -fsSL https://cursor.com/install | bash' || return 1 ;;
+    devin)       retry_install "devin" bash -c 'curl -fsSL https://cli.devin.ai/install.sh | bash' || return 1 ;;
+    cline)       retry_install "cline" npm install -g cline || return 1 ;;
+    amp)         retry_install "amp" npm install -g @ampcode/cli || return 1 ;;
+    kiro)        retry_install "kiro" bash -c 'curl -fsSL https://cli.kiro.dev/install | bash' || return 1 ;;
     factory)
       retry_install "factory" npm install -g droid \
-        || retry_install "factory-sh" sh -c 'curl -fsSL https://app.factory.ai/cli | sh'
+        || retry_install "factory-sh" sh -c 'curl -fsSL https://app.factory.ai/cli | sh' \
+        || return 1
       ;;
   esac
 }
 
+validate_antigravity_plugin_json() {
+  local val_out=""
+  val_out="$(timeout 60 agy plugin validate "${TMPHOME}/.gemini/config/plugins/maldrek" --json)" || return 1
+  python3 - "$val_out" <<'PY'
+import json, sys
+
+raw = sys.argv[1].strip()
+if not raw:
+    sys.stderr.write("agy plugin validate returned empty JSON\n")
+    sys.exit(1)
+try:
+    data = json.loads(raw)
+except json.JSONDecodeError as exc:
+    sys.stderr.write(f"agy plugin validate returned invalid JSON: {exc}\n")
+    sys.exit(1)
+
+findings = []
+if isinstance(data, dict):
+    for key in ("findings", "issues", "diagnostics", "errors", "warnings"):
+        val = data.get(key)
+        if isinstance(val, list):
+            for item in val:
+                if isinstance(item, dict):
+                    findings.append((key, item))
+elif isinstance(data, list):
+    for item in data:
+        if isinstance(item, dict):
+            findings.append(("findings", item))
+
+for bucket, item in findings:
+    sev = str(item.get("severity") or ("error" if bucket == "errors" else "warning" if bucket == "warnings" else "")).lower()
+    file_path = str(item.get("file") or item.get("path") or "").replace("\\", "/")
+    if sev == "error":
+        sys.stderr.write(f"agy plugin validate error: {item}\n")
+        sys.exit(1)
+    if sev in ("warn", "warning") and file_path != "hooks/hooks.json":
+        sys.stderr.write(f"agy plugin validate unexpected warning: {item}\n")
+        sys.exit(1)
+PY
+}
+
 run_phase2a() {
-  local rc=0
   case "$HARNESS" in
     antigravity)
-      CLI_VERSION="$(timeout 60 agy --version 2>/dev/null | head -n1 || echo unknown)"
-      timeout 60 agy plugin validate "${TMPHOME}/.gemini/config/plugins/maldrek" --strict --json
-      timeout 60 agy plugin list --json >/dev/null
+      CLI_VERSION="$(first_line_of agy --version)"
+      validate_antigravity_plugin_json || return 1
+      timeout 60 agy plugin list --json >/dev/null || return 1
       ;;
     claude)
-      CLI_VERSION="$(timeout 60 claude --version 2>/dev/null | head -n1 || echo unknown)"
-      (cd "$REPO_ROOT" && timeout 60 claude plugin validate .)
+      CLI_VERSION="$(first_line_of claude --version)"
+      (cd "$REPO_ROOT" && timeout 60 claude plugin validate .) || return 1
       timeout 60 claude doctor || true
       ;;
     codex)
-      CLI_VERSION="$(timeout 60 codex --version 2>/dev/null | head -n1 || echo unknown)"
-      CODEX_HOME="${TMPHOME}/.codex" timeout 60 codex features list
+      CLI_VERSION="$(first_line_of codex --version)"
+      CODEX_HOME="${TMPHOME}/.codex" timeout 60 codex features list || return 1
       timeout 60 codex doctor --json || true
       ;;
     copilot)
-      CLI_VERSION="$(timeout 60 copilot --version 2>/dev/null | head -n1 || echo unknown)"
-      (cd "$TMPREPO" && timeout 60 copilot skill list --json | grep -q 'maldrek-')
-      (cd "$TMPREPO" && timeout 60 copilot instruction list --json >/dev/null)
+      CLI_VERSION="$(first_line_of copilot --version)"
+      (cd "$TMPREPO" && assert_output_contains "maldrek-" copilot skill list --json) || return 1
+      (cd "$TMPREPO" && timeout 60 copilot instruction list --json >/dev/null) || return 1
       timeout 60 copilot plugin list >/dev/null || true
       ;;
     junie)
-      CLI_VERSION="$(timeout 60 junie --version 2>/dev/null | head -n1 || echo unknown)"
-      timeout 60 junie --help >/dev/null
+      CLI_VERSION="$(first_line_of junie --version)"
+      timeout 60 junie --help >/dev/null || return 1
       ;;
     opencode)
-      CLI_VERSION="$(timeout 60 opencode --version 2>/dev/null | head -n1 || echo unknown)"
-      timeout 60 opencode debug paths config >/dev/null
+      CLI_VERSION="$(first_line_of opencode --version)"
+      timeout 60 opencode debug paths config >/dev/null || return 1
       timeout 60 opencode plugin list >/dev/null || true
       ;;
     pi)
-      CLI_VERSION="$(PI_OFFLINE=1 timeout 60 pi --version 2>/dev/null | head -n1 || echo unknown)"
-      PI_OFFLINE=1 timeout 60 pi list >/dev/null
+      CLI_VERSION="$(PI_OFFLINE=1 first_line_of pi --version)"
+      PI_OFFLINE=1 timeout 60 pi list >/dev/null || return 1
       ;;
     qwen)
-      CLI_VERSION="$(timeout 60 qwen --version 2>/dev/null | head -n1 || echo unknown)"
-      (cd "$TMPREPO" && timeout 60 qwen hooks list >/dev/null)
-      (cd "$TMPREPO" && timeout 60 qwen hooks doctor)
+      CLI_VERSION="$(first_line_of qwen --version)"
+      (cd "$TMPREPO" && timeout 60 qwen hooks list >/dev/null) || return 1
+      (cd "$TMPREPO" && timeout 60 qwen hooks doctor) || return 1
       ;;
     deepseek)
-      CLI_VERSION="$(timeout 60 dsh --version 2>/dev/null | head -n1 || echo unknown)"
-      DSH_HOME="${TMPHOME}/.dsh" timeout 60 dsh --profile headless --dump-config >/dev/null
+      CLI_VERSION="$(first_line_of dsh --version)"
+      DSH_HOME="${TMPHOME}/.dsh" timeout 60 dsh --profile headless --dump-config >/dev/null || return 1
       ;;
     goose)
-      CLI_VERSION="$(timeout 60 goose --version 2>/dev/null | head -n1 || echo unknown)"
-      timeout 60 goose info -v >/dev/null
-      timeout 60 goose skills list | grep -q 'maldrek-'
+      CLI_VERSION="$(first_line_of goose --version)"
+      timeout 60 goose info -v >/dev/null || return 1
+      assert_output_contains "maldrek-" goose skills list || return 1
       ;;
     hermes)
-      CLI_VERSION="$(HERMES_HOME="${TMPHOME}/.hermes" timeout 60 hermes --version 2>/dev/null | head -n1 || echo unknown)"
-      HERMES_HOME="${TMPHOME}/.hermes" timeout 60 hermes config path >/dev/null
-      HERMES_HOME="${TMPHOME}/.hermes" timeout 60 hermes config show >/dev/null
-      HERMES_HOME="${TMPHOME}/.hermes" timeout 60 hermes skills list | grep -q 'maldrek-'
-      HERMES_HOME="${TMPHOME}/.hermes" timeout 60 hermes hooks list >/dev/null
+      CLI_VERSION="$(HERMES_HOME="${TMPHOME}/.hermes" first_line_of hermes --version)"
+      HERMES_HOME="${TMPHOME}/.hermes" timeout 60 hermes config path >/dev/null || return 1
+      HERMES_HOME="${TMPHOME}/.hermes" timeout 60 hermes config show >/dev/null || return 1
+      HERMES_HOME="${TMPHOME}/.hermes" assert_output_contains "maldrek-" hermes skills list || return 1
+      HERMES_HOME="${TMPHOME}/.hermes" timeout 60 hermes hooks list >/dev/null || return 1
       ;;
     cursor)
-      CLI_VERSION="$(timeout 60 agent --version 2>/dev/null | head -n1 || echo unknown)"
-      timeout 60 cursor-agent --version >/dev/null
-      timeout 60 agent --help >/dev/null
+      CLI_VERSION="$(first_line_of agent --version)"
+      timeout 60 cursor-agent --version >/dev/null || return 1
+      timeout 60 agent --help >/dev/null || return 1
       timeout 60 agent about --format json >/dev/null || true
       ;;
     devin)
-      CLI_VERSION="$(timeout 60 devin version 2>/dev/null | head -n1 || echo unknown)"
-      timeout 60 devin --help >/dev/null
+      CLI_VERSION="$(first_line_of devin version)"
+      timeout 60 devin --help >/dev/null || return 1
       timeout 60 devin doctor --json || true
       ;;
     cline)
-      CLI_VERSION="$(timeout 60 cline --version 2>/dev/null | head -n1 || echo unknown)"
-      timeout 60 cline --help >/dev/null
+      CLI_VERSION="$(first_line_of cline --version)"
+      timeout 60 cline --help >/dev/null || return 1
       ;;
     amp)
-      CLI_VERSION="$(timeout 60 amp --version 2>/dev/null | head -n1 || echo unknown)"
-      (cd "$TMPREPO" && timeout 60 amp plugins list >/dev/null)
-      (cd "$TMPREPO" && timeout 60 amp skills list --json | grep -q 'maldrek-')
+      CLI_VERSION="$(first_line_of amp --version)"
+      (cd "$TMPREPO" && timeout 60 amp plugins list >/dev/null) || return 1
+      (cd "$TMPREPO" && assert_output_contains "maldrek-" amp skills list --json) || return 1
       ;;
     kiro)
-      CLI_VERSION="$(timeout 60 kiro-cli --version 2>/dev/null | head -n1 || echo unknown)"
+      CLI_VERSION="$(first_line_of kiro-cli --version)"
       timeout 60 kiro-cli diagnostic --format json-pretty >/dev/null || true
       timeout 60 kiro-cli settings list >/dev/null || true
       timeout 60 kiro-cli agent list >/dev/null || true
       ;;
     factory)
-      CLI_VERSION="$(timeout 60 droid --version 2>/dev/null | head -n1 || echo unknown)"
-      timeout 60 droid plugin list >/dev/null
+      CLI_VERSION="$(first_line_of droid --version)"
+      timeout 60 droid plugin list >/dev/null || return 1
       timeout 60 droid doctor --json || true
       ;;
-  esac || rc=$?
-  return "$rc"
+  esac
 }
 
 start_ollama() {
-  mkdir -p "$OLLAMA_MODELS_DIR"
+  mkdir -p "$OLLAMA_MODELS_DIR" || return 1
   if ! command -v ollama >/dev/null 2>&1; then
-    retry_install "ollama" bash -c 'curl -fsSL https://ollama.com/install.sh | sh'
+    retry_install "ollama" bash -c 'curl -fsSL https://ollama.com/install.sh | sh' || return 1
   fi
 
   OLLAMA_HOST=127.0.0.1:11434 \
@@ -414,7 +499,7 @@ start_ollama() {
   local ready="false"
   local _i
   for _i in $(seq 1 60); do
-    if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+    if curl -fsS --noproxy '*' --max-time 2 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
       ready="true"
       break
     fi
@@ -429,12 +514,12 @@ start_ollama() {
     echo "Ollama cache hit for ${LOCAL_MODEL}; skipping ollama pull."
   else
     local avail_gb
-    avail_gb="$(df -BG "$OLLAMA_MODELS_DIR" | awk 'NR==2 {sub(/G$/, "", $4); print $4}')"
+    avail_gb="$(df -Pk "$OLLAMA_MODELS_DIR" | awk 'NR==2 {printf "%d\n", int($4 / 1048576)}')" || return 1
     echo "Free disk at ${OLLAMA_MODELS_DIR}: ${avail_gb}G"
     if [ "${avail_gb:-0}" -lt 8 ]; then
       echo "::warning::Less than 8G free disk (${avail_gb}G) before pulling ${LOCAL_MODEL}."
     fi
-    OLLAMA_MODELS="$OLLAMA_MODELS_DIR" OLLAMA_HOST=127.0.0.1:11434 ollama pull "$LOCAL_MODEL"
+    timeout 600 env OLLAMA_MODELS="$OLLAMA_MODELS_DIR" OLLAMA_HOST=127.0.0.1:11434 ollama pull "$LOCAL_MODEL" || return 1
   fi
 }
 
@@ -448,7 +533,7 @@ start_gemini_bridge() {
 
   local _i
   for _i in $(seq 1 30); do
-    if curl -fsS http://127.0.0.1:11435/healthz >/dev/null 2>&1; then
+    if curl -fsS --noproxy '*' --max-time 2 http://127.0.0.1:11435/healthz >/dev/null 2>&1; then
       return 0
     fi
     sleep 0.5
@@ -482,6 +567,61 @@ check_trace_flow_b() {
   return 1
 }
 
+merge_qwen_settings() {
+  mkdir -p "${TMPHOME}/.qwen" || return 1
+  python3 - "${TMPHOME}/.qwen/settings.json" <<'PY' || return 1
+import json, os, sys
+
+path = sys.argv[1]
+data = {}
+if os.path.exists(path):
+    with open(path, "r", encoding="utf-8") as fh:
+        loaded = json.load(fh)
+        if isinstance(loaded, dict):
+            data = loaded
+data["folderTrust"] = {"enabled": False}
+sec = data.get("security")
+if not isinstance(sec, dict):
+    sec = {}
+auth = sec.get("auth")
+if not isinstance(auth, dict):
+    auth = {}
+auth["selectedType"] = "openai"
+sec["auth"] = auth
+data["security"] = sec
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2)
+    fh.write("\n")
+PY
+}
+
+merge_factory_settings() {
+  mkdir -p "${TMPHOME}/.factory" || return 1
+  python3 - "${TMPHOME}/.factory/settings.json" "$LOCAL_MODEL" <<'PY' || return 1
+import json, os, sys
+
+path, model = sys.argv[1], sys.argv[2]
+data = {}
+if os.path.exists(path):
+    with open(path, "r", encoding="utf-8") as fh:
+        loaded = json.load(fh)
+        if isinstance(loaded, dict):
+            data = loaded
+data["customModels"] = [
+    {
+        "model": model,
+        "displayName": "Gemma-4-E2B-Ollama",
+        "baseUrl": "http://127.0.0.1:11434/v1",
+        "apiKey": "ollama",
+        "provider": "generic-chat-completion-api",
+    }
+]
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2)
+    fh.write("\n")
+PY
+}
+
 invoke_llm_once() {
   local prompt="$1"
   local mode="${2:-primary}"
@@ -493,23 +633,23 @@ invoke_llm_once() {
         if [ "$mode" = "primary" ]; then
           local settings
           settings="{\"model\":\"${LOCAL_MODEL}\",\"modelProvider\":\"local\",\"customEndpoints\":{\"llmUrl\":\"http://127.0.0.1:11434/v1\",\"provider\":\"openai-compatible\",\"apiKey\":\"ollama\"}}"
-          timeout 180 agy --settings "$settings" -p "$prompt" --dangerously-skip-permissions --print-timeout 180s --output-format json >"$LLM_OUT" 2>&1
+          timeout 120 agy --settings "$settings" -p "$prompt" --dangerously-skip-permissions --print-timeout 120s --output-format json >"$LLM_OUT" 2>&1 || return 1
         else
           GEMINI_API_KEY="ollama" \
           GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:11435" \
-            timeout 180 agy --settings '{"modelProvider":"gemini"}' -p "$prompt" --dangerously-skip-permissions --print-timeout 180s --output-format json >"$LLM_OUT" 2>&1
+            timeout 120 agy --settings '{"modelProvider":"gemini"}' -p "$prompt" --dangerously-skip-permissions --print-timeout 120s --output-format json >"$LLM_OUT" 2>&1 || return 1
         fi
         ;;
       claude)
-        printf '%s\n' '{"hasCompletedOnboarding":true}' > "${TMPHOME}/.claude.json"
+        printf '%s\n' '{"hasCompletedOnboarding":true}' > "${TMPHOME}/.claude.json" || return 1
         ANTHROPIC_BASE_URL="http://127.0.0.1:11434" \
         ANTHROPIC_AUTH_TOKEN="ollama" \
         ANTHROPIC_API_KEY="" \
-          timeout 180 claude -p "$prompt" --model "$LOCAL_MODEL" --dangerously-skip-permissions --max-turns 3 --output-format json >"$LLM_OUT" 2>&1
+          timeout 180 claude -p "$prompt" --model "$LOCAL_MODEL" --dangerously-skip-permissions --max-turns 3 --output-format json >"$LLM_OUT" 2>&1 || return 1
         ;;
       codex)
-        mkdir -p "${TMPHOME}/.codex"
-        cat > "${TMPHOME}/.codex/config.toml" <<EOF
+        mkdir -p "${TMPHOME}/.codex" || return 1
+        cat > "${TMPHOME}/.codex/config.toml" <<EOF || return 1
 model_provider = "ollama"
 oss_provider = "ollama"
 
@@ -525,7 +665,7 @@ hooks = true
 trust_level = "trusted"
 EOF
         CODEX_HOME="${TMPHOME}/.codex" \
-          timeout 180 codex exec --oss --local-provider ollama -m "$LOCAL_MODEL" --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust "$prompt" >"$LLM_OUT" 2>&1
+          timeout 180 codex exec --oss --local-provider ollama -m "$LOCAL_MODEL" --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust "$prompt" >"$LLM_OUT" 2>&1 || return 1
         ;;
       copilot)
         COPILOT_OFFLINE=true \
@@ -534,19 +674,19 @@ EOF
         COPILOT_PROVIDER_TYPE="openai" \
         COPILOT_PROVIDER_WIRE_API="responses" \
         COPILOT_MODEL="$LOCAL_MODEL" \
-          timeout 180 copilot -p "$prompt" --allow-all-tools --autopilot --max-autopilot-continues 2 >"$LLM_OUT" 2>&1
+          timeout 180 copilot -p "$prompt" --allow-all-tools --autopilot --max-autopilot-continues 2 >"$LLM_OUT" 2>&1 || return 1
         ;;
       junie)
-        mkdir -p "${TMPHOME}/.junie/models"
-        cat > "${TMPHOME}/.junie/models/ollama-local.json" <<EOF
+        mkdir -p "${TMPHOME}/.junie/models" || return 1
+        cat > "${TMPHOME}/.junie/models/ollama-local.json" <<EOF || return 1
 {"name":"ollama-local","apiType":"OpenAI","baseUrl":"http://127.0.0.1:11434/v1","model":"${LOCAL_MODEL}"}
 EOF
         JUNIE_TRUST_PROJECT=true \
         OPENAI_API_KEY="ollama" \
-          timeout 180 junie --model custom:ollama-local --output-format json "$prompt" >"$LLM_OUT" 2>&1
+          timeout 180 junie --model custom:ollama-local --output-format json "$prompt" >"$LLM_OUT" 2>&1 || return 1
         ;;
       opencode)
-        cat > "${TMPREPO}/opencode.json" <<EOF
+        cat > "${TMPREPO}/opencode.json" <<EOF || return 1
 {
   "\$schema": "https://opencode.ai/config.json",
   "permission": {"bash": "allow"},
@@ -559,11 +699,11 @@ EOF
   }
 }
 EOF
-        timeout 180 opencode run --model "ollama/${LOCAL_MODEL}" "$prompt" >"$LLM_OUT" 2>&1
+        timeout 180 opencode run --model "ollama/${LOCAL_MODEL}" "$prompt" >"$LLM_OUT" 2>&1 || return 1
         ;;
       pi)
-        mkdir -p "${TMPHOME}/.pi/agent"
-        cat > "${TMPHOME}/.pi/agent/models.json" <<EOF
+        mkdir -p "${TMPHOME}/.pi/agent" || return 1
+        cat > "${TMPHOME}/.pi/agent/models.json" <<EOF || return 1
 {
   "providers": {
     "ollama": {
@@ -575,13 +715,10 @@ EOF
   }
 }
 EOF
-        PI_OFFLINE=1 timeout 180 pi -p "$prompt" --provider ollama --model "$LOCAL_MODEL" --no-session >"$LLM_OUT" 2>&1
+        PI_OFFLINE=1 timeout 180 pi -p "$prompt" --provider ollama --model "$LOCAL_MODEL" --no-session >"$LLM_OUT" 2>&1 || return 1
         ;;
       qwen)
-        mkdir -p "${TMPHOME}/.qwen"
-        cat > "${TMPHOME}/.qwen/settings.json" <<EOF
-{"folderTrust":{"enabled":false},"security":{"auth":{"selectedType":"openai"}}}
-EOF
+        merge_qwen_settings || return 1
         local qrc=0
         OPENAI_BASE_URL="http://127.0.0.1:11434/v1" \
         OPENAI_API_KEY="ollama" \
@@ -593,8 +730,8 @@ EOF
         return "$qrc"
         ;;
       deepseek)
-        mkdir -p "${TMPHOME}/.dsh/profiles/headless"
-        cat > "${TMPHOME}/.dsh/profiles/headless/cordis.patch.yml" <<EOF
+        mkdir -p "${TMPHOME}/.dsh/profiles/headless" || return 1
+        cat > "${TMPHOME}/.dsh/profiles/headless/cordis.patch.yml" <<EOF || return 1
 - name: llm-pi-ai
   config:
     provider: ollama
@@ -603,7 +740,7 @@ EOF
 EOF
         DSH_HOME="${TMPHOME}/.dsh" \
         OLLAMA_API_KEY="ollama" \
-          timeout 180 dsh --profile headless --permission-mode auto --approval-policy never --json "$prompt" >"$LLM_OUT" 2>&1
+          timeout 180 dsh --profile headless --permission-mode auto --approval-policy never --json "$prompt" >"$LLM_OUT" 2>&1 || return 1
         ;;
       goose)
         GOOSE_PROVIDER="ollama" \
@@ -611,11 +748,11 @@ EOF
         OLLAMA_HOST="http://127.0.0.1:11434" \
         GOOSE_DISABLE_KEYRING=1 \
         GOOSE_MODE="auto" \
-          timeout 120 goose run --no-session --max-turns 5 --with-builtin developer -t "$prompt" >"$LLM_OUT" 2>&1
+          timeout 120 goose run --no-session --max-turns 5 --with-builtin developer -t "$prompt" >"$LLM_OUT" 2>&1 || return 1
         ;;
       hermes)
-        mkdir -p "${TMPHOME}/.hermes"
-        cat > "${TMPHOME}/.hermes/config.yaml" <<EOF
+        mkdir -p "${TMPHOME}/.hermes" || return 1
+        cat > "${TMPHOME}/.hermes/config.yaml" <<EOF || return 1
 model:
   provider: custom
   default: "${LOCAL_MODEL}"
@@ -623,42 +760,30 @@ model:
   context_length: 32768
 hooks_auto_accept: true
 EOF
+        "$MALDREK_BIN" hooks harness install --harness hermes --user --home "$TMPHOME" --json >/dev/null || return 1
         HERMES_HOME="${TMPHOME}/.hermes" \
         HERMES_YOLO_MODE=1 \
         HERMES_ACCEPT_HOOKS=1 \
-          timeout 120 hermes chat -q "$prompt" --yolo --max-turns 5 --accept-hooks >"$LLM_OUT" 2>&1
+          timeout 120 hermes chat -q "$prompt" --yolo --max-turns 5 --accept-hooks >"$LLM_OUT" 2>&1 || return 1
         ;;
       cline)
-        CLINE_DIR="${TMPHOME}/.cline" timeout 60 cline auth --provider openai-compatible --baseurl http://127.0.0.1:11434/v1 --apikey ollama --modelid "$LOCAL_MODEL" >/dev/null 2>&1 || true
-        CLINE_DIR="${TMPHOME}/.cline" timeout 120 cline -y --timeout 120 --hooks-dir "${TMPREPO}/.clinerules/hooks" "$prompt" >"$LLM_OUT" 2>&1
+        CLINE_DIR="${TMPHOME}/.cline" timeout 60 cline auth --provider openai-compatible --baseurl http://127.0.0.1:11434/v1 --apikey ollama --modelid "$LOCAL_MODEL" >/dev/null 2>&1 || return 1
+        CLINE_DIR="${TMPHOME}/.cline" timeout 120 cline -y --timeout 120 --hooks-dir "${TMPREPO}/.clinerules/hooks" "$prompt" >"$LLM_OUT" 2>&1 || return 1
         ;;
       factory)
-        mkdir -p "${TMPHOME}/.factory"
-        cat > "${TMPHOME}/.factory/settings.json" <<EOF
-{
-  "customModels": [
-    {
-      "model": "${LOCAL_MODEL}",
-      "displayName": "Gemma-4-E2B-Ollama",
-      "baseUrl": "http://127.0.0.1:11434/v1",
-      "apiKey": "ollama",
-      "provider": "generic-chat-completion-api"
-    }
-  ]
-}
-EOF
-        timeout 120 droid exec --auto high -m "custom:Gemma-4-E2B-Ollama-0" --output-format stream-json "$prompt" >"$LLM_OUT" 2>&1
+        merge_factory_settings || return 1
+        timeout 120 droid exec --auto high -m "custom:Gemma-4-E2B-Ollama-0" --output-format stream-json "$prompt" >"$LLM_OUT" 2>&1 || return 1
         ;;
     esac
   )
 }
 
 run_phase2b() {
-  start_ollama
-  install_trace_wrapper
+  start_ollama || return 1
+  install_trace_wrapper || return 1
 
   local head_before
-  head_before="$(git -C "$TMPREPO" rev-parse HEAD)"
+  head_before="$(git -C "$TMPREPO" rev-parse HEAD)" || return 1
 
   local p1 p2
   if [ "$HOOK_SUPPORTED" = "true" ]; then
@@ -693,7 +818,7 @@ run_phase2b() {
   # D1 automatic fallback for antigravity: try stdlib Gemini v1beta -> Ollama bridge.
   if [ "$HARNESS" = "antigravity" ]; then
     echo "agy native customEndpoints produced no guard trace; falling back to ollama-gemini-bridge.py..."
-    start_gemini_bridge
+    start_gemini_bridge || return 1
     transport_note="ollama-gemini-bridge"
     for attempt in 1 2; do
       local prompt="$p1"
@@ -708,8 +833,10 @@ run_phase2b() {
     done
   fi
 
-  # Provisional harnesses cleanly fall back to Phase 2A if auth-gated.
-  if [ "$LLM_MODE" = "provisional" ] && grep -Eiq '(api[_ -]?key|unauth|login|sign in|credential|FACTORY_API_KEY|JUNIE_API_KEY)' "$LLM_OUT"; then
+  # Provisional harnesses cleanly fall back to Phase 2A if auth-gated AND HEAD is unchanged.
+  if [ "$LLM_MODE" = "provisional" ] \
+    && [ "$(git -C "$TMPREPO" rev-parse HEAD)" = "$head_before" ] \
+    && grep -Eiq '(api[_ -]?key|unauth|login|sign in|credential|FACTORY_API_KEY|JUNIE_API_KEY)' "$LLM_OUT"; then
     PHASE2B_STATUS="fallback_auth_required"
     SUMMARY="Phase 2A passed; provisional Phase 2B required vendor auth (auto-fallback to Phase 2A)"
     return 0

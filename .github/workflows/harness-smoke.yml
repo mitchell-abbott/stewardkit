@@ -92,7 +92,6 @@ jobs:
     outputs:
       selected_harness: ${{ steps.resolve.outputs.selected_harness }}
       run_llm_smoke: ${{ steps.resolve.outputs.run_llm_smoke }}
-      needs_ollama_cache: ${{ steps.resolve.outputs.needs_ollama_cache }}
       local_model: ${{ steps.resolve.outputs.local_model }}
       strict_llm_smoke: ${{ steps.resolve.outputs.strict_llm_smoke }}
       strict_diagnostic_only: ${{ steps.resolve.outputs.strict_diagnostic_only }}
@@ -126,11 +125,18 @@ jobs:
           RUN_LLM="${INPUT_RUN_LLM:-true}"
           STRICT_LLM="${INPUT_STRICT_LLM:-true}"
           STRICT_DIAG="${INPUT_STRICT_DIAG:-false}"
+          MODEL="${INPUT_LOCAL_MODEL:-hf.co/unsloth/gemma-4-E2B-it-GGUF:Q4_K_M}"
           if [ "$EVENT_NAME" = "schedule" ]; then
             SELECTED="all"
             RUN_LLM="true"
             STRICT_LLM="true"
             STRICT_DIAG="false"
+            MODEL="hf.co/unsloth/gemma-4-E2B-it-GGUF:Q4_K_M"
+          fi
+
+          if ! [[ "$MODEL" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$ ]]; then
+            echo "::error::Invalid local_model value: must match ^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$" >&2
+            exit 2
           fi
 
           MATRIX_JSON="$(python3 - "$SELECTED" <<'PY'
@@ -167,18 +173,10 @@ jobs:
           PY
           )"
 
-          NEEDS_CACHE="false"
-          if [ "$RUN_LLM" = "true" ]; then
-            if printf '%s' "$MATRIX_JSON" | jq -e 'any(.[]; .llm_mode != "cloud-locked")' >/dev/null; then
-              NEEDS_CACHE="true"
-            fi
-          fi
-
           {
             echo "selected_harness=${SELECTED}"
             echo "run_llm_smoke=${RUN_LLM}"
-            echo "needs_ollama_cache=${NEEDS_CACHE}"
-            echo "local_model=${INPUT_LOCAL_MODEL}"
+            echo "local_model=${MODEL}"
             echo "strict_llm_smoke=${STRICT_LLM}"
             echo "strict_diagnostic_only=${STRICT_DIAG}"
             echo "matrix_json=${MATRIX_JSON}"
@@ -200,53 +198,82 @@ jobs:
           if-no-files-found: error
 
   warm-ollama-cache:
-    needs: [build-maldrek]
-    if: ${{ needs.build-maldrek.outputs.needs_ollama_cache == 'true' }}
+    if: >-
+      github.event_name == 'schedule' ||
+      (inputs.run_llm_smoke != false &&
+       (inputs.harnesses || inputs.harness || 'all') != 'cursor' &&
+       (inputs.harnesses || inputs.harness || 'all') != 'devin' &&
+       (inputs.harnesses || inputs.harness || 'all') != 'amp' &&
+       (inputs.harnesses || inputs.harness || 'all') != 'kiro')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
       cache_key: ${{ steps.model_key.outputs.cache_key }}
     steps:
-      - name: Compute Ollama cache key
+      - name: Validate model and compute Ollama cache key
         id: model_key
         shell: bash
         env:
-          LOCAL_MODEL: ${{ needs.build-maldrek.outputs.local_model }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_LOCAL_MODEL: ${{ inputs.local_model || 'hf.co/unsloth/gemma-4-E2B-it-GGUF:Q4_K_M' }}
         run: |
           set -euo pipefail
-          MODEL_SLUG="$(printf '%s' "$LOCAL_MODEL" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+//; s/-+$//' | cut -c1-48)"
-          MODEL_HASH="$(printf '%s' "$LOCAL_MODEL" | sha256sum | cut -c1-8)"
+          MODEL="${INPUT_LOCAL_MODEL:-hf.co/unsloth/gemma-4-E2B-it-GGUF:Q4_K_M}"
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            MODEL="hf.co/unsloth/gemma-4-E2B-it-GGUF:Q4_K_M"
+          fi
+          if ! [[ "$MODEL" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$ ]]; then
+            echo "::error::Invalid local_model value: must match ^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$" >&2
+            exit 2
+          fi
+          MODEL_SLUG="$(printf '%s' "$MODEL" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+//; s/-+$//' | cut -c1-48)"
+          MODEL_HASH="$(printf '%s' "$MODEL" | sha256sum | cut -c1-8)"
           CACHE_KEY="ollama-model-${RUNNER_OS}-${RUNNER_ARCH}-${MODEL_SLUG}-${MODEL_HASH}"
+          echo "model=${MODEL}" >> "$GITHUB_OUTPUT"
           echo "cache_key=${CACHE_KEY}" >> "$GITHUB_OUTPUT"
           echo "Computed Ollama cache key: ${CACHE_KEY}"
 
-      - name: Cache Ollama model store (single-writer)
-        id: ollama_cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Probe Ollama model cache (lookup-only)
+        id: ollama_cache_probe
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/ollama-models
           key: ${{ steps.model_key.outputs.cache_key }}
+          lookup-only: true
 
       - name: Warm Ollama model on cache miss
-        if: ${{ steps.ollama_cache.outputs.cache-hit != 'true' }}
+        if: ${{ steps.ollama_cache_probe.outputs.cache-hit != 'true' }}
         shell: bash
         env:
-          LOCAL_MODEL: ${{ needs.build-maldrek.outputs.local_model }}
+          LOCAL_MODEL: ${{ steps.model_key.outputs.model }}
         run: |
           set -euo pipefail
           MODELS_DIR="${RUNNER_TEMP}/ollama-models"
           mkdir -p "$MODELS_DIR"
-          curl -fsSL https://ollama.com/install.sh | sh
+          timeout 180 bash -c 'curl -fsSL https://ollama.com/install.sh | sh'
           OLLAMA_HOST=127.0.0.1:11434 OLLAMA_MODELS="$MODELS_DIR" ollama serve >"${RUNNER_TEMP}/ollama-warm.log" 2>&1 &
           OLLAMA_PID=$!
           trap 'kill "$OLLAMA_PID" >/dev/null 2>&1 || true; wait "$OLLAMA_PID" >/dev/null 2>&1 || true' EXIT
+          READY="false"
           for _i in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+            if curl -fsS --noproxy '*' --max-time 2 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
+              READY="true"
               break
             fi
             sleep 1
           done
-          OLLAMA_HOST=127.0.0.1:11434 OLLAMA_MODELS="$MODELS_DIR" ollama pull "$LOCAL_MODEL"
+          if [ "$READY" != "true" ]; then
+            echo "::error::Ollama server failed to become ready on 127.0.0.1:11434" >&2
+            exit 1
+          fi
+          timeout 600 env OLLAMA_HOST=127.0.0.1:11434 OLLAMA_MODELS="$MODELS_DIR" ollama pull "$LOCAL_MODEL"
+
+      - name: Save Ollama model cache (single-writer)
+        if: ${{ steps.ollama_cache_probe.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ollama-models
+          key: ${{ steps.model_key.outputs.cache_key }}
 
   smoke-matrix:
     needs: [build-maldrek, warm-ollama-cache]
@@ -255,7 +282,7 @@ jobs:
       needs.build-maldrek.result == 'success' &&
       (needs.warm-ollama-cache.result == 'success' || needs.warm-ollama-cache.result == 'skipped')
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:

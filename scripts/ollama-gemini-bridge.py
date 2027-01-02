@@ -12,6 +12,7 @@ import argparse
 import http.server
 import ipaddress
 import json
+import socket
 import sys
 import urllib.error
 import urllib.parse
@@ -19,6 +20,7 @@ import urllib.request
 from typing import Any
 
 MAX_REQUEST_BYTES = 4 * 1024 * 1024  # 4 MiB
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB
 
 
 def _is_loopback_ip(host: str) -> bool:
@@ -60,11 +62,20 @@ def _validate_ollama_url(raw: str) -> str:
     parsed = urllib.parse.urlsplit(raw.strip())
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"--ollama-url must use http or https (got {parsed.scheme!r})")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("--ollama-url must not include userinfo credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError("--ollama-url must not include query or fragment components")
     if not parsed.hostname or not _is_loopback_host(parsed.hostname):
         raise ValueError(
             f"--ollama-url must target loopback (127.0.0.1, ::1, or localhost), got {parsed.hostname!r}"
         )
     return raw.strip().rstrip("/")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        raise urllib.error.URLError("upstream redirects are disallowed")
 
 
 def _lowercase_schema_types(node: Any) -> Any:
@@ -74,7 +85,7 @@ def _lowercase_schema_types(node: Any) -> Any:
         for k, v in node.items():
             if k == "type" and isinstance(v, str):
                 out[k] = v.lower()
-            elif k == "nullable":
+            elif k == "nullable" and isinstance(v, bool):
                 continue
             else:
                 out[k] = _lowercase_schema_types(v)
@@ -90,30 +101,35 @@ def gemini_to_openai_request(payload: dict[str, Any], default_model: str) -> dic
 
     system_instruction = payload.get("systemInstruction")
     if isinstance(system_instruction, dict):
-        sys_parts = [
-            p.get("text", "")
-            for p in system_instruction.get("parts", [])
-            if isinstance(p, dict) and isinstance(p.get("text"), str)
-        ]
-        if sys_parts:
-            messages.append({"role": "system", "content": "\n".join(sys_parts)})
+        sys_parts_raw = system_instruction.get("parts")
+        if isinstance(sys_parts_raw, list):
+            sys_parts = [
+                p.get("text", "")
+                for p in sys_parts_raw
+                if isinstance(p, dict) and isinstance(p.get("text"), str)
+            ]
+            if sys_parts:
+                messages.append({"role": "system", "content": "\n".join(sys_parts)})
 
     pending_calls: dict[str, list[str]] = {}
     call_counter = 0
 
-    for content in payload.get("contents", []):
+    contents_raw = payload.get("contents")
+    contents = contents_raw if isinstance(contents_raw, list) else []
+
+    for content in contents:
         if not isinstance(content, dict):
             continue
         raw_role = str(content.get("role", "user")).lower()
-        parts = content.get("parts", [])
-        if not isinstance(parts, list):
+        parts_raw = content.get("parts")
+        if not isinstance(parts_raw, list):
             continue
 
         text_chunks: list[str] = []
         tool_calls: list[dict[str, Any]] = []
         tool_responses: list[dict[str, Any]] = []
 
-        for part in parts:
+        for part in parts_raw:
             if not isinstance(part, dict):
                 continue
             if isinstance(part.get("text"), str):
@@ -162,10 +178,10 @@ def gemini_to_openai_request(payload: dict[str, Any], default_model: str) -> dic
             if msg["content"] is not None or tool_calls:
                 messages.append(msg)
         else:
-            if text_chunks:
-                messages.append({"role": "user", "content": "\n".join(text_chunks)})
             for tr in tool_responses:
                 messages.append(tr)
+            if text_chunks:
+                messages.append({"role": "user", "content": "\n".join(text_chunks)})
 
     openai_req: dict[str, Any] = {
         "model": default_model,
@@ -174,20 +190,25 @@ def gemini_to_openai_request(payload: dict[str, Any], default_model: str) -> dic
     }
 
     tools_out: list[dict[str, Any]] = []
-    for tool_block in payload.get("tools", []):
+    tools_raw = payload.get("tools")
+    tools_list = tools_raw if isinstance(tools_raw, list) else []
+    for tool_block in tools_list:
         if not isinstance(tool_block, dict):
             continue
-        decls = tool_block.get("functionDeclarations", [])
-        if not isinstance(decls, list):
+        decls_raw = tool_block.get("functionDeclarations")
+        if not isinstance(decls_raw, list):
             continue
-        for decl in decls:
+        for decl in decls_raw:
             if not isinstance(decl, dict) or not decl.get("name"):
                 continue
             fn_def: dict[str, Any] = {"name": str(decl["name"])}
             if isinstance(decl.get("description"), str):
                 fn_def["description"] = decl["description"]
-            if isinstance(decl.get("parameters"), dict):
-                fn_def["parameters"] = _lowercase_schema_types(decl["parameters"])
+            params = decl.get("parametersJsonSchema")
+            if not isinstance(params, dict):
+                params = decl.get("parameters")
+            if isinstance(params, dict):
+                fn_def["parameters"] = _lowercase_schema_types(params)
             tools_out.append({"type": "function", "function": fn_def})
 
     if tools_out:
@@ -198,7 +219,7 @@ def gemini_to_openai_request(payload: dict[str, Any], default_model: str) -> dic
 
 def openai_to_gemini_response(payload: dict[str, Any]) -> tuple[dict[str, Any], int]:
     """Translate an Ollama /v1/chat/completions response into Gemini v1beta format."""
-    choices = payload.get("choices", [])
+    choices = payload.get("choices")
     parts: list[dict[str, Any]] = []
     tool_call_count = 0
 
@@ -208,7 +229,7 @@ def openai_to_gemini_response(payload: dict[str, Any]) -> tuple[dict[str, Any], 
             content = message.get("content")
             if isinstance(content, str) and content != "":
                 parts.append({"text": content})
-            raw_calls = message.get("tool_calls", [])
+            raw_calls = message.get("tool_calls")
             if isinstance(raw_calls, list):
                 for tc in raw_calls:
                     if not isinstance(tc, dict):
@@ -256,7 +277,7 @@ def openai_to_gemini_response(payload: dict[str, Any]) -> tuple[dict[str, Any], 
 
 
 class BridgeHTTPServer(http.server.ThreadingHTTPServer):
-    allow_daemon_threads = True
+    daemon_threads = True
 
     def __init__(
         self,
@@ -265,14 +286,25 @@ class BridgeHTTPServer(http.server.ThreadingHTTPServer):
         default_model: str,
         timeout: int,
     ) -> None:
+        if isinstance(ipaddress.ip_address(server_address[0]), ipaddress.IPv6Address):
+            self.address_family = socket.AF_INET6
         super().__init__(server_address, BridgeHandler)
         self.ollama_url = ollama_url
         self.default_model = default_model
         self.timeout_secs = timeout
+        self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+        )
 
 
 class BridgeHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def setup(self) -> None:
+        super().setup()
+        srv: BridgeHTTPServer = self.server  # type: ignore[assignment]
+        self.connection.settimeout(srv.timeout_secs)
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         # Suppress default noisy request logging; emit safe structured lines below.
@@ -283,11 +315,20 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
         sys.stderr.write(f"{self.command} {path_only} -> {status} (tool_calls={tool_calls})\n")
         sys.stderr.flush()
 
-    def _send_json(self, status: int, obj: Any, tool_calls: int = 0) -> None:
+    def _send_json(
+        self,
+        status: int,
+        obj: Any,
+        tool_calls: int = 0,
+        close: bool = False,
+    ) -> None:
         body = json.dumps(obj).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if close:
+            self.close_connection = True
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
         self._emit_log(status, tool_calls)
@@ -307,7 +348,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path == "/healthz":
             self._send_json(200, {"ok": True})
             return
-        self._send_json(404, {"error": {"code": 404, "message": "not found"}})
+        self._send_json(404, {"error": {"code": 404, "message": "not found"}}, close=True)
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlsplit(self.path)
@@ -318,36 +359,77 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             ":streamGenerateContent"
         )
         if not (is_generate or is_stream):
-            self._send_json(404, {"error": {"code": 404, "message": "unsupported endpoint"}})
+            self._send_json(
+                404,
+                {"error": {"code": 404, "message": "unsupported endpoint"}},
+                close=True,
+            )
             return
 
         raw_len = self.headers.get("Content-Length")
         if raw_len is None:
-            self._send_json(411, {"error": {"code": 411, "message": "Content-Length required"}})
+            self._send_json(
+                411,
+                {"error": {"code": 411, "message": "Content-Length required"}},
+                close=True,
+            )
             return
         try:
             content_length = int(raw_len)
         except ValueError:
-            self._send_json(400, {"error": {"code": 400, "message": "invalid Content-Length"}})
+            self._send_json(
+                400,
+                {"error": {"code": 400, "message": "invalid Content-Length"}},
+                close=True,
+            )
             return
         if content_length < 0:
-            self._send_json(400, {"error": {"code": 400, "message": "negative Content-Length"}})
+            self._send_json(
+                400,
+                {"error": {"code": 400, "message": "negative Content-Length"}},
+                close=True,
+            )
             return
         if content_length > MAX_REQUEST_BYTES:
             self._send_json(
                 413,
                 {"error": {"code": 413, "message": "request body exceeds 4 MiB limit"}},
+                close=True,
             )
             return
 
-        raw_body = self.rfile.read(content_length)
+        try:
+            raw_body = self.rfile.read(content_length)
+        except OSError:
+            self._send_json(
+                400,
+                {"error": {"code": 400, "message": "failed to read request body"}},
+                close=True,
+            )
+            return
+        if len(raw_body) != content_length:
+            self._send_json(
+                400,
+                {"error": {"code": 400, "message": "incomplete request body"}},
+                close=True,
+            )
+            return
+
         try:
             gemini_req = json.loads(raw_body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
-            self._send_json(400, {"error": {"code": 400, "message": "invalid JSON body"}})
+            self._send_json(
+                400,
+                {"error": {"code": 400, "message": "invalid JSON body"}},
+                close=True,
+            )
             return
         if not isinstance(gemini_req, dict):
-            self._send_json(400, {"error": {"code": 400, "message": "JSON object required"}})
+            self._send_json(
+                400,
+                {"error": {"code": 400, "message": "JSON object required"}},
+                close=True,
+            )
             return
 
         srv: BridgeHTTPServer = self.server  # type: ignore[assignment]
@@ -361,9 +443,10 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
         )
 
         try:
-            with urllib.request.urlopen(req, timeout=srv.timeout_secs) as resp:
-                ollama_raw = resp.read()
+            with srv.opener.open(req, timeout=srv.timeout_secs) as resp:
+                ollama_raw = resp.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as exc:
+            exc.close()
             self._send_json(
                 502,
                 {"error": {"code": exc.code, "message": f"upstream HTTP {exc.code}"}},
@@ -373,10 +456,23 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(502, {"error": {"code": 502, "message": "upstream unavailable"}})
             return
 
+        if len(ollama_raw) > MAX_RESPONSE_BYTES:
+            self._send_json(
+                502,
+                {"error": {"code": 502, "message": "upstream response exceeds 16 MiB limit"}},
+            )
+            return
+
         try:
             ollama_resp = json.loads(ollama_raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             self._send_json(502, {"error": {"code": 502, "message": "invalid upstream JSON"}})
+            return
+        if not isinstance(ollama_resp, dict):
+            self._send_json(
+                502,
+                {"error": {"code": 502, "message": "invalid upstream JSON object"}},
+            )
             return
 
         gemini_resp, tool_call_count = openai_to_gemini_response(ollama_resp)
@@ -414,8 +510,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     server = BridgeHTTPServer((host, port), ollama_url, args.default_model, args.timeout)
+    display_host = f"[{host}]" if ":" in host else host
     sys.stderr.write(
-        f"ollama-gemini-bridge listening on http://{host}:{port} -> {ollama_url} (model={args.default_model})\n"
+        f"ollama-gemini-bridge listening on http://{display_host}:{port} -> {ollama_url} (model={args.default_model})\n"
     )
     sys.stderr.flush()
     try:

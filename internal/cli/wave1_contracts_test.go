@@ -38,6 +38,7 @@ var (
 	workflowBlockScalarHeadRE      = regexp.MustCompile(`^(\s*(?:-\s+)?)run:\s*([|>][+-]?[0-9]*)\s*(?:#.*)?$`)
 	workflowInlineRunRE            = regexp.MustCompile(`^\s*(?:-\s+)?run:\s*(.+)$`)
 	workflowUsesLineRE             = regexp.MustCompile(`^\s*(?:-\s+)?uses:\s*(.+?)\s*$`)
+	workflowLocalReusableCallRE    = regexp.MustCompile(`^    uses:\s+\./\.github/workflows/[A-Za-z0-9._-]+\.ya?ml(?:\s*#.*)?$`)
 	workflowWithLineRE             = regexp.MustCompile(`^(\s*)with:\s*(?:#.*)?$`)
 	workflowSetupGoRefRE           = regexp.MustCompile(`^actions/setup-go@`)
 	workflowCheckoutRefRE          = regexp.MustCompile(`^actions/checkout@`)
@@ -59,12 +60,14 @@ func stripYAMLInlineComment(s string) string {
 }
 
 type workflowJobInfo struct {
-	name          string
-	startLine     int
-	hasTimeout    bool
-	hasJobIf      bool
-	jobIfLine     int
-	checkoutCount int
+	name           string
+	startLine      int
+	hasTimeout     bool
+	hasJobIf       bool
+	jobIfLine      int
+	checkoutCount  int
+	isReusableCall bool
+	hasSteps       bool
 }
 
 type workflowStepWatch struct {
@@ -207,6 +210,7 @@ func checkGitHubWorkflowText(wfName, text, pinnedCheckoutSHA string) []string {
 	var curJob *workflowJobInfo
 	var activeWatch *workflowStepWatch
 	inJobs := false
+	inJobSteps := false
 	inRunBlock := false
 	runBlockIndent := 0
 
@@ -239,17 +243,31 @@ func checkGitHubWorkflowText(wfName, text, pinnedCheckoutSHA string) []string {
 		if leadingSpaces(line) == 0 {
 			flushWatch()
 			inJobs = strings.HasPrefix(line, "jobs:")
+			inJobSteps = false
 			curJob = nil
 			continue
 		}
 		if inJobs {
 			if m := workflowJobKeyRE.FindStringSubmatch(line); len(m) == 2 {
 				flushWatch()
+				inJobSteps = false
 				curJob = &workflowJobInfo{name: m[1], startLine: lineNo}
 				jobs = append(jobs, curJob)
 				continue
 			}
 			if curJob != nil {
+				if leadingSpaces(line) == 4 && !strings.HasPrefix(trimmed, "-") {
+					if strings.HasPrefix(line, "    steps:") {
+						curJob.hasSteps = true
+						inJobSteps = true
+					} else {
+						inJobSteps = false
+					}
+					if !inJobSteps && workflowLocalReusableCallRE.MatchString(line) {
+						curJob.isReusableCall = true
+						continue
+					}
+				}
 				if strings.HasPrefix(line, "    timeout-minutes:") {
 					curJob.hasTimeout = true
 				}
@@ -310,7 +328,8 @@ func checkGitHubWorkflowText(wfName, text, pinnedCheckoutSHA string) []string {
 	}
 	totalCheckouts := 0
 	for _, job := range jobs {
-		if !job.hasTimeout {
+		isValidLocalReusable := job.isReusableCall && !job.hasSteps && job.checkoutCount == 0
+		if !job.hasTimeout && !isValidLocalReusable {
 			violations = append(violations, fmt.Sprintf("%s:%d (job %s): missing `timeout-minutes:`", wfName, job.startLine, job.name))
 		}
 		if job.hasJobIf {
@@ -350,8 +369,8 @@ func TestRepoGitHubWorkflowsSecurityContract(t *testing.T) {
 	}
 
 	requiredWorkflows := map[string]bool{
-		"ci.yml": false, "codeql.yml": false, "pr-target-branch.yml": false,
-		"release.yml": false, "sync-release.yml": false,
+		"ci.yml": false, "codeql.yml": false, "harness-smoke.yml": false,
+		"pr-target-branch.yml": false, "release.yml": false, "sync-release.yml": false,
 	}
 	workflowContents := make(map[string]string, len(wfFiles))
 	for _, wfPath := range wfFiles {
@@ -528,6 +547,32 @@ func verifyWorkflowParserSelfChecks(t *testing.T) {
 				wfName:      "ci.yml",
 				yaml:        "permissions: { contents: read }\njobs:\n  go-test:\n    timeout-minutes: 5\n    steps:\n      - name: Conditional step\n        if: runner.os == 'Linux'\n        run: echo ok\n",
 				wantNoError: true,
+			},
+			{
+				name:        "valid_local_reusable_caller_job",
+				wfName:      "release.yml",
+				yaml:        "permissions: { contents: read }\njobs:\n  harness-smoke:\n    needs: [validate]\n    if: ${{ !inputs.skip }}\n    uses: ./.github/workflows/harness-smoke.yml\n    with:\n      ref: main\n",
+				wantNoError: true,
+			},
+			{
+				name:       "step_level_local_workflow_uses_rejected",
+				yaml:       "permissions: { contents: read }\njobs:\n  test:\n    timeout-minutes: 5\n    steps:\n      - uses: ./.github/workflows/harness-smoke.yml\n",
+				wantSubstr: "must be pinned to a 40-hex commit SHA",
+			},
+			{
+				name:       "local_reusable_path_traversal_rejected",
+				yaml:       "permissions: { contents: read }\njobs:\n  test:\n    timeout-minutes: 5\n    uses: ./.github/workflows/../evil.yml\n",
+				wantSubstr: "must be pinned to a 40-hex commit SHA",
+			},
+			{
+				name:       "unpinned_remote_reusable_rejected",
+				yaml:       "permissions: { contents: read }\njobs:\n  test:\n    timeout-minutes: 5\n    uses: org/repo/.github/workflows/reusable.yml@v1\n",
+				wantSubstr: "must be pinned to a 40-hex commit SHA",
+			},
+			{
+				name:       "ordinary_job_missing_timeout_rejected",
+				yaml:       "permissions: { contents: read }\njobs:\n  test:\n    steps:\n      - run: echo ok\n",
+				wantSubstr: "missing `timeout-minutes:`",
 			},
 		}
 		for _, tc := range cases {
